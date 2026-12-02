@@ -6,8 +6,8 @@ Security fixes are issued against the latest minor release line on `main`:
 
 | Version | Supported |
 | :--- | :---: |
-| `0.6.x` | Yes |
-| `< 0.6.0` | No |
+| `0.7.x` | Yes |
+| `< 0.7.0` | No |
 
 ## Reporting a Vulnerability
 
@@ -25,4 +25,4 @@ Maintainers acknowledge reports within 7 days and publish coordinated advisories
 
 - **Path Containment & Subprocess Execution (`JBC-SEC-001`, `JBC-SEC-005`, `JBC-SEC-006`):** Workspace file reads/writes are confined via `ContainedPath`, and dynamic compiler/test gates execute `subprocess` argv tuples with `shell=False` and bounded timeouts. Any bypass of `ContainedPath` symlink/traversal confinement or shell/argument injection in `jezz` or `action.yml` is treated as critical.
 - **Credential URI Isolation (`JBC-SEC-002`):** `jezz.secrets` resolves credentials exclusively via `<scheme>://` providers (`env://`, `pass://`, `op://`, `keychain://`) without persisting raw secrets into `EngineeringDossier` or telemetry records.
-- **Static Inspection & Bounded Z3 Verification:** `jezz inspect` performs deterministic AST/CST and monotone call-flow analysis, while `jezz prove` discharges quantifier-free contracts (`QF_LIA` / `QF_NRA` / `QF_SLIA`) within explicit statement and solver budgets—classifying opaque callables conservatively as `BOUNDED_BY_PBT` rather than claiming deductive proof.
+- **Static Inspection & Bounded Z3 Verification:** `jezz inspect` performs deterministic AST/CST and monotone call-flow analysis, while `jezz prove` discharges quantifier-free contracts (`QF_LIA` / `QF_NRA` / `QF_SLIA`) within explicit statement and solver budgets—proving schema domains non-vacuous (`SCHEMA_NON_VACUOUS`) and classifying opaque callables conservatively as `UNPROVED_OPAQUE` (`--require-deductive` fails closed whenever `unproved_opaque_count > 0`) rather than claiming deductive proof.

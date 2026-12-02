@@ -1,4 +1,4 @@
-# Reproducible polyglot verification & benchmark environment for Jezz v0.6.1
+# Reproducible polyglot verification & benchmark environment for Jezz v0.7.0
 FROM python:3.14-slim-bookworm
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -23,6 +23,7 @@ WORKDIR /workspace
 COPY . /workspace
 
 RUN uv sync --locked --all-groups \
-    && npm --prefix packages/jezz-blueprint ci
+    && npm --prefix packages/jezz-blueprint ci \
+    && npm --prefix templates/typescript ci
 
-CMD ["sh", "-c", "uv run python benchmarks/verify_published_claims.py && uv run jezz inspect . && uv run jezz prove . --require-deductive && uv run pytest -q"]
+CMD ["sh", "-c", "uv run python benchmarks/verify_published_claims.py && uv run jezz inspect . --final --gate-timeout 300 && uv run jezz prove . && uv run jezz prove templates/python --require-deductive && uv run pytest -q"]
