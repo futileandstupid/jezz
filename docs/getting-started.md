@@ -9,13 +9,14 @@
 Run `jezz` directly against any repository via [`uvx`](https://docs.astral.sh/uv/) (requires Python `>=3.14`):
 
 ```bash
-# 1. Inspect any Python, TypeScript, Rust, or Go codebase against 30 static JBC v1.3 provisions
+# 1. Inspect any Python, TypeScript, Rust, or Go codebase (add --final to run all 32 JBC v1.3 provisions including dynamic compiler/test gates)
 uvx --from git+https://github.com/futileandstupid/jezz@v0.6.1 jezz inspect .
+uvx --from git+https://github.com/futileandstupid/jezz@v0.6.1 jezz inspect . --final
 
 # 2. Differential Occupancy Ratchet: gate only files modified on your PR/branch
 uvx --from git+https://github.com/futileandstupid/jezz@v0.6.1 jezz inspect . --changed-since origin/main
 
-# 3. Discharge @icontract / Pydantic / Zod / Rust / Go contracts deductively via Z3 SMT
+# 3. Discharge @icontract / Pydantic / Zod / Rust / Go contracts via Z3 SMT (add --require-deductive on pure kernels/templates)
 uvx --from git+https://github.com/futileandstupid/jezz@v0.6.1 jezz prove .
 
 # 4. Render interactive Sheet A-1 (Floor Plan) <-> Sheet E-1 (Wiring Schematic) CAD HTML

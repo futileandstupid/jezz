@@ -243,7 +243,7 @@ async def execute_instrument_step(
     renovate_suffix = (
         "\nBrownfield Renovation Mode: Preserve/lock existing observable "
         "public behavior from src/... snapshots while defining every mandated "
-        "verification_symbol under full JBC v1.2 test compliance."
+        "verification_symbol under full JBC v1.3 test compliance."
         if deps.workflow_mode == PceWorkflowMode.RENOVATE
         else ""
     )

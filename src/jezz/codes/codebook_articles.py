@@ -1,4 +1,4 @@
-"""Articles I-III (DBC, FLT, SEC) of Edition 1.2 of the Jezz Software Building Code (JBC)."""
+"""Articles I-III (DBC, FLT, SEC) of Edition 1.3 of the Jezz Software Building Code (JBC)."""
 
 from typing import Final
 
@@ -469,7 +469,7 @@ ARTICLES_I_TO_III_CODES: Final[tuple[BuildingCode, ...]] = (
             ),
         ),
     ),
-    # --- Article III: SEC — Trust Boundaries, Ingress/Egress & Sink Containment (5) ---
+    # --- Article III: SEC — Trust Boundaries, Ingress/Egress & Sink Containment (6) ---
     BuildingCode(
         code_id="JBC-SEC-001",
         article=CodeArticle.SEC,

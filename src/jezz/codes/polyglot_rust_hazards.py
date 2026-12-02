@@ -1,7 +1,7 @@
-"""Rust (.rs) CST hazard scanners for JBC v1.2 inspection."""
+"""Rust (.rs) CST hazard scanners for JBC Edition 1.3 inspection."""
 
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from types import MappingProxyType
 from typing import Annotated, Final
@@ -26,6 +26,23 @@ RS_SCOPE_BOUNDARIES: Final[frozenset[str]] = frozenset(
 )
 
 _RS_SUPPRESSION_RE: Final[str] = r"#!?\[\s*allow\s*\("
+_RS_SHELL_LITERALS: Final[tuple[str, ...]] = (
+    '"sh"',
+    '"/bin/sh"',
+    '"bash"',
+    '"/bin/bash"',
+    '"zsh"',
+    '"/bin/zsh"',
+)
+_RS_CMD_ALIAS_RE: Final[re.Pattern[str]] = re.compile(
+    r"\bCommand\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+_RS_PROC_MOD_ALIAS_RE: Final[re.Pattern[str]] = re.compile(
+    r"\bprocess\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+_RS_TRANSMUTE_ALIAS_RE: Final[re.Pattern[str]] = re.compile(
+    r"\btransmute\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
 _RS_UNBOUNDED_FS_CALLS: Final[frozenset[str]] = frozenset(
     {"std::fs::read_to_string", "fs::read_to_string", "std::fs::read", "fs::read"}
 )
@@ -61,6 +78,77 @@ def _rs_callee_name(call_node: ts.Node) -> str:
             lhs = re.sub(r"\s+", "", node_text(val))
             return f"{lhs}.{node_text(fld).strip()}"[:256]
     return re.sub(r"\s+", "", node_text(fn))[:256]
+
+
+def _resolve_rs_alias_str(raw: str, aliases: Mapping[str, str]) -> str:
+    if not raw:
+        return ""
+    head, sep, tail = raw.partition("::")
+    mapped = aliases.get(head)
+    if mapped is None:
+        return raw
+    return f"{mapped}::{tail}" if sep else mapped
+
+
+def _record_rs_use_aliases(txt: str, aliases: dict[str, str]) -> None:
+    if "process" in txt:
+        for match in _RS_CMD_ALIAS_RE.finditer(txt):
+            aliases[match.group(1)] = "std::process::Command"
+        for match in _RS_PROC_MOD_ALIAS_RE.finditer(txt):
+            aliases[match.group(1)] = "std::process"
+    if "transmute" in txt:
+        for match in _RS_TRANSMUTE_ALIAS_RE.finditer(txt):
+            aliases[match.group(1)] = "std::mem::transmute"
+
+
+def _extract_rs_let_rebind(node: ts.Node) -> tuple[str, str] | None:
+    pat = node.child_by_field_name("pattern")
+    val = node.child_by_field_name("value")
+    if pat is None or val is None or pat.type != "identifier":
+        return None
+    rhs = re.sub(r"\s+", "", node_text(val))[:256]
+    return (node_text(pat).strip(), rhs) if rhs else None
+
+
+def _propagate_rs_rebinds(
+    rebinds: Sequence[tuple[str, str]],
+    aliases: dict[str, str],
+) -> None:
+    for _ in range(3):
+        for lhs, rhs in rebinds:
+            resolved = _resolve_rs_alias_str(rhs, aliases)
+            if lhs != resolved and "::" in resolved:
+                aliases[lhs] = resolved
+
+
+def _collect_rs_exec_aliases(root: ts.Node) -> Mapping[str, str]:
+    aliases: dict[str, str] = {}
+    rebinds: list[tuple[str, str]] = []
+    for node in iter_cst_nodes(root):
+        if node.type == "use_declaration":
+            _record_rs_use_aliases(node_text(node), aliases)
+        if node.type == "let_declaration":
+            pair = _extract_rs_let_rebind(node)
+            if pair is not None:
+                rebinds.append(pair)
+    _propagate_rs_rebinds(rebinds, aliases)
+    return MappingProxyType(aliases)
+
+
+def _rs_command_chain_text(call: ts.Node) -> str:
+    curr = call
+    budget = LoopBudget(max_steps=32)
+    while curr.parent is not None:
+        budget.tick()
+        parent = curr.parent
+        if parent.type == "field_expression" and parent.child_by_field_name("value") == curr:
+            curr = parent
+            continue
+        if parent.type == "call_expression" and parent.child_by_field_name("function") == curr:
+            curr = parent
+            continue
+        break
+    return node_text(curr)
 
 
 def _identifiers_in_rs_node(node: ts.Node | None) -> set[str]:
@@ -313,10 +401,10 @@ def _check_rs_call_injection(
                 remediation="Use parameterized SQL placeholders and bound parameters.",
             )
         )
-    if callee in {"Command::new", "std::process::Command::new"}:
-        parent2 = call.parent.parent if call.parent is not None else None
-        chain_txt = node_text(parent2) if parent2 is not None else args_txt
-        if ('"sh"' in args_txt or '"bash"' in args_txt) and '"-c"' in chain_txt:
+    if callee in {"Command::new", "std::process::Command::new", "tokio::process::Command::new"}:
+        chain_txt = _rs_command_chain_text(call)
+        has_shell = any(tok in args_txt for tok in _RS_SHELL_LITERALS)
+        if has_shell and '"-c"' in chain_txt:
             out.append(
                 RawDiscrepancy(
                     code_id="JBC-SEC-001",
@@ -435,8 +523,13 @@ def _check_rs_call_paths_and_env(
     return out
 
 
-def _check_rs_call_node(file_path: str, call: ts.Node, in_test: bool) -> list[RawDiscrepancy]:
-    callee = _rs_callee_name(call)
+def _check_rs_call_node(
+    file_path: str,
+    call: ts.Node,
+    in_test: bool,
+    aliases: Mapping[str, str],
+) -> list[RawDiscrepancy]:
+    callee = _resolve_rs_alias_str(_rs_callee_name(call), aliases)
     args_node = call.child_by_field_name("arguments")
     args_txt = node_text(args_node) if args_node is not None else "()"
     span = node_span(file_path, call)
@@ -458,7 +551,6 @@ _RS_NODE_SCANNERS: Final[Mapping[str, _RsNodeScanner]] = MappingProxyType(
         "attribute_item": _check_rs_attr_node,
         "inner_attribute_item": _check_rs_attr_node,
         "macro_invocation": _check_rs_macro_node,
-        "call_expression": _check_rs_call_node,
     }
 )
 
@@ -472,10 +564,14 @@ def scan_rust_cst_hazards(
     unit_is_test: bool = False,
 ) -> list[RawDiscrepancy]:
     """Scan a Rust CST ``root`` for Articles I-VI node-level discrepancies."""
+    aliases = _collect_rs_exec_aliases(root)
     out: list[RawDiscrepancy] = []
     for node in iter_cst_nodes(root):
+        in_test = unit_is_test or (node.id in test_ids)
+        if node.type == "call_expression":
+            out.extend(_check_rs_call_node(file_path, node, in_test, aliases))
+            continue
         scanner = _RS_NODE_SCANNERS.get(node.type)
         if scanner is not None:
-            in_test = unit_is_test or (node.id in test_ids)
             out.extend(scanner(file_path, node, in_test))
     return out

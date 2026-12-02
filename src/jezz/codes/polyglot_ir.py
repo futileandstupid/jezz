@@ -1,5 +1,6 @@
-"""Language-agnostic AST/CST intermediate representation for polyglot JBC v1.2 inspection."""
+"""Language-agnostic AST/CST intermediate representation for polyglot JBC v1.3 inspection."""
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -27,6 +28,18 @@ from jezz.guards import (
 )
 
 _MAX_CST_ERROR_SCAN_NODES: Final[int] = 250_000
+_TS_INLINE_VARIANCE_RE: Final[re.Pattern[str]] = re.compile(
+    r"([<,][ \t]*)(in[ \t]+out|out|in)(?=[ \t]+[A-Za-z_$][A-Za-z0-9_$]*\s*(?:extends\b|=|,|>))"
+)
+_TS_LINE_VARIANCE_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?m)^([ \t]*)(in[ \t]+out|out|in)(?=[ \t]+[A-Za-z_$][A-Za-z0-9_$]*\s*(?:extends\b|=|,|>))"
+)
+_TS_EXPORT_TYPE_STAR_RE: Final[re.Pattern[str]] = re.compile(
+    r"\bexport[ \t]+type[ \t]+\*([ \t]+(?:as[ \t]+\w+[ \t]+)?from\b)"
+)
+_TS_ASI_NEXT_GENERIC_RE: Final[re.Pattern[str]] = re.compile(
+    r"([^\s;,{(\[|&?:=/])((?:\n[ \t]*(?://[^\n]*|/\*[^\n]*\*/)?){0,6}\n[ \t]*<\s*[A-Za-z_$])"
+)
 
 type GuardedTsLanguage = Annotated[ts.Language, InstanceGuard(ts.Language)]
 type GuardedTsNode = Annotated[ts.Node, InstanceGuard(ts.Node)]
@@ -295,6 +308,20 @@ __all__ = [
 ]
 
 
+def _normalize_modern_ts_for_cst(source: str) -> str:
+    bridged = _TS_EXPORT_TYPE_STAR_RE.sub(r"export      *\1", source)
+    bridged = _TS_INLINE_VARIANCE_RE.sub(lambda m: m.group(1) + (" " * len(m.group(2))), bridged)
+    bridged = _TS_LINE_VARIANCE_RE.sub(lambda m: m.group(1) + (" " * len(m.group(2))), bridged)
+    budget = LoopBudget(max_steps=8)
+    for _ in range(8):
+        budget.tick()
+        nxt = _TS_ASI_NEXT_GENERIC_RE.sub(r"\1;\2", bridged)
+        if nxt == bridged:
+            break
+        bridged = nxt
+    return bridged
+
+
 def _first_syntax_error_node(root: ts.Node) -> ts.Node | None:
     stack: list[ts.Node] = [root]
     budget = LoopBudget(max_steps=_MAX_CST_ERROR_SCAN_NODES)
@@ -321,6 +348,12 @@ def parse_cst_root(
     root = tree.root_node
     if not root.has_error:
         return root
+    if language_kind == SupportedLanguage.TYPESCRIPT:
+        bridged = _normalize_modern_ts_for_cst(source)
+        if bridged != source:
+            bridged_root = parser.parse(bridged.encode("utf-8")).root_node
+            if not bridged_root.has_error:
+                return bridged_root
     err_node = _first_syntax_error_node(root) or root
     line_no = err_node.start_point.row + 1
     col_no = err_node.start_point.column + 1

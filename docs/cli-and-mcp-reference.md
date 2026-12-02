@@ -8,8 +8,8 @@ Complete operational reference for `jezz` `v0.6.1`.
 
 | Subcommand | Purpose | Exit Codes |
 | :--- | :--- | :--- |
-| `jezz inspect <repo>` | Static Rough-In or Git-differential (`--changed-since`, `--staged`) inspection across 30 `JBC` v1.3 provisions (`.py`, `.ts`, `.tsx`, `.rs`, `.go`). | `0` = `APPROVED` / `APPROVED_WITH_VARIANCES`; `1` = `RED_TAG`; `2` = CLI/usage error |
-| `jezz prove <repo>` | Polyglot AST/CST $\to$ Z3 (`QF_LIA`/`QF_NRA`/`QF_SLIA`) contract non-vacuity and postcondition proof discharge (`--require-deductive`, `--symbol`, `--timeout-ms`). | `0` = verified; `1` = counterexample, vacuous contract, or missing deductive proof |
+| `jezz inspect <repo>` | Static Rough-In (`30` rules), Final dynamic (`--final`, `--gate-timeout` across all `32` `JBC` v1.3 provisions), or Git-differential (`--changed-since`, `--staged`) inspection (`.py`, `.ts`, `.tsx`, `.rs`, `.go`). | `0` = `APPROVED` / `APPROVED_WITH_VARIANCES`; `1` = `RED_TAG`; `2` = CLI/usage error |
+| `jezz prove <repo>` | Polyglot AST/CST $\to$ Z3 (`QF_LIA`/`QF_NRA`/`QF_SLIA`) contract non-vacuity and postcondition proof discharge (`--require-deductive` fails closed if any callable obligation remains `UNPROVED_OPAQUE`; `--symbol`, `--timeout-ms`). | `0` = verified; `1` = counterexample, vacuous contract, or unproved opaque callable |
 | `jezz blueprint <repo>` | Extract `BlueprintGraph` netlist, render switchable **Sheet `A-1` / `E-1`** SVG/HTML (`--write-html`), compose `RedlineDelta`s (`--redlines`), or enforce `LVS` (`--verify-target`). | `0` = extracted / `LVS_CLEAN`; `1` = `LVS` `OPEN_CIRCUIT` / `SHORT_CIRCUIT` / `ENCAPSULATION_BREACH` |
 | `jezz charter <repo>` | Phase 0/I empirical `RealityProbeEvidence` + 3-axis elicitation (`domain_ontology`, `hazard_mutation_policy`, `scope_and_exclusions`) $\to$ sealed `ProjectCharter`. | `0` = intake/sealed; `2` = validation/missing exclusion error |
 | `jezz audit <dossier.json>` | Independently verify 5-phase `EngineeringDossier` invariants, write-scope confinement, `LVS` target equivalence, and dual SHA-256 + Z3 `CertificateOfOccupancy` seal. | `0` = `OCCUPANCY_SEALED`; `1` = `BLOCKED` |
@@ -29,7 +29,7 @@ Start via `jezz mcp --root <workspace>`. Every file operation is confined to `--
 | MCP Tool | Phase / Role | Description |
 | :--- | :---: | :--- |
 | `jbc_preview_source` | III / IV | Overlay an unsaved `.py`/`.ts`/`.tsx`/`.rs`/`.go` buffer onto the workspace graph in memory to catch per-unit hazards, `JBC-COG-003`/`006` cycles, and taint flows prior to writing to disk. |
-| `jbc_prove_contracts` | III / V | Run bounded Z3 SMT symbolic verification over workspace or unsaved in-memory buffer contracts (`PROVED_DEDUCTIVE`, `BOUNDED_BY_PBT`, `COUNTEREXAMPLE_FOUND`, `VACUOUS_CONTRACT`). |
+| `jbc_prove_contracts` | III / V | Run bounded Z3 SMT symbolic verification over workspace or unsaved in-memory buffer contracts (`PROVED_DEDUCTIVE`, `SCHEMA_NON_VACUOUS`, `UNPROVED_OPAQUE`, `COUNTEREXAMPLE_FOUND`, `VACUOUS_CONTRACT`). |
 | `jbc_inspect_differential` | II / V | Git-aware Differential Occupancy Ratchet (`changed_since="HEAD"` or `staged=True`). |
 | `jbc_inspect_workspace` | II / V | Full-workspace `JBC` Edition `1.3` Rough-In inspection with optional `permit_path` and `as_of` sunset date. |
 | `jbc_extract_blueprint` | I / II | Extract `BlueprintGraph` JSON/Markdown/HTML (`A-1` Floor Plan & `E-1` Wiring Schematic) with optional `redlines_path`. |
@@ -81,6 +81,8 @@ anthropic = "op://Engineering/Anthropic/credential"
 | `profile` | `""` | `"standard"` or `"strict_internal"`. |
 | `permit` | `""` | Relative path to a `CodePermit` JSON file. |
 | `as-of` | `""` | ISO-8601 date (`YYYY-MM-DD`) for `CodeVariance` sunset evaluation. |
+| `final-gates` | `"false"` | Execute ecosystem static-type and dynamic test-suite gates via `jezz inspect --final` (`32/32` `JBC` v1.3 provisions). |
 | `blueprint-target` | `""` | Relative path to target `BlueprintGraph` JSON for `LVS` gate enforcement. |
 | `prove` | `""` | Z3 contract gate mode: `""` (off), `"check"`, or `"require-deductive"`. |
+| `prove-symbol` | `""` | Optional symbol filter passed to `jezz prove --symbol` when scoping `require-deductive` to pure callables. |
 | `dossier` | `""` | Relative path to `EngineeringDossier` JSON verified via `jezz audit`. |

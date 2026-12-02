@@ -161,7 +161,7 @@ def test_polyglot_deductive_proofs_across_python_ts_rust_and_go() -> None:
     by_sym = {r.symbol: r for r in report.results}
     assert by_sym["net_after_fee"].status == ContractProofStatus.PROVED_DEDUCTIVE
     assert by_sym["echo_op_uri"].status == ContractProofStatus.PROVED_DEDUCTIVE
-    assert by_sym["FeeQuoteSchema"].status == ContractProofStatus.BOUNDED_BY_PBT
+    assert by_sym["FeeQuoteSchema"].status == ContractProofStatus.SCHEMA_NON_VACUOUS
     assert by_sym["applyDiscount"].status == ContractProofStatus.PROVED_DEDUCTIVE
     assert by_sym["settle_bps"].status == ContractProofStatus.PROVED_DEDUCTIVE
     assert by_sym["RemainingQuota"].status == ContractProofStatus.PROVED_DEDUCTIVE

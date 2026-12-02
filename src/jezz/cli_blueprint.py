@@ -763,7 +763,10 @@ def register_prove_parser(parser: GuardedArgParser) -> None:
         dest="require_deductive",
         action="store_true",
         default=False,
-        help="Fail closed (exit 1) unless >= 1 obligation is proved deductively (UNSAT).",
+        help=(
+            "Fail closed (exit 1) unless >= 1 callable is proved deductively (UNSAT) "
+            "and 0 callable obligations remain unproved."
+        ),
     )
     parser.add_argument(
         "--write-json",
@@ -810,7 +813,7 @@ def handle_prove_command(
     _write_out_line(streams.stdout, rendered)
     if report.has_failures:
         return 1
-    if bool(ns.require_deductive) and report.proved_deductive_count < 1:
+    if bool(ns.require_deductive) and not report.all_callables_proved_deductively:
         return 1
     return 0
 

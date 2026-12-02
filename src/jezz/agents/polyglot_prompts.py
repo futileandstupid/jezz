@@ -1,4 +1,4 @@
-"""Language-conditioned JBC v1.2 statutory briefs, exemplars, and path helpers for PCE agents."""
+"""Language-conditioned JBC v1.3 statutory briefs, exemplars, and path helpers for PCE agents."""
 
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -65,7 +65,7 @@ _LAYOUT_HINTS: Final[Mapping[SupportedLanguage, str]] = MappingProxyType(
 )
 
 JBC_TYPESCRIPT_BRIEF: Final[str] = (
-    "JBC v1.2 TypeScript Statutory Requirements: "
+    "JBC v1.3 TypeScript Statutory Requirements: "
     "(1) Annotate 100% of function/method parameters and return types explicitly; never use "
     "'any', 'as unknown as', 'object', or 'Record<string, unknown>'. "
     "(2) Every public function accepting string/number/array inputs MUST enforce an explicit "
@@ -84,7 +84,7 @@ JBC_TYPESCRIPT_BRIEF: Final[str] = (
 )
 
 JBC_TYPESCRIPT_EXEMPLAR: Final[str] = (
-    "Canonical JBC v1.2 TypeScript Idioms:\n"
+    "Canonical JBC v1.3 TypeScript Idioms:\n"
     "```typescript\n"
     "export interface CreditRequest {\n"
     "  readonly accountId: string;\n"
@@ -123,7 +123,7 @@ JBC_TYPESCRIPT_EXEMPLAR: Final[str] = (
 )
 
 JBC_RUST_BRIEF: Final[str] = (
-    "JBC v1.2 Rust Statutory Requirements: "
+    "JBC v1.3 Rust Statutory Requirements: "
     "(1) Zero 'unsafe', zero '.unwrap()' or '.expect(...)' in non-test src/ modules, zero "
     "'panic!(...)'/'todo!(...)'/'unimplemented!(...)', zero 'println!'/'dbg!', zero "
     "'#[allow(...)]', and zero 'static mut'. "
@@ -143,7 +143,7 @@ JBC_RUST_BRIEF: Final[str] = (
 )
 
 JBC_RUST_EXEMPLAR: Final[str] = (
-    "Canonical JBC v1.2 Rust Idioms:\n"
+    "Canonical JBC v1.3 Rust Idioms:\n"
     "```rust\n"
     "#[derive(Debug, Clone, PartialEq, Eq)]\n"
     "pub enum LedgerError {\n"
@@ -177,7 +177,7 @@ JBC_RUST_EXEMPLAR: Final[str] = (
 )
 
 JBC_GO_BRIEF: Final[str] = (
-    "JBC v1.2 Go Statutory Requirements: "
+    "JBC v1.3 Go Statutory Requirements: "
     "(1) Zero 'any' / 'interface{}', zero 'map[string]any', zero 'unsafe.Pointer', zero "
     "'panic(...)' in library code, zero 'fmt.Println', zero '//nolint', and zero package-level "
     "mutable 'var' (sentinel 'var ErrX = errors.New(\"...\")' is permitted). "
@@ -197,7 +197,7 @@ JBC_GO_BRIEF: Final[str] = (
 )
 
 JBC_GO_EXEMPLAR: Final[str] = (
-    "Canonical JBC v1.2 Go Idioms:\n"
+    "Canonical JBC v1.3 Go Idioms:\n"
     "```go\n"
     "package ledger\n\n"
     "import (\n"
@@ -275,7 +275,7 @@ _POLYGLOT_SYNTHESIZE_ROLE: Final[str] = (
 
 _POLYGLOT_REFACTOR_ROLE: Final[str] = (
     "Renovate the existing non-test implementation file(s) shown in 'Existing Authorized File "
-    "Snapshots' so every file achieves zero JBC v1.2 violations while preserving public symbol "
+    "Snapshots' so every file achieves zero JBC v1.3 violations while preserving public symbol "
     "names, call signatures compatible with locked tests, and observable domain semantics. Do "
     "NOT modify test files or call read/list tools on already-inlined files. Remediate every "
     "cited baseline RED_TAG finding (explicit types, boundary guards, strict schemas, total "

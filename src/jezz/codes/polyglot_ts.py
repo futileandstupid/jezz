@@ -1,4 +1,4 @@
-"""TypeScript (.ts/.tsx) tree-sitter CST extractor for JBC v1.2 inspection."""
+"""TypeScript (.ts/.tsx) tree-sitter CST extractor for JBC v1.3 inspection."""
 
 import re
 from collections.abc import Sequence
@@ -121,47 +121,6 @@ _TS_STRIP_EXT_RE: Final[re.Pattern[str]] = re.compile(r"\.(?:tsx|ts|jsx|js|mjs)$
 _TS_TEST_ASSERT_RE: Final[re.Pattern[str]] = re.compile(
     r"\b(?:expect|expectTypeOf|assert\w*|verify\w*|check\w*)\s*[<.(]|\brejects\.|\bthrows\("
 )
-_INLINE_VARIANCE_RE: Final[re.Pattern[str]] = re.compile(
-    r"([<,][ \t]*)(in[ \t]+out|out|in)(?=[ \t]+[A-Za-z_$][A-Za-z0-9_$]*\s*(?:extends\b|=|,|>))"
-)
-_LINE_VARIANCE_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?m)^([ \t]*)(in[ \t]+out|out|in)(?=[ \t]+[A-Za-z_$][A-Za-z0-9_$]*\s*(?:extends\b|=|,|>))"
-)
-_EXPORT_TYPE_STAR_RE: Final[re.Pattern[str]] = re.compile(
-    r"\bexport[ \t]+type[ \t]+\*([ \t]+(?:as[ \t]+\w+[ \t]+)?from\b)"
-)
-_ASI_NEXT_GENERIC_RE: Final[re.Pattern[str]] = re.compile(
-    r"([^\s;,{(\[|&?:=/])((?:\n[ \t]*(?://[^\n]*|/\*[^\n]*\*/)?){0,6}\n[ \t]*<\s*[A-Za-z_$])"
-)
-
-
-def _normalize_modern_ts_for_cst(source: str) -> str:
-    bridged = _EXPORT_TYPE_STAR_RE.sub(r"export      *\1", source)
-    bridged = _INLINE_VARIANCE_RE.sub(lambda m: m.group(1) + (" " * len(m.group(2))), bridged)
-    bridged = _LINE_VARIANCE_RE.sub(lambda m: m.group(1) + (" " * len(m.group(2))), bridged)
-    for _ in range(8):
-        nxt = _ASI_NEXT_GENERIC_RE.sub(r"\1;\2", bridged)
-        if nxt == bridged:
-            break
-        bridged = nxt
-    return bridged
-
-
-def _parse_ts_root_with_modern_bridge(
-    ts_lang: ts.Language,
-    file_path: str,
-    source: str,
-) -> ts.Node:
-    parser = ts.Parser(ts_lang)
-    fast_tree = parser.parse(source.encode("utf-8"))
-    if not fast_tree.root_node.has_error:
-        return fast_tree.root_node
-    bridged = _normalize_modern_ts_for_cst(source)
-    if bridged != source:
-        bridged_tree = parser.parse(bridged.encode("utf-8"))
-        if not bridged_tree.root_node.has_error:
-            return bridged_tree.root_node
-    return parse_cst_root(ts_lang, SupportedLanguage.TYPESCRIPT, file_path, source)
 
 
 def _derive_ts_module_name(file_path: str) -> str:
@@ -944,7 +903,7 @@ def parse_typescript_unit(
 ) -> PolyglotUnit:
     """Parse a TypeScript ``.ts`` or ``.tsx`` module into a normalized ``PolyglotUnit``."""
     ts_lang = _TSX_LANGUAGE if file_path.lower().endswith(".tsx") else _TS_LANGUAGE
-    root = _parse_ts_root_with_modern_bridge(ts_lang, file_path, source)
+    root = parse_cst_root(ts_lang, SupportedLanguage.TYPESCRIPT, file_path, source)
     is_test = _is_ts_test_path(file_path)
     comments = extract_cst_comments(root, frozenset({"comment"}))
     imports, import_str_ids = _extract_ts_imports(file_path, root, source.splitlines())

@@ -175,7 +175,7 @@ def _register_inspect_subparser(
 ) -> None:
     p_ins = sub.add_parser(
         "inspect",
-        help="Run polyglot JBC v1.2 Rough-In inspection (.py, .ts, .tsx, .rs, .go).",
+        help="Run polyglot JBC v1.3 Rough-In or --final inspection (.py, .ts, .tsx, .rs, .go).",
     )
     p_ins.add_argument("repo_path", type=Path, help="Target repository root directory.")
     p_ins.add_argument("--target-dir", dest="target_dirs", action="append", default=None)
@@ -193,6 +193,23 @@ def _register_inspect_subparser(
         choices=tuple(p.value for p in PermitProfile),
         default=None,
         help="Optional JBC threshold profile ('standard' or 'strict_internal').",
+    )
+    p_ins.add_argument(
+        "--final",
+        dest="final",
+        action="store_true",
+        default=False,
+        help=(
+            "Execute ecosystem static-type and dynamic test-suite gates to enforce all 32 "
+            "JBC v1.3 provisions (including JBC-VRF-005 and JBC-VRF-006)."
+        ),
+    )
+    p_ins.add_argument(
+        "--gate-timeout",
+        dest="gate_timeout",
+        type=float,
+        default=None,
+        help="Per-subprocess gate timeout in seconds ((0, 600], overrides [tool.jezz.gates]).",
     )
     diff_grp = p_ins.add_mutually_exclusive_group()
     diff_grp.add_argument(
@@ -224,7 +241,7 @@ def _register_mcp_subparser(
 ) -> None:
     p_mcp = sub.add_parser(
         "mcp",
-        help="Run the read-only JBC v1.2 & PCE statutory MCP server over stdio.",
+        help="Run the read-only JBC v1.3 & PCE statutory MCP server over stdio.",
     )
     p_mcp.add_argument(
         "--root",
@@ -240,7 +257,7 @@ def build_cli_parser() -> GuardedArgParser:
     """Construct the top-level ``argparse.ArgumentParser`` for all ``jezz`` subcommands."""
     parser = argparse.ArgumentParser(
         prog="jezz",
-        description="Jezz Software Building Code (JBC v1.2) & PCE runtime CLI.",
+        description="Jezz Software Building Code (JBC v1.3) & PCE runtime CLI.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -262,7 +279,7 @@ def build_cli_parser() -> GuardedArgParser:
     _register_workflow_subparser(
         sub,
         name="renovate",
-        help_text="Renovate a brownfield workspace via BHV-17 REFACTOR to JBC v1.2 occupancy.",
+        help_text="Renovate a brownfield workspace via BHV-17 REFACTOR to JBC v1.3 occupancy.",
     )
     _register_benchmark_subparser(sub)
     _register_mcp_subparser(sub)

@@ -20,14 +20,19 @@ from jezz.codes.smt.ir import (
     SmtIte,
     SmtLen,
     SmtProofReport,
+    SmtRegexMatch,
     SmtReturn,
+    SmtRound,
     SmtSort,
     SmtStmt,
+    SmtStrSlice,
     SmtUnary,
     SmtUnaryOp,
     SmtVar,
     SymbolicIntLiteral,
     SymbolicVar,
+    TypeBoundSpec,
+    build_bound_exprs,
     compute_smt_proof_digest,
 )
 from jezz.codes.smt.solver import clamp_solver_timeout_ms, discharge_obligation, prove_obligations
@@ -38,12 +43,10 @@ from jezz.codes.smt.vcgen import (
     prove_workspace_contracts,
 )
 from jezz.codes.smt.vcgen_py import (
-    TypeBoundSpec,
-    build_bound_exprs,
-    extract_comment_directives,
     extract_python_unit_obligations,
     parse_contract_directive_expr,
 )
+from jezz.codes.smt.vcgen_py_ext import extract_comment_directives
 
 __all__ = [
     "SMT_SCHEMA_VERSION",
@@ -65,9 +68,12 @@ __all__ = [
     "SmtIte",
     "SmtLen",
     "SmtProofReport",
+    "SmtRegexMatch",
     "SmtReturn",
+    "SmtRound",
     "SmtSort",
     "SmtStmt",
+    "SmtStrSlice",
     "SmtUnary",
     "SmtUnaryOp",
     "SmtVar",

@@ -1,4 +1,4 @@
-"""Universal JBC v1.2 rule evaluators over normalized PolyglotUnits (TS, Rust, Go)."""
+"""Universal JBC v1.3 rule evaluators over normalized PolyglotUnits (TS, Rust, Go)."""
 
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
@@ -672,7 +672,7 @@ def check_polyglot_unit_code(
     local_roots: Annotated[AbstractSet[IdentifierStr], WIRE_FROZENSET_VALIDATOR] = frozenset(),
     limits: ResolvedComplexityLimits | None = None,
 ) -> list[RawDiscrepancy]:
-    """Evaluate a single per-unit JBC v1.2 provision on ``unit``."""
+    """Evaluate a single per-unit JBC v1.3 provision on ``unit``."""
     direct = [h for h in unit.hazards if h.code_id == code_id]
     if code_id == "JBC-VRF-003":
         return [*direct, *_check_poly_vrf_003(unit, manifest, local_roots)]

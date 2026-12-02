@@ -206,7 +206,7 @@ class ElicitNode(AtomicBehaviorGraphNode[PceGraphDeps, PceWorkflowResult]):
 
 @dataclass
 class BindCodesNode(AtomicBehaviorGraphNode[PceGraphDeps, PceWorkflowResult]):
-    """Phase II (BHV-03 BIND_CODES): Lock JBC v1.2 CodePermit into execution state."""
+    """Phase II (BHV-03 BIND_CODES): Lock JBC v1.3 CodePermit into execution state."""
 
     behavior_kind: ClassVar[BehaviorKind] = BehaviorKind.BIND_CODES
 
@@ -627,7 +627,7 @@ class ReconcileNode(AtomicBehaviorGraphNode[PceGraphDeps, PceWorkflowResult]):
 
 @dataclass
 class VerifyStaticNode(AtomicBehaviorGraphNode[PceGraphDeps, PceWorkflowResult]):
-    """Rough-In Gate (BHV-18 VERIFY_STATIC): Run JBC v1.2 static/AST/cohesion inspection."""
+    """Rough-In Gate (BHV-18 VERIFY_STATIC): Run JBC v1.3 static/AST/cohesion inspection."""
 
     behavior_kind: ClassVar[BehaviorKind] = BehaviorKind.VERIFY_STATIC
 

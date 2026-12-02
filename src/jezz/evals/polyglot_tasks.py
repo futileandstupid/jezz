@@ -89,9 +89,12 @@ def _case_ts_02_escrow_vault() -> tuple[BenchmarkTaskSpec, BenchmarkCaseMetadata
         "readonly action: ActionKind; readonly amountCents: bigint }, interface EscrowLedger "
         "{ readonly principalCents: bigint; readonly heldCents: bigint; readonly releasedCents: "
         "bigint; readonly refundedCents: bigint; readonly state: EscrowState; readonly "
-        "appliedEventIds: readonly string[] }, openEscrow(principalCents: bigint): EscrowLedger, "
-        "and applyEscrowEvent(ledger: EscrowLedger, event: EscrowEvent): EscrowLedger enforcing "
-        "duplicate eventId idempotency, principal conservation, and frozen/closed payout guards."
+        "appliedEventIds: readonly string[] }, openEscrow(principalCents: bigint): EscrowLedger "
+        "(throwing on principalCents <= 0n), and applyEscrowEvent(ledger: EscrowLedger, event: "
+        "EscrowEvent): EscrowLedger: duplicate eventId returns ledger unchanged in any state; "
+        "freeze/unfreeze require amountCents === 0n; release/refund require funded state "
+        "(frozen/closed throw) and 1n <= amountCents <= heldCents, setting closed iff "
+        "heldCents === 0n while conserving principalCents."
     )
     mandate = EngineeringMandate(
         mandate_id="MND-TRACK17-TS-ESCROW",
@@ -159,7 +162,12 @@ def _case_rs_01_bps_split() -> tuple[BenchmarkTaskSpec, BenchmarkCaseMetadata]:
         "Internal } (35, 20, 10, 3, 0 bps), pub struct SplitAllocation { pub fee_cents: i128, "
         "pub net_cents: i128, pub shares_cents: Vec<i128> }, pub enum SplitError, and pub fn "
         "allocate_bps_split(gross_cents: i128, tier: FeeTier, weights: &[i128]) -> "
-        "Result<SplitAllocation, SplitError> without unwrap()/expect()/panic! in library code."
+        "Result<SplitAllocation, SplitError> without unwrap()/expect()/panic! in library code. "
+        "Return Err on gross_cents < 0, empty weights, or weight <= 0; compute exact integer "
+        "fee_cents = (gross_cents * bps) / 10_000, net_cents = gross_cents - fee_cents, base_i = "
+        "(net_cents * weights[i]) / sum(weights), and distribute rem = net_cents - sum(base) as "
+        "+1 cent to prefix indices 0 .. rem - 1 so fee_cents + shares_cents.iter().sum() == "
+        "gross_cents."
     )
     mandate = EngineeringMandate(
         mandate_id="MND-TRACK17-RS-BPS-SPLIT",
@@ -169,8 +177,9 @@ def _case_rs_01_bps_split() -> tuple[BenchmarkTaskSpec, BenchmarkCaseMetadata]:
             DomainInvariant(
                 invariant_id="INV-001",
                 statement=(
-                    "For all non-negative gross_cents and positive weights, allocate_bps_split "
-                    "returns Ok where fee_cents + shares_cents.iter().sum() == gross_cents."
+                    "For all non-negative gross_cents and positive weights, fee_cents == "
+                    "(gross_cents * bps) / 10_000, remainder cents allocate +1 to prefix "
+                    "0 .. rem - 1, and fee_cents + shares_cents.iter().sum() == gross_cents."
                 ),
                 verification_symbol="test_bps_split_conserves_cents",
             ),
@@ -225,9 +234,12 @@ def _case_rs_02_escrow_fsm() -> tuple[BenchmarkTaskSpec, BenchmarkCaseMetadata]:
         "ActionKind, pub amount_cents: i64 }, pub struct EscrowLedger { pub principal_cents: i64, "
         "pub held_cents: i64, pub released_cents: i64, pub refunded_cents: i64, pub state: "
         "EscrowState, pub applied_event_ids: Vec<String> }, pub enum EscrowError, pub fn "
-        "open_escrow(principal_cents: i64) -> Result<EscrowLedger, EscrowError>, and pub fn "
-        "apply_escrow_event(ledger: &EscrowLedger, event: &EscrowEvent) -> "
-        "Result<EscrowLedger, EscrowError>."
+        "open_escrow(principal_cents: i64) -> Result<EscrowLedger, EscrowError> (Err when "
+        "principal_cents <= 0), and pub fn apply_escrow_event(ledger: &EscrowLedger, event: "
+        "&EscrowEvent) -> Result<EscrowLedger, EscrowError>: duplicate event_id returns "
+        "Ok(ledger.clone()) unchanged in any state; Closed rejects new events; Freeze/Unfreeze "
+        "require amount_cents == 0; Release/Refund require Funded (Frozen/Closed payouts return "
+        "Err) and 1 <= amount_cents <= held_cents, setting Closed iff held_cents == 0."
     )
     mandate = EngineeringMandate(
         mandate_id="MND-TRACK17-RS-ESCROW",
@@ -296,7 +308,11 @@ def _case_go_01_bps_split() -> tuple[BenchmarkTaskSpec, BenchmarkCaseMetadata]:
         "'sovereign' (3 bps), TierInternal='internal' (0 bps); type SplitAllocation struct { "
         "FeeCents int64; NetCents int64; SharesCents []int64 }; and func AllocateBpsSplit("
         "grossCents int64, tier FeeTier, weights []int64) (SplitAllocation, error) returning an "
-        "error on negative grossCents, unknown tier, empty weights, or weight <= 0."
+        "error on negative grossCents, unknown tier, empty weights, or weight <= 0. Compute "
+        "exact int64 FeeCents = (grossCents * bps) / 10_000, NetCents = grossCents - FeeCents, "
+        "base_i = (NetCents * weights[i]) / sum(weights), and distribute rem = NetCents - "
+        "sum(base) as +1 cent to prefix indices 0 .. rem - 1 so FeeCents + sum(SharesCents) == "
+        "grossCents."
     )
     mandate = EngineeringMandate(
         mandate_id="MND-TRACK17-GO-BPS-SPLIT",
@@ -307,7 +323,8 @@ def _case_go_01_bps_split() -> tuple[BenchmarkTaskSpec, BenchmarkCaseMetadata]:
                 invariant_id="INV-001",
                 statement=(
                     "For all valid grossCents, FeeTier constants, and positive weights, "
-                    "FeeCents + sum(SharesCents) == grossCents."
+                    "FeeCents == (grossCents * bps) / 10_000, remainder cents allocate +1 to "
+                    "prefix 0 .. rem - 1, and FeeCents + sum(SharesCents) == grossCents."
                 ),
                 verification_symbol="TestBpsSplitConservesCents",
             ),

@@ -5,6 +5,7 @@ import importlib
 import importlib.abc
 import importlib.machinery
 import importlib.util
+import os
 import shutil
 import subprocess
 import sys
@@ -305,6 +306,23 @@ class InProcessGateRunner:
         )
 
 
+def _resolve_python_gate_invocation(
+    repo_root: Path,
+    args: tuple[str, ...],
+) -> tuple[tuple[str, ...], dict[str, str] | None]:
+    has_venv = False
+    with contextlib.suppress(ValueError):
+        has_venv = ContainedPath.from_parts(repo_root, ".venv").resolved_path.is_dir()
+    if has_venv:
+        clean_env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
+        return ("uv", "run", "--no-sync", *args), clean_env
+    src_dir = ContainedPath.from_parts(repo_root, "src").resolved_path
+    py_entry = str(src_dir) if src_dir.is_dir() else str(repo_root.resolve())
+    prior = os.environ.get("PYTHONPATH", "")
+    merged_py = f"{py_entry}{os.pathsep}{prior}" if prior else py_entry
+    return (sys.executable, "-m", *args), {**os.environ, "PYTHONPATH": merged_py}
+
+
 class UvSubprocessGateRunner:
     """Production dynamic gate runner invoking ``uv run`` subprocesses with hard timeouts."""
 
@@ -327,15 +345,29 @@ class UvSubprocessGateRunner:
         fallback_checks: int,
     ) -> GateAttestation:
         ceil_ms = max(60_000.0, self._timeout_sec * 1000.0)
+        cmd, gate_env = _resolve_python_gate_invocation(repo_root, args)
         t0 = time.perf_counter()
         try:
             proc = subprocess.run(
-                ("uv", "run", *args),
+                cmd,
                 cwd=repo_root,
+                env=gate_env,
                 capture_output=True,
                 text=True,
                 check=False,
                 timeout=self._timeout_sec,
+            )
+        except FileNotFoundError:
+            return GateAttestation(
+                gate_kind=gate_kind,
+                tool_name=tool_name,
+                passed=False,
+                exit_code=127,
+                checks_executed=max(1, fallback_checks),
+                duration_ms=max(0.05, (time.perf_counter() - t0) * 1000.0),
+                max_duration_ms=ceil_ms,
+                peak_memory_kb=1024,
+                summary=f"Required gate binary '{cmd[0]}' not found on PATH.",
             )
         except subprocess.TimeoutExpired:
             return GateAttestation(
@@ -793,11 +825,11 @@ def _tool_consult_building_code(
     ctx: RunContext[JezzAgentDeps],
     code_id: IdentifierStr,
 ) -> BoundedText:
-    """Retrieve the normative Jezz Software Building Code (JBC v1.2) clause for ``code_id``."""
+    """Retrieve the normative Jezz Software Building Code (JBC v1.3) clause for ``code_id``."""
     _ = ctx
     code = CODE_BOOK.get(code_id.strip().upper())
     if code is None:
-        return f"# NOT_FOUND: '{code_id}' is not a registered JBC v1.2 code identifier."
+        return f"# NOT_FOUND: '{code_id}' is not a registered JBC v1.3 code identifier."
     refs = ", ".join(f"{r.body.value} {r.clause}" for r in code.standard_refs)
     return (
         f"{code.code_id} ({code.severity.value}) — {code.title}\n"
@@ -856,7 +888,7 @@ def _tool_preview_rough_in(
     rel_path: IdentifierStr,
     candidate_source: SourceCodeText,
 ) -> BoundedText:
-    """Run deterministic polyglot JBC v1.2 rough-in and import inspection without writing."""
+    """Run deterministic polyglot JBC v1.3 rough-in and import inspection without writing."""
     try:
         unit = parse_any_source_unit(rel_path, candidate_source)
     except (SyntaxError, ValueError) as exc:

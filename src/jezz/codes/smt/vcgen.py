@@ -44,15 +44,15 @@ from jezz.codes.smt.ir import (
     SmtUnary,
     SmtUnaryOp,
     SymbolicVar,
+    TypeBoundSpec,
+    build_bound_exprs,
 )
 from jezz.codes.smt.solver import prove_obligations
 from jezz.codes.smt.vcgen_py import (
-    TypeBoundSpec,
-    build_bound_exprs,
-    extract_comment_directives,
     extract_python_unit_obligations,
     parse_contract_directive_expr,
 )
+from jezz.codes.smt.vcgen_py_ext import extract_comment_directives
 from jezz.guards import IdentifierStr, LoopBudget, jezz_callable
 
 _MAX_CST_DEPTH: Final[int] = 64
@@ -644,7 +644,7 @@ def _select_poly_body_lowering(
     if unmodeled:
         return None, 0, f"Parameter '{unmodeled}' uses composite/non-scalar type."
     if op_pre:
-        return None, 0, "Precondition directive uses opaque syntax; deferred to PBT."
+        return None, 0, "Precondition directive uses opaque syntax; callable body unproved."
     if body_node is None:
         return None, 0, "Callable CST body unavailable."
     ctx = _CstLowerCtx(
@@ -764,11 +764,12 @@ def _extract_zod_schema_obligations(unit: PolyglotUnit) -> list[ContractObligati
                     line=max(1, line_no),
                     language=SupportedLanguage.TYPESCRIPT,
                     symbol=schema_name,
+                    is_schema_obligation=True,
                     variables=tuple(vars_out),
                     preconditions=tuple(bounds_out),
                     postconditions=(),
                     body_stmts=None,
-                    opaque_reason="Zod schema domain non-vacuity verified.",
+                    opaque_reason="Zod schema domain bounds satisfiable (non-vacuous).",
                 )
             )
     return out

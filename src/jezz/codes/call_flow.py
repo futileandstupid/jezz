@@ -1,4 +1,4 @@
-"""Whole-workspace polyglot inter-procedural call-flow & taint propagation engine (JBC v1.2)."""
+"""Whole-workspace polyglot inter-procedural call-flow & taint propagation engine (JBC v1.3)."""
 
 import re
 from collections.abc import Mapping, Sequence
