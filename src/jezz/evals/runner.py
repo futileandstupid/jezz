@@ -42,6 +42,7 @@ from jezz.guards import (
     BudgetExceededError,
     IdentifierStr,
     InstanceGuard,
+    LoopBudget,
     jezz_callable,
 )
 
@@ -58,6 +59,43 @@ _RECOVERABLE_ARM_ERRORS = (
     ArithmeticError,
     OSError,
 )
+
+
+def _extract_recoverable_group_note(group: ExceptionGroup[Exception]) -> str | None:
+    leaves: list[Exception] = []
+    stack: list[Exception] = list(group.exceptions)
+    budget = LoopBudget(max_steps=64)
+    while stack:
+        budget.tick()
+        curr = stack.pop()
+        if isinstance(curr, ExceptionGroup):
+            stack.extend(curr.exceptions)
+        else:
+            leaves.append(curr)
+    if not leaves or not all(isinstance(item, _RECOVERABLE_ARM_ERRORS) for item in leaves):
+        return None
+    first = leaves[0]
+    return f"ExceptionGroup({type(first).__name__}): {str(first)[:260]}"
+
+
+def _failed_arm_metrics(
+    arm: BenchmarkArm,
+    spec_lines: int,
+    elapsed: float,
+    note: str,
+) -> ArmExecutionMetrics:
+    return ArmExecutionMetrics(
+        arm=arm,
+        completed_cleanly=False,
+        sdd_markdown_valid=False,
+        spec_review_lines=spec_lines,
+        requests=0,
+        tool_calls=0,
+        input_tokens=0,
+        output_tokens=0,
+        wall_clock_sec=elapsed,
+        failure_note=note[:320],
+    )
 
 
 @dataclass(frozen=True)
@@ -174,18 +212,18 @@ async def run_sdd_control_case(
         )
     except _RECOVERABLE_ARM_ERRORS as exc:
         elapsed = time.perf_counter() - t0
-        metrics = ArmExecutionMetrics(
-            arm=BenchmarkArm.SDD_PROSE,
-            completed_cleanly=False,
-            sdd_markdown_valid=False,
-            spec_review_lines=0,
-            requests=0,
-            tool_calls=0,
-            input_tokens=0,
-            output_tokens=0,
-            wall_clock_sec=elapsed,
-            failure_note=f"{type(exc).__name__}: {str(exc)[:300]}",
+        metrics = _failed_arm_metrics(
+            BenchmarkArm.SDD_PROSE,
+            0,
+            elapsed,
+            f"{type(exc).__name__}: {str(exc)[:300]}",
         )
+    except ExceptionGroup as group_exc:
+        note = _extract_recoverable_group_note(group_exc)
+        if note is None:
+            raise
+        elapsed = time.perf_counter() - t0
+        metrics = _failed_arm_metrics(BenchmarkArm.SDD_PROSE, 0, elapsed, note)
     outcome = grade_workspace_artifacts(ws.resolved_path, task, metrics, deps.verifier)
     _record_outcome_telemetry(outcome)
     return outcome
@@ -265,7 +303,7 @@ async def run_pce_treatment_case(
     model: GuardedModel,
     deps: GuardedHarnessDeps,
 ) -> ArmRunOutcome:
-    """Execute one benchmark Case under the Jezz PCE + JBC v1.2 Treatment Arm."""
+    """Execute one benchmark Case under the Jezz PCE + JBC v1.3 Treatment Arm."""
     ws = provision_scratch_workspace(
         deps.work_root,
         f"pce_{task.case_id}",
@@ -321,18 +359,18 @@ async def run_pce_treatment_case(
         )
     except _RECOVERABLE_ARM_ERRORS as exc:
         elapsed = time.perf_counter() - t0
-        metrics = ArmExecutionMetrics(
-            arm=BenchmarkArm.JEZZ_PCE,
-            completed_cleanly=False,
-            sdd_markdown_valid=False,
-            spec_review_lines=mandate_lines,
-            requests=0,
-            tool_calls=0,
-            input_tokens=0,
-            output_tokens=0,
-            wall_clock_sec=elapsed,
-            failure_note=f"{type(exc).__name__}: {str(exc)[:300]}",
+        metrics = _failed_arm_metrics(
+            BenchmarkArm.JEZZ_PCE,
+            mandate_lines,
+            elapsed,
+            f"{type(exc).__name__}: {str(exc)[:300]}",
         )
+    except ExceptionGroup as group_exc:
+        note = _extract_recoverable_group_note(group_exc)
+        if note is None:
+            raise
+        elapsed = time.perf_counter() - t0
+        metrics = _failed_arm_metrics(BenchmarkArm.JEZZ_PCE, mandate_lines, elapsed, note)
     outcome = grade_workspace_artifacts(ws.resolved_path, task, metrics, deps.verifier)
     _record_outcome_telemetry(outcome)
     return outcome
@@ -441,11 +479,7 @@ def _metric_row(label: str, ctrl_val: str, treat_val: str) -> str:
     return f"| {label} | {ctrl_val} | {treat_val} |"
 
 
-@jezz_callable
-def format_ab_benchmark_markdown(comparison: AbBenchmarkComparison) -> BoundedText:
-    """Render an executive Markdown report comparing Control (SDD) vs. Treatment (PCE)."""
-    c = comparison.control_summary
-    t = comparison.treatment_summary
+def _build_neutral_summary_lines(c: ArmAggregateSummary, t: ArmAggregateSummary) -> list[str]:
     c_orc = f"`{c.cases_oracle_passed}/{c.cases_total}` (`{c.mean_oracle_survival_rate:.1%}`)"
     t_orc = f"`{t.cases_oracle_passed}/{t.cases_total}` (`{t.mean_oracle_survival_rate:.1%}`)"
     c_tok = f"`{c.total_input_tokens:,}` / `{c.total_output_tokens:,}`"
@@ -458,31 +492,14 @@ def format_ab_benchmark_markdown(comparison: AbBenchmarkComparison) -> BoundedTe
         f"`{t.total_cache_read_tokens:,}` (`{t.cache_hit_ratio:.1%}`) "
         f"/ `{t.effective_billed_input_tokens:,.0f}`"
     )
-    lines = [
-        f"# Controlled A/B Benchmark — `{comparison.model_label}`",
-        "",
-        "## Aggregate Comparison (`Control: Prose SDD` vs. `Treatment: Jezz PCE`)",
+    return [
+        "### Methodology-Neutral Correctness & Cost (`Compiler`, `Self-Tests`, `Held-Out Oracle`)",
         "",
         "| Metric | Control (`SDD` Prose) | Treatment (`Jezz PCE`) |",
         "| :--- | :---: | :---: |",
-        _metric_row(
-            "JBC v1.2 Occupiable Cases (`0` violations)",
-            f"`{c.cases_jbc_occupiable}/{c.cases_total}`",
-            f"`{t.cases_jbc_occupiable}/{t.cases_total}`",
-        ),
-        _metric_row(
-            "Cases with Zero `LIFE_SAFETY` Defects",
-            f"`{c.cases_zero_life_safety}/{c.cases_total}`",
-            f"`{t.cases_zero_life_safety}/{t.cases_total}`",
-        ),
-        _metric_row(
-            "Total `LIFE_SAFETY` / All JBC Violations",
-            f"`{c.total_life_safety_violations}` / `{c.total_jbc_violations}`",
-            f"`{t.total_life_safety_violations}` / `{t.total_jbc_violations}`",
-        ),
         _metric_row("Held-Out Property Oracle Pass Rate", c_orc, t_orc),
         _metric_row(
-            "Static Typecheck Pass Rate",
+            "Static Typecheck / Compiler Pass Rate",
             f"`{c.cases_mypy_strict_passed}/{c.cases_total}`",
             f"`{t.cases_mypy_strict_passed}/{t.cases_total}`",
         ),
@@ -490,11 +507,6 @@ def format_ab_benchmark_markdown(comparison: AbBenchmarkComparison) -> BoundedTe
             "Arm Self-Tests Pass Rate",
             f"`{c.cases_self_tests_passed}/{c.cases_total}`",
             f"`{t.cases_self_tests_passed}/{t.cases_total}`",
-        ),
-        _metric_row(
-            "Mean Max Cognitive Complexity / `elif`s",
-            f"`{c.mean_max_cognitive_complexity}` / `{c.total_elif_branches}`",
-            f"`{t.mean_max_cognitive_complexity}` / `{t.total_elif_branches}`",
         ),
         _metric_row(
             "Mean Human-Reviewed Spec Lines",
@@ -508,6 +520,51 @@ def format_ab_benchmark_markdown(comparison: AbBenchmarkComparison) -> BoundedTe
             f"`{c.mean_wall_clock_sec}s`",
             f"`{t.mean_wall_clock_sec}s`",
         ),
+    ]
+
+
+def _build_statutory_summary_lines(c: ArmAggregateSummary, t: ArmAggregateSummary) -> list[str]:
+    return [
+        "### JBC v1.3 Statutory Conformance (`jezz` Codebook)",
+        "",
+        "| Statutory Metric | Control (`SDD` Prose) | Treatment (`Jezz PCE`) |",
+        "| :--- | :---: | :---: |",
+        _metric_row(
+            "JBC v1.3 Occupiable Cases (`0` violations)",
+            f"`{c.cases_jbc_occupiable}/{c.cases_total}`",
+            f"`{t.cases_jbc_occupiable}/{t.cases_total}`",
+        ),
+        _metric_row(
+            "Cases with Zero `LIFE_SAFETY` Defects",
+            f"`{c.cases_zero_life_safety}/{c.cases_total}`",
+            f"`{t.cases_zero_life_safety}/{t.cases_total}`",
+        ),
+        _metric_row(
+            "Total `LIFE_SAFETY` / All JBC Violations",
+            f"`{c.total_life_safety_violations}` / `{c.total_jbc_violations}`",
+            f"`{t.total_life_safety_violations}` / `{t.total_jbc_violations}`",
+        ),
+        _metric_row(
+            "Mean Max Cognitive Complexity / `elif`s",
+            f"`{c.mean_max_cognitive_complexity}` / `{c.total_elif_branches}`",
+            f"`{t.mean_max_cognitive_complexity}` / `{t.total_elif_branches}`",
+        ),
+    ]
+
+
+@jezz_callable
+def format_ab_benchmark_markdown(comparison: AbBenchmarkComparison) -> BoundedText:
+    """Render an executive Markdown report comparing Control (SDD) vs. Treatment (PCE)."""
+    c = comparison.control_summary
+    t = comparison.treatment_summary
+    lines = [
+        f"# Controlled A/B Benchmark — `{comparison.model_label}`",
+        "",
+        "## Aggregate Comparison (`Control: Prose SDD` vs. `Treatment: Jezz PCE`)",
+        "",
+        *_build_neutral_summary_lines(c, t),
+        "",
+        *_build_statutory_summary_lines(c, t),
         "",
         "## Per-Case Breakdown",
         "",

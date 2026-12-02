@@ -1,4 +1,4 @@
-"""Hexagonal LanguageAdapterPort registry decoupling JBC v1.2 across Python, TS, Rust, and Go."""
+"""Hexagonal LanguageAdapterPort registry decoupling JBC v1.3 across Python, TS, Rust, and Go."""
 
 import ast
 from collections.abc import Callable, Mapping

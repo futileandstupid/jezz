@@ -35,6 +35,10 @@ inputs:
     description: "Optional ISO-8601 date (YYYY-MM-DD) for CodeVariance sunset enforcement."
     required: false
     default: ""
+  final-gates:
+    description: "Execute ecosystem static-type and dynamic test-suite gates via 'jezz inspect --final' to enforce all 32 JBC v1.3 provisions."
+    required: false
+    default: "false"
   dossier:
     description: "Optional relative path to a 5-phase PCE EngineeringDossier JSON file to verify via 'jezz audit'."
     required: false
@@ -45,6 +49,10 @@ inputs:
     default: ""
   prove:
     description: "Optional Z3 SMT contract proof mode: '' (disabled), 'check', or 'require-deductive'."
+    required: false
+    default: ""
+  prove-symbol:
+    description: "Optional symbol filter passed to 'jezz prove --symbol' when scoping '--require-deductive' to pure domain symbols."
     required: false
     default: ""
   python-version:
@@ -99,9 +107,11 @@ runs:
         JEZZ_PERMIT: ${{ inputs.permit }}
         JEZZ_PROFILE: ${{ inputs.profile }}
         JEZZ_AS_OF: ${{ inputs.as-of }}
+        JEZZ_FINAL_GATES: ${{ inputs.final-gates }}
         JEZZ_DOSSIER: ${{ inputs.dossier }}
         JEZZ_BLUEPRINT_TARGET: ${{ inputs.blueprint-target }}
         JEZZ_PROVE: ${{ inputs.prove }}
+        JEZZ_PROVE_SYMBOL: ${{ inputs.prove-symbol }}
       run: |
         set -euo pipefail
 
@@ -121,6 +131,9 @@ runs:
         fi
         if [[ -n "$JEZZ_AS_OF" ]]; then
           COMMON_ARGS+=(--as-of "$JEZZ_AS_OF")
+        fi
+        if [[ "${JEZZ_FINAL_GATES:-false}" == "true" ]]; then
+          COMMON_ARGS+=(--final)
         fi
 
         run_jezz() {
@@ -208,6 +221,9 @@ runs:
         PROVE_RC=0
         if [[ -n "${JEZZ_PROVE:-}" ]]; then
           PROVE_ARGS=("$JEZZ_WORKDIR")
+          if [[ -n "${JEZZ_PROVE_SYMBOL:-}" ]]; then
+            PROVE_ARGS+=(--symbol "$JEZZ_PROVE_SYMBOL")
+          fi
           if [[ "${JEZZ_PROVE}" == "require-deductive" ]]; then
             PROVE_ARGS+=(--require-deductive)
           elif [[ "${JEZZ_PROVE}" != "check" ]]; then

@@ -40,7 +40,7 @@ from jezz.agents.schemas import (
     PceWorkflowResult,
 )
 from jezz.agents.specialists import GuardedModel
-from jezz.agents.workspace import DynamicGatePort, InProcessGateRunner
+from jezz.agents.workspace import DynamicGatePort, InProcessGateRunner, WorkspaceSandbox
 from jezz.cli_blueprint import handle_blueprint_command, handle_prove_command
 from jezz.cli_interactive import (
     CliIoStreams,
@@ -59,12 +59,13 @@ from jezz.codes.discovery import (
     require_workspace_units,
 )
 from jezz.codes.inspector import BuildingInspector
-from jezz.codes.permits import CodePermit
+from jezz.codes.permits import CodePermit, GateAttestation
 from jezz.codes.polyglot_ir import InspectedUnit, SupportedLanguage
 from jezz.codes.ratchet import (
     DiffBaseMode,
     DifferentialScope,
     GitDiffError,
+    inspect_differential_final,
     inspect_differential_rough_in,
     resolve_git_changed_paths,
 )
@@ -207,14 +208,33 @@ def _require_units(
     return require_workspace_units(repo_path, tuple(raw_dirs or ()), languages=lang_set)
 
 
+def _run_cli_final_gates(
+    ns: argparse.Namespace,
+    resolved_repo: Path,
+    units: Sequence[InspectedUnit],
+    *,
+    scoped_paths: frozenset[str] | None = None,
+) -> tuple[GateAttestation, ...]:
+    gates_cfg = discover_gates_config((resolved_repo, Path.cwd()))
+    gate_timeout = resolve_gate_timeout_sec(
+        getattr(ns, "gate_timeout", None), project_config=gates_cfg
+    )
+    authorized = scoped_paths if scoped_paths is not None else frozenset(u.file_path for u in units)
+    sandbox = WorkspaceSandbox(resolved_repo, authorized)
+    runner = PolyglotSubprocessGateRunner(
+        timeout_sec=gate_timeout,
+        ratchet_to_scope=(scoped_paths is not None),
+    )
+    return runner.run_gates(sandbox, units)
+
+
 def _handle_differential_inspect(
     ns: argparse.Namespace,
     resolved_repo: Path,
     units: Sequence[InspectedUnit],
     inspector: BuildingInspector,
     permit: CodePermit | None,
-    out_stream: io.TextIOBase,
-) -> CliExitCode:
+) -> tuple[str, bool]:
     reference_date = parse_optional_iso_date(ns.as_of)
     staged_only = bool(ns.staged)
     base_ref = str(ns.changed_since) if ns.changed_since is not None else None
@@ -229,28 +249,48 @@ def _handle_differential_inspect(
         base_ref=base_ref,
         reference_date=reference_date,
     )
-    diff_report = inspect_differential_rough_in(inspector, units, scope, permit=permit)
+    if bool(getattr(ns, "final", False)):
+        atts = _run_cli_final_gates(ns, resolved_repo, units, scoped_paths=frozenset(changed_paths))
+        diff_report = inspect_differential_final(
+            inspector, units, scope, attestations=atts, permit=permit
+        )
+    else:
+        diff_report = inspect_differential_rough_in(inspector, units, scope, permit=permit)
     rendered = (
         diff_report.model_dump_json(indent=2)
         if ns.output_format == OutputFormat.JSON
         else diff_report.to_markdown()
     )
-    _write_line(out_stream, rendered)
-    return 0 if diff_report.is_occupiable else 1
+    return rendered, diff_report.is_occupiable
+
+
+def _default_inspect_permit_id(*, is_diff: bool, final_mode: bool) -> str:
+    if is_diff:
+        return "PERMIT-RATCHET"
+    return "PERMIT-FINAL" if final_mode else "PERMIT-ROUGH-IN"
 
 
 def _handle_inspect(ns: argparse.Namespace, streams: CliIoStreams) -> CliExitCode:
     resolved_repo, units = _require_units(ns.repo_path, ns.target_dirs, ns.languages)
     is_diff = ns.changed_since is not None or bool(ns.staged)
-    default_id = "PERMIT-RATCHET" if is_diff else "PERMIT-ROUGH-IN"
+    final_mode = bool(getattr(ns, "final", False))
+    default_id = _default_inspect_permit_id(is_diff=is_diff, final_mode=final_mode)
     permit = _resolve_cli_permit(ns.permit, getattr(ns, "profile", None), default_id=default_id)
     inspector = build_workspace_inspector(resolved_repo, units)
     if is_diff:
-        return _handle_differential_inspect(
-            ns, resolved_repo, units, inspector, permit, streams.stdout
+        rendered_diff, ok_diff = _handle_differential_inspect(
+            ns, resolved_repo, units, inspector, permit
         )
+        _write_line(streams.stdout, rendered_diff)
+        return 0 if ok_diff else 1
     reference_date = parse_optional_iso_date(ns.as_of)
-    report = inspector.inspect_rough_in(units, permit=permit, reference_date=reference_date)
+    if final_mode:
+        atts = _run_cli_final_gates(ns, resolved_repo, units)
+        report = inspector.inspect_final(
+            units, attestations=atts, permit=permit, reference_date=reference_date
+        )
+    else:
+        report = inspector.inspect_rough_in(units, permit=permit, reference_date=reference_date)
     rendered = (
         report.model_dump_json(indent=2)
         if ns.output_format == OutputFormat.JSON
@@ -435,7 +475,7 @@ def _execute_pce_run(
     routing, creds_by_model = _resolve_cli_routing(ns, roots)
     suite = routing.build_suite(lambda m: _instantiate_cli_model(m, creds_by_model[m]))
     budget = PceRuntimeBudget.production_defaults(
-        agent_timeout_sec=min(480.0, timeout_sec),
+        agent_timeout_sec=min(600.0, timeout_sec),
         prompt_cache_mode=routing.prompt_cache,
         ratchet_to_scope=ratchet_flag,
     )
@@ -599,7 +639,7 @@ def _execute_cli_benchmark(ns: argparse.Namespace, work_dir: Path) -> AbBenchmar
     cfg = BenchmarkRunConfig(
         max_concurrency=int(ns.max_concurrency),
         prompt_cache_mode=routing.prompt_cache,
-        agent_timeout_sec=min(480.0, timeout_sec),
+        agent_timeout_sec=min(600.0, timeout_sec),
         sync_workspace_venv=(ns.gate_runner == GateRunnerChoice.SUBPROCESS),
     )
     deps = default_harness_deps(
@@ -636,7 +676,7 @@ def _execute_cli_matrix_benchmark(
     cfg = BenchmarkRunConfig(
         max_concurrency=int(ns.max_concurrency),
         prompt_cache_mode=default_cache,
-        agent_timeout_sec=min(480.0, timeout_sec),
+        agent_timeout_sec=min(600.0, timeout_sec),
         sync_workspace_venv=(ns.gate_runner == GateRunnerChoice.SUBPROCESS),
     )
     ds = _select_benchmark_dataset(ns.case_ids, getattr(ns, "benchmark_language", None))

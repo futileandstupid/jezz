@@ -1,4 +1,4 @@
-"""Rust (.rs) tree-sitter CST extractor for JBC v1.2 inspection."""
+"""Rust (.rs) tree-sitter CST extractor for JBC v1.3 inspection."""
 
 import re
 from collections.abc import Mapping

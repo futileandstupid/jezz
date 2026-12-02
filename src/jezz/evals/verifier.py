@@ -1,10 +1,11 @@
-"""Track 4 & 17: Polyglot workspace provisioning, JBC v1.2 grading, and oracle verification."""
+"""Track 4 & 17: Polyglot workspace provisioning, JBC v1.3 grading, and oracle verification."""
 
 import ast
 import importlib
 import importlib.util
 import inspect
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -135,10 +136,16 @@ def _write_ws_file(ws_root: Path, rel_path: str, content: str) -> ContainedPath:
     return target
 
 
+def _isolated_uv_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
+
+
 def _sync_workspace_uv(resolved_ws: Path) -> None:
+    clean_env = _isolated_uv_env()
     offline = subprocess.run(
         ("uv", "sync", "--offline"),
         cwd=resolved_ws,
+        env=clean_env,
         capture_output=True,
         text=True,
         check=False,
@@ -148,6 +155,7 @@ def _sync_workspace_uv(resolved_ws: Path) -> None:
         online = subprocess.run(
             ("uv", "sync"),
             cwd=resolved_ws,
+            env=clean_env,
             capture_output=True,
             text=True,
             check=False,
@@ -421,6 +429,7 @@ class UvWorkspaceVerifier:
             proc = subprocess.run(
                 argv,
                 cwd=ws_dir,
+                env=_isolated_uv_env(),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -887,7 +896,7 @@ def grade_workspace_artifacts(
     metrics: ArmExecutionMetrics,
     verifier: Annotated[WorkspaceVerifierPort, InstanceGuard(WorkspaceVerifierPort)],
 ) -> ArmRunOutcome:
-    """Run deterministic JBC v1.2 full-book inspection and held-out oracle on ``ws_dir``."""
+    """Run deterministic JBC v1.3 full-book inspection and held-out oracle on ``ws_dir``."""
     resolved_ws = ws_dir.resolve()
     units: tuple[InspectedUnit, ...] = (
         load_workspace_units(resolved_ws, target_dirs=("src", "tests"))

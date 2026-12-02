@@ -47,8 +47,15 @@ jobs:
 
       - name: Enforce JBC Edition 1.3, Z3 Proofs, & Dynamic Suite Gates
         run: |
-          uv run jezz inspect .
-          uv run jezz prove . --require-deductive
+          uv run jezz inspect . --final --gate-timeout 300
+          uv run jezz prove .
+          uv run jezz prove . --symbol clamp_solver_timeout_ms --require-deductive
+          uv run jezz prove . --symbol compute_cache_hit_ratio --require-deductive
+          uv run jezz prove . --symbol compute_effective_billed_input_tokens --require-deductive
+          uv run jezz prove . --symbol compute_input_cost_savings_ratio --require-deductive
+          for tpl in python typescript rust go; do
+            uv run jezz prove "templates/$tpl" --require-deductive
+          done
           uv run mypy .
           uv run ruff check .
           uv run pytest -q --cov=jezz --cov-fail-under=92
@@ -76,6 +83,14 @@ jobs:
         with:
           subject-path: "dist/*"
 
+      - name: Upload SLSA-attested distributions
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: python-package-distributions
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
   publish-pypi:
     name: Publish to PyPI (Trusted Publisher)
     needs: build-dist
@@ -88,16 +103,19 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Download SLSA-attested distributions
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: python-package-distributions
+          path: dist/
 
       - name: Install uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
-      - name: Build and publish distributions via Trusted Publishing
+      - name: Publish attested distributions via Trusted Publishing
         run: |
-          uv build
-          uv publish --trusted-publishing always
+          ls -lh dist/*.whl dist/*.tar.gz
+          uv publish --trusted-publishing always dist/*
 
   sync-templates:
     name: Sync Polyglot GitHub Template Repositories
@@ -125,11 +143,25 @@ jobs:
             exit 0
           fi
           WORK="$(mktemp -d)"
-          cp -R "templates/$TEMPLATE_LANG/." "$WORK/"
-          git -C "$WORK" init -b main
-          git -C "$WORK" config user.name "jezz-release-bot"
-          git -C "$WORK" config user.email "ci@jezz.local"
-          git -C "$WORK" add -A
-          git -C "$WORK" commit -m "chore(template): sync from jezz $RELEASE_TAG"
-          git -C "$WORK" push --force "https://x-access-token:${SYNC_TOKEN}@github.com/${REPO_OWNER}/jezz-template-${TEMPLATE_LANG}.git" main
-          rm -rf "$WORK"
+          trap 'rm -rf "$WORK"' EXIT
+          REMOTE_URL="https://github.com/${REPO_OWNER}/jezz-template-${TEMPLATE_LANG}.git"
+          AUTH_B64="$(printf 'x-access-token:%s' "$SYNC_TOKEN" | base64 | tr -d '\n')"
+          GIT_AUTH=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}")
+          if [[ -n "$(git "${GIT_AUTH[@]}" ls-remote --heads "$REMOTE_URL" main)" ]]; then
+            git "${GIT_AUTH[@]}" clone --branch main --single-branch "$REMOTE_URL" "$WORK/repo"
+            git -C "$WORK/repo" rm -rf --ignore-unmatch .
+          else
+            mkdir -p "$WORK/repo"
+            git -C "$WORK/repo" init -b main
+            git -C "$WORK/repo" remote add origin "$REMOTE_URL"
+          fi
+          cp -R "templates/$TEMPLATE_LANG/." "$WORK/repo/"
+          git -C "$WORK/repo" config user.name "jezz-release-bot"
+          git -C "$WORK/repo" config user.email "ci@jezz.local"
+          git -C "$WORK/repo" add -A
+          if git -C "$WORK/repo" diff --cached --quiet; then
+            echo "No template changes for $TEMPLATE_LANG."
+            exit 0
+          fi
+          git -C "$WORK/repo" commit -m "chore(template): sync from jezz $RELEASE_TAG"
+          git "${GIT_AUTH[@]}" -C "$WORK/repo" push origin main

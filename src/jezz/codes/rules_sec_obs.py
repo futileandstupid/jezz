@@ -2,7 +2,7 @@
 
 import ast
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 from jezz.codes.ast_utils import (
@@ -11,8 +11,11 @@ from jezz.codes.ast_utils import (
     RawDiscrepancy,
     SourceSpan,
     SourceUnit,
+    build_python_symbol_aliases,
+    dotted_expr_name,
     is_enum_class,
     is_pydantic_model_class,
+    resolve_aliased_dotted_name,
 )
 from jezz.guards import jezz_callable
 
@@ -33,7 +36,7 @@ _SQL_SINK_METHODS: Final[frozenset[str]] = frozenset(
 )
 _SAFE_YAML_LOADERS: Final[frozenset[str]] = frozenset({"SafeLoader", "CSafeLoader"})
 _SHELL_BINARIES: Final[frozenset[str]] = frozenset(
-    {"sh", "/bin/sh", "bash", "/bin/bash", "zsh", "/bin/zsh"}
+    {"sh", "/bin/sh", "bash", "/bin/bash", "zsh", "/bin/zsh", "dash", "/bin/dash"}
 )
 _SAFE_ANCHOR_TYPES: Final[frozenset[str]] = frozenset(
     {"Path", "PurePath", "PurePosixPath", "ContainedPath", "HttpUrl", "AnyHttpUrl"}
@@ -127,18 +130,7 @@ def _node_hit(
     )
 
 
-def _dotted_expr(expr: ast.expr, *, remaining_depth: int = 32) -> str:
-    if remaining_depth <= 0:
-        return ""
-    target = expr.value if isinstance(expr, ast.Subscript) else expr
-    if isinstance(target, ast.Call):
-        target = target.func
-    if isinstance(target, ast.Name):
-        return target.id
-    if isinstance(target, ast.Attribute):
-        prefix = _dotted_expr(target.value, remaining_depth=remaining_depth - 1)
-        return f"{prefix}.{target.attr}" if prefix else target.attr
-    return ""
+_dotted_expr = dotted_expr_name
 
 
 def _is_dynamic_sql_query(expr: ast.expr) -> bool:
@@ -219,8 +211,9 @@ def _inspect_sec_001_call(
     call: ast.Call,
     sql_vars: frozenset[str],
     true_vars: frozenset[str],
+    sym_aliases: Mapping[str, str],
 ) -> RawDiscrepancy | None:
-    callee = _dotted_expr(call.func)
+    callee = resolve_aliased_dotted_name(call.func, sym_aliases)
     if callee in _BANNED_EXEC_CALLS:
         return _node_hit(
             "JBC-SEC-001",
@@ -232,7 +225,8 @@ def _inspect_sec_001_call(
     if callee == "yaml.load":
         has_safe = any(
             kw.arg == "Loader"
-            and _dotted_expr(kw.value).rsplit(".", maxsplit=1)[-1] in _SAFE_YAML_LOADERS
+            and resolve_aliased_dotted_name(kw.value, sym_aliases).rsplit(".", maxsplit=1)[-1]
+            in _SAFE_YAML_LOADERS
             for kw in call.keywords
         )
         if not has_safe:
@@ -276,9 +270,10 @@ def _inspect_sec_001_call(
 def check_sec_001(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
     """Inspect ``unit`` for JBC-SEC-001 (injection immunity & eval/deserialization ban)."""
     sql_vars, true_vars = _collect_sec_001_aliases(unit.all_nodes)
+    sym_aliases = build_python_symbol_aliases(unit.all_nodes)
     discrepancies: list[RawDiscrepancy] = []
     for node in unit.calls:
-        finding = _inspect_sec_001_call(unit, node, sql_vars, true_vars)
+        finding = _inspect_sec_001_call(unit, node, sql_vars, true_vars, sym_aliases)
         if finding is not None:
             discrepancies.append(finding)
     return discrepancies

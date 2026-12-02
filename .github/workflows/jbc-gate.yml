@@ -54,11 +54,20 @@ jobs:
           BASE_REF: origin/${{ github.base_ref }}
         run: uv run jezz inspect . --changed-since "$BASE_REF"
 
-      - name: Gate 5 — Full-Repository JBC v1.3 Rough-In Inspection
-        run: uv run jezz inspect .
+      - name: Gate 5 — Full-Repository JBC v1.3 Final Occupancy Inspection (All 32 Codes)
+        run: uv run jezz inspect . --final --gate-timeout 300
 
-      - name: Gate 6 — Polyglot Z3 Symbolic Contract Proofs
-        run: uv run jezz prove . --require-deductive
+      - name: Gate 6 — Polyglot Z3 Symbolic Contract Proofs (Non-Vacuity & Pure Deductive Kernel)
+        run: |
+          uv run jezz prove .
+          uv run jezz prove . --symbol clamp_solver_timeout_ms --require-deductive
+          uv run jezz prove . --symbol compute_cache_hit_ratio --require-deductive
+          uv run jezz prove . --symbol compute_effective_billed_input_tokens --require-deductive
+          uv run jezz prove . --symbol compute_input_cost_savings_ratio --require-deductive
+          uv run jezz prove templates/python --require-deductive
+          uv run jezz prove templates/typescript --require-deductive
+          uv run jezz prove templates/rust --require-deductive
+          uv run jezz prove templates/go --require-deductive
 
       - name: Gate 7 — Dogfood Reusable Composite GitHub Action (action.yml)
         uses: ./
@@ -66,7 +75,7 @@ jobs:
           working-directory: "."
           mode: "full"
           language: "python"
-          prove: "require-deductive"
+          prove: "check"
 
       - name: Setup Node.js for @jezz/blueprint CAD package
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0

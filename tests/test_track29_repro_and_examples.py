@@ -125,9 +125,18 @@ def test_examples_01_and_02_red_tag_remediation_and_blueprint_lvs() -> None:
         REPO_ROOT, "examples/01-red-tag-gallery/remediated"
     ).resolved_path
     assert run_cli(("inspect", str(rem_dir)), stdout=io.StringIO(), stderr=io.StringIO()) == 0
+    assert run_cli(("prove", str(rem_dir)), stdout=io.StringIO(), stderr=io.StringIO()) == 0
     assert (
         run_cli(
             ("prove", str(rem_dir), "--require-deductive"),
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        == 1
+    )
+    assert (
+        run_cli(
+            ("prove", str(rem_dir), "--symbol", "apply_credit_cents", "--require-deductive"),
             stdout=io.StringIO(),
             stderr=io.StringIO(),
         )

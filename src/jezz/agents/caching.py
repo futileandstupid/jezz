@@ -15,7 +15,6 @@ from jezz.guards import (
     BoundedText,
     InstanceGuard,
     NonEmptyStr,
-    NonNegativeInt,
     jezz_callable,
 )
 
@@ -23,6 +22,7 @@ CACHE_READ_DISCOUNT_MULTIPLIER: Final[float] = 0.10
 CACHE_WRITE_SURCHARGE_MULTIPLIER: Final[float] = 1.25
 
 type BoundedPromptText = Annotated[str, Field(min_length=1, max_length=65_536)]
+type BoundedTokenCount = Annotated[int, Field(ge=0, le=1_000_000_000_000_000)]
 type GuardedCachePoint = Annotated[CachePoint, InstanceGuard(CachePoint)]
 type GuardedModelSettings = Annotated[ModelSettings, InstanceGuard(dict)]
 type GuardedCacheModel = Annotated[Model, InstanceGuard(Model)]
@@ -126,8 +126,8 @@ def normalize_prompt_for_model(
 @icontract.ensure(lambda result: 0.0 <= result <= 1.0)
 @jezz_callable
 def compute_cache_hit_ratio(
-    input_tokens: NonNegativeInt,
-    cache_read_tokens: NonNegativeInt,
+    input_tokens: BoundedTokenCount,
+    cache_read_tokens: BoundedTokenCount,
 ) -> Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)]:
     """Return normalized ``cache_read_tokens / input_tokens`` clamped to ``[0.0, 1.0]``."""
     if input_tokens == 0:
@@ -138,9 +138,9 @@ def compute_cache_hit_ratio(
 @icontract.ensure(lambda result: result >= 0.0)
 @jezz_callable
 def compute_effective_billed_input_tokens(
-    input_tokens: NonNegativeInt,
-    cache_read_tokens: NonNegativeInt,
-    cache_write_tokens: NonNegativeInt = 0,
+    input_tokens: BoundedTokenCount,
+    cache_read_tokens: BoundedTokenCount,
+    cache_write_tokens: BoundedTokenCount = 0,
 ) -> Annotated[float, Field(ge=0.0, le=1e18, allow_inf_nan=False)]:
     """Convert inclusive ``input_tokens`` into uncached-equivalent billed input tokens."""
     uncached = max(0, input_tokens - cache_read_tokens - cache_write_tokens)
@@ -155,9 +155,9 @@ def compute_effective_billed_input_tokens(
 @icontract.ensure(lambda result: -2.0 <= result <= 1.0)
 @jezz_callable
 def compute_input_cost_savings_ratio(
-    input_tokens: NonNegativeInt,
-    cache_read_tokens: NonNegativeInt,
-    cache_write_tokens: NonNegativeInt = 0,
+    input_tokens: BoundedTokenCount,
+    cache_read_tokens: BoundedTokenCount,
+    cache_write_tokens: BoundedTokenCount = 0,
 ) -> Annotated[float, Field(ge=-2.0, le=1.0, allow_inf_nan=False)]:
     """Compute fractional billed-input reduction relative to uncached ``input_tokens``."""
     if input_tokens == 0:

@@ -48,7 +48,7 @@ BEHAVIOR_EXECUTION_BOARD: Final[Mapping[BehaviorKind, BehaviorExecutionBinding]]
             engine_kind=ExecutionEngineKind.DETERMINISTIC_ENGINE,
             toolset_access=ToolsetAccessLevel.NONE,
             specialist_role="permit_issuer",
-            rationale="Zero-entropy JBC v1.2 CodePermit and hazard-trigger binder.",
+            rationale="Zero-entropy JBC v1.3 CodePermit and hazard-trigger binder.",
         ),
         BehaviorKind.INSPECT_CODE: BehaviorExecutionBinding(
             behavior_kind=BehaviorKind.INSPECT_CODE,
@@ -153,7 +153,7 @@ BEHAVIOR_EXECUTION_BOARD: Final[Mapping[BehaviorKind, BehaviorExecutionBinding]]
             engine_kind=ExecutionEngineKind.DETERMINISTIC_ENGINE,
             toolset_access=ToolsetAccessLevel.NONE,
             specialist_role="rough_in_inspector",
-            rationale="Runs deterministic JBC v1.2 AST, complexity, cohesion, and security gates.",
+            rationale="Runs deterministic JBC v1.3 AST, complexity, cohesion, and security gates.",
         ),
         BehaviorKind.VERIFY_DYNAMIC: BehaviorExecutionBinding(
             behavior_kind=BehaviorKind.VERIFY_DYNAMIC,
@@ -213,7 +213,7 @@ def validate_execution_board_invariants() -> tuple[BehaviorExecutionBinding, ...
 
 
 JBC_CANONICAL_EXEMPLAR: Final[str] = (
-    "Canonical JBC v1.2 Idioms (copy exact jezz.guards signatures):\n"
+    "Canonical JBC v1.3 Idioms (copy exact jezz.guards signatures):\n"
     "```python\n"
     "from pathlib import Path\n"
     "from types import MappingProxyType\n"
@@ -255,7 +255,7 @@ JBC_CANONICAL_EXEMPLAR: Final[str] = (
 )
 
 JBC_STATUTORY_BRIEF: Final[str] = (
-    "JBC v1.2 Statutory Requirements: "
+    "JBC v1.3 Statutory Requirements: "
     "(1) Every BaseModel must set model_config = STRICT_FROZEN_CONFIG (from jezz.guards) or "
     "ConfigDict(frozen=True, extra='forbid', strict=True, allow_inf_nan=False), and bound every "
     "field via jezz.guards (PositiveInt 1..2**63-1, NonNegativeInt 0..2**63-1, BoundedInt, "
@@ -297,7 +297,7 @@ PY_FRAME_INSTRUCTIONS: Final[str] = (
     "package or consulting specific standards/docs. "
     "Populate open_ambiguities whenever material domain constraints, bounds, failure "
     "policies, or edge-case semantics are under-determined rather than guessing (note: "
-    "JBC v1.2 conventions are already fixed and never ambiguous — all BaseModels use "
+    "JBC v1.3 conventions are already fixed and never ambiguous — all BaseModels use "
     "STRICT_FROZEN_CONFIG from jezz.guards, IdentifierStr is 1..256 strict str, "
     "PositiveInt >= 1, NonNegativeInt >= 0, and public callables use @jezz_callable). When "
     "'Authoritative Clarifications Resolving Open Ambiguities' is provided, integrate "
@@ -366,7 +366,7 @@ PY_SYNTHESIZE_ROLE: Final[str] = (
 
 PY_REFACTOR_ROLE: Final[str] = (
     "Renovate the existing non-test src/... file(s) shown in 'Existing "
-    "Authorized File Snapshots' so every file achieves zero JBC v1.2 violations "
+    "Authorized File Snapshots' so every file achieves zero JBC v1.3 violations "
     "while preserving public symbol names, call signatures compatible with locked "
     "tests, and observable domain semantics. Do NOT modify tests/... files or "
     "call read/list tools on already-inlined files. Remediate every cited "

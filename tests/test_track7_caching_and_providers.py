@@ -317,8 +317,8 @@ async def test_statutory_instruction_prefix_canonicalization() -> None:
         build_refactor_agent,
     )
     assert len(builders) == 4
-    assert "JBC v1.2 Statutory Requirements" in JBC_STATUTORY_BRIEF
-    assert "Canonical JBC v1.2 Idioms" in JBC_CANONICAL_EXEMPLAR
+    assert "JBC v1.3 Statutory Requirements" in JBC_STATUTORY_BRIEF
+    assert "Canonical JBC v1.3 Idioms" in JBC_CANONICAL_EXEMPLAR
 
     report = await verify_cross_provider_agent_compatibility(
         model_ids=("anthropic:claude-sonnet-4-6",),

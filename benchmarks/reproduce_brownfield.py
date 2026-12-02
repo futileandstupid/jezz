@@ -133,8 +133,9 @@ class BrownfieldReproReport(BaseModel):
         ]
         for row in self.outcomes:
             mark = "YES" if row.ruling_matches else "NO"
+            short_sha = row.commit_or_tag[:10]
             lines.append(
-                f"| `{row.id}` (`{row.commit_or_tag}`) | `{row.language}` | "
+                f"| `{row.id}` (`{short_sha}`) | `{row.language}` | "
                 f"`{row.observed_ruling.upper()}` (`{mark}`) | "
                 f"`{row.observed_units}` / `{row.recorded_units}` | "
                 f"`{row.observed_loc}` / `{row.recorded_loc}` | "
@@ -152,23 +153,29 @@ def load_brownfield_lock(lock_path: Path = _DEFAULT_LOCKFILE) -> BrownfieldCorpu
     return BrownfieldCorpusLock.model_validate_json(read_bounded_text(contained))
 
 
+def _run_git_checked(checkout: Path, git_args: Sequence[str], *, check: bool = True) -> bool:
+    proc = subprocess.run(
+        ("git", "-C", str(checkout), *git_args),
+        check=check,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    return proc.returncode == 0
+
+
 def _shallow_fetch_pinned_repo(entry: CorpusRepoEntry, work_dir: Path) -> Path:
     checkout = ContainedPath.from_parts(work_dir, entry.id).resolved_path
     checkout.mkdir(parents=True, exist_ok=True)
-    commands: tuple[tuple[str, ...], ...] = (
-        ("init", "-q"),
-        ("remote", "add", "origin", entry.repo_url),
-        ("fetch", "--depth", "1", "origin", entry.commit_or_tag),
-        ("checkout", "-q", "FETCH_HEAD"),
-    )
-    for git_args in commands:
-        subprocess.run(
-            ("git", "-C", str(checkout), *git_args),
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=180,
-        )
+    _run_git_checked(checkout, ("init", "-q"))
+    _run_git_checked(checkout, ("remote", "add", "origin", entry.repo_url))
+    if _run_git_checked(
+        checkout, ("fetch", "--depth", "1", "origin", entry.commit_or_tag), check=False
+    ):
+        _run_git_checked(checkout, ("checkout", "-q", "FETCH_HEAD"))
+    else:
+        _run_git_checked(checkout, ("fetch", "--filter=blob:none", "--no-tags", "origin"))
+        _run_git_checked(checkout, ("checkout", "-q", entry.commit_or_tag))
     if entry.subpath == ".":
         return checkout
     return ContainedPath.from_parts(checkout, entry.subpath).resolved_path

@@ -3,9 +3,10 @@
 import ast
 import io
 import tokenize
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
+from types import MappingProxyType
 from typing import Annotated, Final
 
 from pydantic import BaseModel, Field
@@ -29,6 +30,9 @@ _MAX_SCOPE_WALK: Final[int] = 100_000
 _MAX_COLLECTOR_DEPTH: Final[int] = 200
 _MEMBER_CONTAINERS: Final[frozenset[str]] = frozenset(
     {"packages", "apps", "crates", "libs", "services"}
+)
+_TRACKED_BARE_BUILTINS: Final[frozenset[str]] = frozenset(
+    {"eval", "exec", "open", "breakpoint", "print"}
 )
 
 
@@ -121,6 +125,88 @@ def _dotted_expr_bounded(expr: ast.expr, *, remaining_depth: int) -> str:
         prefix = _dotted_expr_bounded(target.value, remaining_depth=remaining_depth - 1)
         return f"{prefix}.{target.attr}" if prefix else target.attr
     return ""
+
+
+def _resolve_alias_str(raw: str, aliases: Mapping[str, str]) -> str:
+    if not raw:
+        return ""
+    head, dot, tail = raw.partition(".")
+    mapped = aliases.get(head)
+    if mapped is None:
+        return raw
+    return f"{mapped}.{tail}" if dot else mapped
+
+
+def _record_import_from_aliases(node: ast.ImportFrom, aliases: dict[str, str]) -> None:
+    if node.level != 0 or not node.module:
+        return
+    for item in node.names:
+        target = item.asname or item.name
+        if item.name != "*" and target.isidentifier():
+            aliases[target] = f"{node.module}.{item.name}"
+
+
+def _record_import_aliases(node: ast.AST, aliases: dict[str, str]) -> None:
+    if isinstance(node, ast.Import):
+        for item in node.names:
+            if item.asname and item.asname.isidentifier():
+                aliases[item.asname] = item.name
+        return
+    if isinstance(node, ast.ImportFrom):
+        _record_import_from_aliases(node, aliases)
+
+
+def _extract_symbol_rebind(node: ast.AST) -> tuple[str, str] | None:
+    if (
+        isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and isinstance(node.value, ast.Name | ast.Attribute)
+    ):
+        return node.targets[0].id, _dotted_expr_bounded(node.value, remaining_depth=16)
+    if (
+        isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and isinstance(node.value, ast.Name | ast.Attribute)
+    ):
+        return node.target.id, _dotted_expr_bounded(node.value, remaining_depth=16)
+    return None
+
+
+def _propagate_rebinds(
+    rebinds: Sequence[tuple[str, str]],
+    aliases: dict[str, str],
+) -> None:
+    for _ in range(4):
+        for lhs, rhs_raw in rebinds:
+            resolved = _resolve_alias_str(rhs_raw, aliases)
+            if lhs != resolved and ("." in resolved or resolved in _TRACKED_BARE_BUILTINS):
+                aliases[lhs] = resolved[:65_536]
+
+
+@jezz_callable
+def build_python_symbol_aliases(
+    nodes: Annotated[Sequence[ast.AST], Field(max_length=250_000)],
+) -> Mapping[IdentifierStr, BoundedText]:
+    """Resolve module imports, from-imports, and local symbol rebindings to canonical names."""
+    aliases: dict[str, str] = {}
+    rebinds: list[tuple[str, str]] = []
+    for node in nodes:
+        _record_import_aliases(node, aliases)
+        pair = _extract_symbol_rebind(node)
+        if pair is not None and pair[1]:
+            rebinds.append(pair)
+    _propagate_rebinds(rebinds, aliases)
+    return MappingProxyType(aliases)
+
+
+@jezz_callable
+def resolve_aliased_dotted_name(
+    expr: ast.expr,
+    aliases: Annotated[Mapping[IdentifierStr, BoundedText], Field(max_length=50_000)],
+) -> BoundedText:
+    """Resolve ``expr`` into a canonical dotted symbol name using ``aliases``."""
+    return _resolve_alias_str(_dotted_expr_bounded(expr, remaining_depth=32), aliases)[:65_536]
 
 
 def _class_base_tails_raw(cls_node: ast.ClassDef) -> frozenset[str]:

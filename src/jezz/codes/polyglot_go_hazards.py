@@ -1,7 +1,7 @@
-"""Go (.go) CST hazard scanners for JBC v1.2 inspection."""
+"""Go (.go) CST hazard scanners for JBC Edition 1.3 inspection."""
 
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 
@@ -23,6 +23,14 @@ GO_SCOPE_BOUNDARIES: Final[frozenset[str]] = frozenset(
     {"function_declaration", "method_declaration", "func_literal"}
 )
 
+_GO_SHELL_LITERALS: Final[tuple[str, ...]] = (
+    '"sh"',
+    '"/bin/sh"',
+    '"bash"',
+    '"/bin/bash"',
+    '"zsh"',
+    '"/bin/zsh"',
+)
 GO_RAW_FS_CALLS: Final[frozenset[str]] = frozenset(
     {"os.Open", "os.ReadFile", "os.WriteFile", "os.Remove", "os.RemoveAll", "os.Create"}
 )
@@ -39,6 +47,70 @@ def _go_callee_name(call_node: ts.Node) -> str:
     if fn is None:
         return ""
     return re.sub(r"\s+", "", node_text(fn))[:256]
+
+
+def _resolve_go_alias_str(raw: str, aliases: Mapping[str, str]) -> str:
+    if not raw:
+        return ""
+    head, dot, tail = raw.partition(".")
+    mapped = aliases.get(head)
+    if mapped is None:
+        return raw
+    return f"{mapped}.{tail}" if dot else mapped
+
+
+def _record_go_import_spec(node: ts.Node, aliases: dict[str, str]) -> None:
+    path_node = node.child_by_field_name("path")
+    if path_node is None:
+        return
+    if unquote_cst_string(node_text(path_node)).strip() != "os/exec":
+        return
+    name_node = node.child_by_field_name("name")
+    alias = node_text(name_node).strip() if name_node is not None else ""
+    if alias == ".":
+        aliases["Command"] = "exec.Command"
+        aliases["CommandContext"] = "exec.CommandContext"
+    elif alias and alias != "_":
+        aliases[alias] = "exec"
+
+
+def _extract_go_var_rebind(node: ts.Node) -> tuple[str, str] | None:
+    left = node.child_by_field_name("left")
+    right = node.child_by_field_name("right")
+    if left is None or right is None:
+        return None
+    if len(left.named_children) != 1 or len(right.named_children) != 1:
+        return None
+    lhs_node = left.named_children[0]
+    rhs_node = right.named_children[0]
+    if lhs_node.type != "identifier" or rhs_node.type not in {"identifier", "selector_expression"}:
+        return None
+    return node_text(lhs_node).strip(), re.sub(r"\s+", "", node_text(rhs_node))[:256]
+
+
+def _propagate_go_rebinds(
+    rebinds: Sequence[tuple[str, str]],
+    aliases: dict[str, str],
+) -> None:
+    for _ in range(3):
+        for lhs, rhs in rebinds:
+            resolved = _resolve_go_alias_str(rhs, aliases)
+            if lhs != resolved and resolved.startswith("exec"):
+                aliases[lhs] = resolved
+
+
+def _collect_go_exec_aliases(root: ts.Node) -> Mapping[str, str]:
+    aliases: dict[str, str] = {}
+    rebinds: list[tuple[str, str]] = []
+    for node in iter_cst_nodes(root):
+        if node.type == "import_spec":
+            _record_go_import_spec(node, aliases)
+        if node.type in {"short_var_declaration", "assignment_statement"}:
+            pair = _extract_go_var_rebind(node)
+            if pair is not None and pair[1]:
+                rebinds.append(pair)
+    _propagate_go_rebinds(rebinds, aliases)
+    return MappingProxyType(aliases)
 
 
 def _identifiers_in_go_node(node: ts.Node | None) -> set[str]:
@@ -296,11 +368,8 @@ def _check_go_injection_call(
     args_txt: str,
 ) -> list[RawDiscrepancy]:
     out: list[RawDiscrepancy] = []
-    if (
-        callee in {"exec.Command", "exec.CommandContext"}
-        and ('"sh"' in args_txt or '"bash"' in args_txt)
-        and '"-c"' in args_txt
-    ):
+    has_shell = any(tok in args_txt for tok in _GO_SHELL_LITERALS)
+    if callee in {"exec.Command", "exec.CommandContext"} and has_shell and '"-c"' in args_txt:
         out.append(
             RawDiscrepancy(
                 code_id="JBC-SEC-001",
@@ -437,8 +506,13 @@ def _check_go_obs_and_vrf_call(
     return out
 
 
-def _check_go_call_node(file_path: str, call: ts.Node, is_test: bool) -> list[RawDiscrepancy]:
-    callee = _go_callee_name(call)
+def _check_go_call_node(
+    file_path: str,
+    call: ts.Node,
+    is_test: bool,
+    aliases: Mapping[str, str],
+) -> list[RawDiscrepancy]:
+    callee = _resolve_go_alias_str(_go_callee_name(call), aliases)
     args_node = call.child_by_field_name("arguments")
     args_txt = node_text(args_node) if args_node is not None else "()"
     first_arg = args_node.named_children[0] if args_node and args_node.named_children else None
@@ -491,7 +565,6 @@ _GO_NODE_SCANNERS: Final[Mapping[str, _GoNodeScanner]] = MappingProxyType(
         "go_statement": _check_go_goroutine_node,
         "var_declaration": _check_go_top_var_node,
         "qualified_type": _check_go_unsafe_ptr_node,
-        "call_expression": _check_go_call_node,
         "if_statement": _check_go_test_tautology_if,
     }
 )
@@ -505,8 +578,12 @@ def scan_go_cst_hazards(
     is_test: bool = False,
 ) -> list[RawDiscrepancy]:
     """Scan a Go CST ``root`` for Articles I-VI node-level discrepancies."""
+    aliases = _collect_go_exec_aliases(root)
     out: list[RawDiscrepancy] = []
     for node in iter_cst_nodes(root):
+        if node.type == "call_expression":
+            out.extend(_check_go_call_node(file_path, node, is_test, aliases))
+            continue
         scanner = _GO_NODE_SCANNERS.get(node.type)
         if scanner is not None:
             out.extend(scanner(file_path, node, is_test))

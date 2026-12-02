@@ -644,7 +644,7 @@ def build_refactor_agent(
     *,
     languages: LanguageFilter = None,
 ) -> GuardedAgent[RefactorPatchBundle]:
-    """Build BHV-17 REFACTOR specialist renovating brownfield modules to JBC v1.2 occupancy."""
+    """Build BHV-17 REFACTOR specialist renovating brownfield modules to JBC v1.3 occupancy."""
     agent = Agent[JezzAgentDeps, RefactorPatchBundle](
         model,
         output_type=RefactorPatchBundle,

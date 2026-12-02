@@ -160,11 +160,54 @@ def _has_custom_npm_test_script(repo_root: Path) -> bool:
     )
 
 
-def _resolve_local_node_bin(repo_root: Path, binary_name: str) -> str | None:
-    candidate = ContainedPath.from_parts(repo_root, f"node_modules/.bin/{binary_name}")
+def _resolve_local_node_bin(
+    pkg_root: Path,
+    binary_name: str,
+    workspace_root: Path | None = None,
+) -> str | None:
+    candidate = ContainedPath.from_parts(pkg_root, f"node_modules/.bin/{binary_name}")
     if candidate.resolved_path.is_file():
         return str(candidate.resolved_path)
+    if workspace_root is not None and workspace_root.resolve() != pkg_root.resolve():
+        hoisted = ContainedPath.from_parts(workspace_root, f"node_modules/.bin/{binary_name}")
+        if hoisted.resolved_path.is_file():
+            return str(hoisted.resolved_path)
     return None
+
+
+def _find_nearest_ts_pkg_root(repo_root: Path, rel_ts_path: str) -> Path:
+    resolved_root = repo_root.resolve()
+    curr = ContainedPath.from_parts(resolved_root, rel_ts_path).resolved_path.parent
+    budget = LoopBudget(max_steps=32)
+    while curr != resolved_root and curr.is_relative_to(resolved_root):
+        budget.tick()
+        rel_pkg = (curr / "package.json").relative_to(resolved_root).as_posix()
+        if ContainedPath.from_parts(resolved_root, rel_pkg).resolved_path.is_file():
+            return curr
+        curr = curr.parent
+    return resolved_root
+
+
+def _relativize_to_pkg_root(
+    repo_root: Path,
+    pkg_root: Path,
+    rel_paths: Sequence[str],
+) -> tuple[str, ...]:
+    resolved_root = repo_root.resolve()
+    out: list[str] = []
+    for rel in rel_paths:
+        abs_p = ContainedPath.from_parts(resolved_root, rel).resolved_path
+        if abs_p.is_relative_to(pkg_root):
+            out.append(abs_p.relative_to(pkg_root).as_posix())
+    return tuple(out)
+
+
+def _group_ts_package_roots(repo_root: Path, ts_files: Sequence[str]) -> tuple[Path, ...]:
+    resolved_root = repo_root.resolve()
+    if not ts_files:
+        return (resolved_root,)
+    roots = sorted({_find_nearest_ts_pkg_root(resolved_root, p) for p in ts_files})
+    return tuple(roots)
 
 
 _NODE_STRIP_TS_SCRIPT: Final[str] = (
@@ -174,9 +217,13 @@ _NODE_STRIP_TS_SCRIPT: Final[str] = (
 )
 
 
-def _build_tsc_argv(repo_root: Path, ts_files: Sequence[str]) -> tuple[str, ...]:
-    tsc_bin = _resolve_local_node_bin(repo_root, "tsc") or "tsc"
-    has_tsconfig = ContainedPath.from_parts(repo_root, "tsconfig.json").resolved_path.is_file()
+def _build_tsc_argv(
+    pkg_root: Path,
+    ts_files: Sequence[str],
+    workspace_root: Path | None = None,
+) -> tuple[str, ...]:
+    tsc_bin = _resolve_local_node_bin(pkg_root, "tsc", workspace_root) or "tsc"
+    has_tsconfig = ContainedPath.from_parts(pkg_root, "tsconfig.json").resolved_path.is_file()
     if has_tsconfig or not ts_files:
         return tsc_bin, "--noEmit", "--pretty", "false"
     return (
@@ -196,13 +243,14 @@ def _build_tsc_argv(repo_root: Path, ts_files: Sequence[str]) -> tuple[str, ...]
 
 
 def _run_ts_dynamic_suite(
-    repo_root: Path,
+    pkg_root: Path,
     test_files: Sequence[str],
     timeout_sec: float,
     *,
     scoped_tests: Sequence[str] = (),
+    workspace_root: Path | None = None,
 ) -> GateAttestation:
-    local_vitest = _resolve_local_node_bin(repo_root, "vitest")
+    local_vitest = _resolve_local_node_bin(pkg_root, "vitest", workspace_root)
     if local_vitest is not None:
         vitest_argv = (local_vitest, "run", *scoped_tests)
         spec = _SubprocessGateSpec(
@@ -211,15 +259,15 @@ def _run_ts_dynamic_suite(
             tool_name="vitest",
             fallback_checks=max(1, len(scoped_tests or test_files)),
         )
-        return _run_subprocess_gate(repo_root, spec, timeout_sec)
-    if _has_custom_npm_test_script(repo_root) and not scoped_tests:
+        return _run_subprocess_gate(pkg_root, spec, timeout_sec)
+    if _has_custom_npm_test_script(pkg_root) and not scoped_tests:
         spec = _SubprocessGateSpec(
             argv=("npm", "test", "--silent"),
             gate_kind=GateKind.DYNAMIC_SUITE,
             tool_name="npm-test",
             fallback_checks=max(1, len(test_files)),
         )
-        return _run_subprocess_gate(repo_root, spec, timeout_sec)
+        return _run_subprocess_gate(pkg_root, spec, timeout_sec)
     active_tests = tuple(scoped_tests) if scoped_tests else tuple(test_files)
     if not active_tests:
         return _failed_attestation(
@@ -236,7 +284,44 @@ def _run_ts_dynamic_suite(
         tool_name="node-test",
         fallback_checks=len(active_tests),
     )
-    return _run_subprocess_gate(repo_root, spec, timeout_sec)
+    return _run_subprocess_gate(pkg_root, spec, timeout_sec)
+
+
+def _run_ts_package_gates(
+    workspace_root: Path,
+    pkg_root: Path,
+    ts_files: Sequence[str],
+    scoped_ts: Sequence[str],
+    timeout_sec: float,
+) -> tuple[GateAttestation, GateAttestation]:
+    pkg_ts = _relativize_to_pkg_root(workspace_root, pkg_root, ts_files)
+    pkg_tests = tuple(p for p in pkg_ts if is_polyglot_test_path(p))
+    pkg_scoped = _relativize_to_pkg_root(workspace_root, pkg_root, scoped_ts)
+    pkg_scoped_tests = tuple(p for p in pkg_scoped if is_polyglot_test_path(p))
+    dyn_att = _run_ts_dynamic_suite(
+        pkg_root,
+        pkg_tests,
+        timeout_sec,
+        scoped_tests=pkg_scoped_tests,
+        workspace_root=workspace_root,
+    )
+    static_targets = pkg_scoped or pkg_ts
+    static_spec = _SubprocessGateSpec(
+        argv=_build_tsc_argv(pkg_root, static_targets, workspace_root),
+        gate_kind=GateKind.STATIC_TYPES,
+        tool_name="tsc",
+        fallback_checks=max(1, len(static_targets or pkg_ts)),
+    )
+    static_att = _run_subprocess_gate(pkg_root, static_spec, timeout_sec)
+    if static_att.exit_code == 127 and static_targets:
+        node_spec = _SubprocessGateSpec(
+            argv=("node", "--no-warnings", "-e", _NODE_STRIP_TS_SCRIPT, *static_targets),
+            gate_kind=GateKind.STATIC_TYPES,
+            tool_name="node-strip-types",
+            fallback_checks=len(static_targets),
+        )
+        static_att = _run_subprocess_gate(pkg_root, node_spec, timeout_sec)
+    return dyn_att, static_att
 
 
 def _polyglot_units_for_lang(
@@ -272,9 +357,6 @@ class TypeScriptSubprocessGateRunner:
         """Run TypeScript dynamic test suite and ``tsc --noEmit`` static verification."""
         ts_units = _polyglot_units_for_lang(units, SupportedLanguage.TYPESCRIPT)
         ts_files = tuple(u.file_path for u in ts_units)
-        test_files = tuple(
-            u.file_path for u in ts_units if u.is_test_file or is_polyglot_test_path(u.file_path)
-        )
         scoped_ts = (
             tuple(
                 sorted(
@@ -287,30 +369,19 @@ class TypeScriptSubprocessGateRunner:
             if self._ratchet_to_scope
             else ()
         )
-        scoped_tests = tuple(p for p in scoped_ts if is_polyglot_test_path(p))
-        dyn_att = _run_ts_dynamic_suite(
-            sandbox.repo_root,
-            test_files,
-            self._timeout_sec,
-            scoped_tests=scoped_tests,
-        )
-        static_targets = scoped_ts or ts_files
-        static_spec = _SubprocessGateSpec(
-            argv=_build_tsc_argv(sandbox.repo_root, static_targets),
-            gate_kind=GateKind.STATIC_TYPES,
-            tool_name="tsc",
-            fallback_checks=max(1, len(static_targets or ts_units)),
-        )
-        static_att = _run_subprocess_gate(sandbox.repo_root, static_spec, self._timeout_sec)
-        if static_att.exit_code == 127 and static_targets:
-            node_spec = _SubprocessGateSpec(
-                argv=("node", "--no-warnings", "-e", _NODE_STRIP_TS_SCRIPT, *static_targets),
-                gate_kind=GateKind.STATIC_TYPES,
-                tool_name="node-strip-types",
-                fallback_checks=len(static_targets),
+        active_for_roots = scoped_ts if scoped_ts else ts_files
+        pkg_roots = _group_ts_package_roots(sandbox.repo_root, active_for_roots)
+        attestations: list[GateAttestation] = []
+        for pkg_root in pkg_roots:
+            dyn_att, static_att = _run_ts_package_gates(
+                sandbox.repo_root,
+                pkg_root,
+                ts_files,
+                scoped_ts,
+                self._timeout_sec,
             )
-            static_att = _run_subprocess_gate(sandbox.repo_root, node_spec, self._timeout_sec)
-        return dyn_att, static_att
+            attestations.extend((dyn_att, static_att))
+        return tuple(attestations)
 
 
 def _extract_member_crate_name(repo_root: Path, rel_rs_path: str) -> str | None:

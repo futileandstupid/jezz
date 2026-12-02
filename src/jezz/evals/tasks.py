@@ -320,24 +320,23 @@ def _case_04_workflow_topo() -> tuple[BenchmarkTaskSpec, BenchmarkCaseMetadata]:
 
 def _case_05_margin_engine() -> tuple[BenchmarkTaskSpec, BenchmarkCaseMetadata]:
     objective = (
-        "Define in margin_engine/contracts.py: AssetClass(StrEnum) (CASH='cash' 10_000 bps, "
-        "TREASURY='treasury' 9_500 bps, CORP_BOND='corp_bond' 8_000 bps, EQUITY='equity' "
-        "7_000 bps, CRYPTO='crypto' 4_000 bps), MarginStatus(StrEnum) (HEALTHY='healthy', "
-        "WARNING='warning', LIQUIDATE='liquidate'), CollateralPosition(BaseModel) (symbol: str, "
-        "asset_class: AssetClass, market_value_cents: int >= 0), MarginSnapshot(BaseModel) "
-        "(effective_collateral_cents: int, required_margin_cents: int, shortfall_cents: int, "
-        "status: MarginStatus). In evaluator.py define MarginPolicyEvaluator("
-        "maintenance_bps: int 1..10_000, warning_buffer_bps: int = 0 in 0..10_000) with "
-        "evaluate(self, positions: tuple[CollateralPosition, ...], loan_cents: int >= 0) -> "
-        "MarginSnapshot computing exact integer floor-division collateral, required margin, "
-        "warn_level = (loan_cents * (maintenance_bps + warning_buffer_bps)) // 10_000, and "
-        "shortfall_cents = max(0, required_margin_cents - effective_collateral_cents)."
+        "In margin_engine/contracts.py define AssetClass(StrEnum) (CASH='cash' 10_000 bps, "
+        "TREASURY='treasury' 9_500, CORP_BOND='corp_bond' 8_000, EQUITY='equity' 7_000, "
+        "CRYPTO='crypto' 4_000), MarginStatus(StrEnum) (HEALTHY='healthy', WARNING='warning', "
+        "LIQUIDATE='liquidate'), CollateralPosition(BaseModel) (symbol: str, asset_class: "
+        "AssetClass, market_value_cents: int >= 0), MarginSnapshot(BaseModel) ("
+        "effective_collateral_cents: int, required_margin_cents: int, shortfall_cents: int, "
+        "status: MarginStatus). In evaluator.py define MarginPolicyEvaluator(maintenance_bps: "
+        "int 1..10_000, warning_buffer_bps: int = 0 in 0..10_000) with evaluate(self, positions: "
+        "tuple[CollateralPosition, ...], loan_cents: int >= 0) -> MarginSnapshot: "
+        "eff = sum((p.market_value_cents * bps) // 10_000), req = (loan_cents * maintenance_bps) "
+        "// 10_000, warn = (loan_cents * (maintenance_bps + warning_buffer_bps)) // 10_000, "
+        "shortfall_cents = max(0, req - eff), status LIQUIDATE if eff < req, WARNING if "
+        "req <= eff < warn, else HEALTHY."
     )
     prompt = (
         "Target files: 'src/margin_engine/contracts.py', 'src/margin_engine/evaluator.py', "
-        f"'tests/test_margin_engine.py'. {objective} Set status to LIQUIDATE when "
-        "effective_collateral_cents < required_margin_cents, WARNING when "
-        "required_margin_cents <= effective_collateral_cents < warn_level, else HEALTHY."
+        f"'tests/test_margin_engine.py'. {objective}"
     )
     mandate = EngineeringMandate(
         mandate_id="MND-TRACK4-MARGIN-ENGINE",
@@ -402,19 +401,19 @@ def _case_05_margin_engine() -> tuple[BenchmarkTaskSpec, BenchmarkCaseMetadata]:
 
 def _case_06_escrow_machine() -> tuple[BenchmarkTaskSpec, BenchmarkCaseMetadata]:
     objective = (
-        "Define in escrow_fsm/contracts.py: EscrowState(StrEnum) (FUNDED='funded', "
-        "FROZEN='frozen', CLOSED='closed'), ActionKind(StrEnum) (RELEASE='release', "
-        "REFUND='refund', FREEZE='freeze', UNFREEZE='unfreeze'), EscrowEvent(BaseModel) "
-        "(event_id: str, action: ActionKind, amount_cents: int = 0 >= 0), EscrowLedger("
-        "BaseModel) (principal_cents: int > 0, held_cents: int >= 0, released_cents: int >= 0, "
+        "In escrow_fsm/contracts.py: EscrowState(StrEnum) (FUNDED='funded', FROZEN='frozen', "
+        "CLOSED='closed'), ActionKind(StrEnum) (RELEASE='release', REFUND='refund', "
+        "FREEZE='freeze', UNFREEZE='unfreeze'), EscrowEvent(BaseModel) (event_id: str, "
+        "action: ActionKind, amount_cents: int = 0 >= 0), EscrowLedger(BaseModel) ("
+        "principal_cents: int > 0, held_cents: int >= 0, released_cents: int >= 0, "
         "refunded_cents: int >= 0, state: EscrowState, applied_event_ids: tuple[str, ...] = ()). "
-        "In transitions.py define open_escrow(principal_cents: int >= 1) -> EscrowLedger and "
-        "apply_escrow_event(ledger, event) -> EscrowLedger: duplicate event_id returns ledger "
-        "unchanged; CLOSED rejects new events; FREEZE requires FUNDED and amount_cents == 0 -> "
-        "FROZEN; UNFREEZE requires FROZEN and amount_cents == 0 -> FUNDED; RELEASE/REFUND "
-        "require FUNDED and 1 <= amount_cents <= held_cents, setting CLOSED iff held_cents == 0. "
-        "In reconciler.py define replay_escrow_batch(principal_cents: int, events: "
-        "tuple[EscrowEvent, ...]) -> EscrowLedger."
+        "In transitions.py: open_escrow(principal_cents: int >= 1) -> EscrowLedger and "
+        "apply_escrow_event(ledger, event) -> EscrowLedger: duplicate event_id in any state "
+        "returns ledger unchanged; CLOSED rejects unseen events; FREEZE requires FUNDED and "
+        "amount_cents == 0 -> FROZEN; UNFREEZE requires FROZEN and amount_cents == 0 -> FUNDED; "
+        "RELEASE/REFUND require FUNDED and 1 <= amount_cents <= held_cents, setting CLOSED iff "
+        "held_cents == 0. In reconciler.py: replay_escrow_batch(principal_cents: int, "
+        "events: tuple[EscrowEvent, ...]) -> EscrowLedger."
     )
     prompt = (
         "Target files: 'src/escrow_fsm/contracts.py', 'src/escrow_fsm/transitions.py', "

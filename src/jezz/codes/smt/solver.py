@@ -2,7 +2,7 @@
 
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Annotated, Final
 
@@ -29,9 +29,12 @@ from jezz.codes.smt.ir import (
     SmtIte,
     SmtLen,
     SmtProofReport,
+    SmtRegexMatch,
     SmtReturn,
+    SmtRound,
     SmtSort,
     SmtStmt,
+    SmtStrSlice,
     SmtUnary,
     SmtUnaryOp,
     SmtVar,
@@ -50,6 +53,13 @@ from jezz.guards import (
 
 _MAX_SYMBOLIC_DEPTH: Final[int] = 96
 _MAX_STMT_BUDGET: Final[int] = 4_096
+_MAX_REGEX_LEN: Final[int] = 512
+_ROUND_LANDMARKS: Final[tuple[int, ...]] = (-2, -1, 0, 1, 2)
+_SIMPLE_ESCAPES: Final[Mapping[str, str]] = MappingProxyType(
+    {"n": "\n", "r": "\r", "t": "\t", "v": "\x0b", "f": "\x0c"}
+    | {ch: ch for ch in r"\-[].+*?^$/~_"}
+)
+_UNSUPPORTED_META: Final[frozenset[str]] = frozenset({".", "|", "(", ")", "[", "]", "{", "}"})
 
 
 @icontract.ensure(lambda result: 10 <= result <= 30_000)
@@ -65,6 +75,7 @@ class _ReturnBranch:
     guard: SmtExpr
     value: SmtExpr
     well_defined: SmtExpr
+    fields: Mapping[str, SmtExpr] = MappingProxyType({})
 
 
 @dataclass(frozen=True)
@@ -73,6 +84,14 @@ class _BlockState:
     active_guard: SmtExpr
     safety_cond: SmtExpr
     returns: tuple[_ReturnBranch, ...]
+
+
+@dataclass
+class _Z3LowerEnv:
+    z3_vars: Mapping[str, z3.ExprRef]
+    ctx: z3.Context
+    side_constraints: list[z3.BoolRef] = field(default_factory=list)
+    round_cache: dict[tuple[str, int], z3.ExprRef] = field(default_factory=dict)
 
 
 def _is_const_bool(expr: SmtExpr, expected: bool) -> bool:
@@ -104,7 +123,7 @@ def _implies_expr(premise: SmtExpr, conclusion: SmtExpr) -> SmtExpr:
 
 
 def _nonzero_guard(divisor: SmtExpr) -> SmtExpr:
-    is_real = isinstance(divisor, SmtConstReal) or (
+    is_real = isinstance(divisor, SmtConstReal | SmtRound) or (
         isinstance(divisor, SmtVar) and divisor.sort == SmtSort.REAL
     )
     zero: SmtExpr = SmtConstReal(value=0.0) if is_real else SmtConstInt(value=0)
@@ -112,9 +131,7 @@ def _nonzero_guard(divisor: SmtExpr) -> SmtExpr:
 
 
 def _subst_binary(
-    expr: SmtBinary,
-    env: Mapping[str, SmtExpr],
-    budget: RecursionBudget,
+    expr: SmtBinary, env: Mapping[str, SmtExpr], budget: RecursionBudget
 ) -> tuple[SmtExpr, SmtExpr]:
     lhs, l_safe = _subst_expr(expr.left, env, budget)
     rhs, r_safe = _subst_expr(expr.right, env, budget)
@@ -128,10 +145,31 @@ def _subst_binary(
     return rebuilt, _and_expr(l_safe, r_safe)
 
 
-def _subst_expr(
-    expr: SmtExpr,
+def _subst_unary_like(
+    expr: SmtLen | SmtRegexMatch | SmtRound | SmtUnary,
     env: Mapping[str, SmtExpr],
     budget: RecursionBudget,
+) -> tuple[SmtExpr, SmtExpr]:
+    sub_op, safe = _subst_expr(expr.operand, env, budget)
+    if isinstance(expr, SmtLen):
+        return SmtLen(operand=sub_op), safe
+    if isinstance(expr, SmtRegexMatch):
+        return SmtRegexMatch(operand=sub_op, pattern=expr.pattern), safe
+    if isinstance(expr, SmtRound):
+        return SmtRound(operand=sub_op, ndigits=expr.ndigits), safe
+    return SmtUnary(op=expr.op, operand=sub_op), safe
+
+
+def _subst_str_slice(
+    expr: SmtStrSlice, env: Mapping[str, SmtExpr], budget: RecursionBudget
+) -> tuple[SmtExpr, SmtExpr]:
+    op_sub, op_safe = _subst_expr(expr.operand, env, budget)
+    st_sub, st_safe = _subst_expr(expr.start, env, budget)
+    return SmtStrSlice(operand=op_sub, start=st_sub), _and_expr(op_safe, st_safe)
+
+
+def _subst_expr(
+    expr: SmtExpr, env: Mapping[str, SmtExpr], budget: RecursionBudget
 ) -> tuple[SmtExpr, SmtExpr]:
     with budget:
         t_true = SmtConstBool(value=True)
@@ -139,12 +177,10 @@ def _subst_expr(
             return expr, t_true
         if isinstance(expr, SmtVar):
             return env.get(expr.name, expr), t_true
-        if isinstance(expr, SmtLen):
-            sub_op, safe = _subst_expr(expr.operand, env, budget)
-            return SmtLen(operand=sub_op), safe
-        if isinstance(expr, SmtUnary):
-            sub_op, safe = _subst_expr(expr.operand, env, budget)
-            return SmtUnary(op=expr.op, operand=sub_op), safe
+        if isinstance(expr, SmtLen | SmtRegexMatch | SmtRound | SmtUnary):
+            return _subst_unary_like(expr, env, budget)
+        if isinstance(expr, SmtStrSlice):
+            return _subst_str_slice(expr, env, budget)
         if isinstance(expr, SmtBinary):
             return _subst_binary(expr, env, budget)
         cond_e, c_safe = _subst_expr(expr.cond, env, budget)
@@ -158,9 +194,7 @@ def _subst_expr(
 
 
 def _merge_single_var(
-    cond: SmtExpr,
-    t_val: SmtExpr | None,
-    e_val: SmtExpr | None,
+    cond: SmtExpr, t_val: SmtExpr | None, e_val: SmtExpr | None
 ) -> SmtExpr | None:
     if t_val is None:
         return e_val
@@ -170,9 +204,7 @@ def _merge_single_var(
 
 
 def _merge_branch_envs(
-    cond: SmtExpr,
-    then_state: _BlockState,
-    else_state: _BlockState,
+    cond: SmtExpr, then_state: _BlockState, else_state: _BlockState
 ) -> dict[str, SmtExpr]:
     keys = sorted(set(then_state.env) | set(else_state.env))
     merged: dict[str, SmtExpr] = {}
@@ -183,11 +215,7 @@ def _merge_branch_envs(
     return merged
 
 
-def _step_assign(
-    stmt: SmtAssign,
-    cur: _BlockState,
-    rec_budget: RecursionBudget,
-) -> _BlockState:
+def _step_assign(stmt: SmtAssign, cur: _BlockState, rec_budget: RecursionBudget) -> _BlockState:
     val, v_safe = _subst_expr(stmt.value, cur.env, rec_budget)
     prior = cur.env.get(stmt.target)
     bound = val if prior is None else SmtIte(cond=cur.active_guard, then_expr=val, else_expr=prior)
@@ -199,11 +227,7 @@ def _step_assign(
     )
 
 
-def _step_assume(
-    stmt: SmtAssume,
-    cur: _BlockState,
-    rec_budget: RecursionBudget,
-) -> _BlockState:
+def _step_assume(stmt: SmtAssume, cur: _BlockState, rec_budget: RecursionBudget) -> _BlockState:
     cond_v, c_safe = _subst_expr(stmt.cond, cur.env, rec_budget)
     return _BlockState(
         env=cur.env,
@@ -213,11 +237,7 @@ def _step_assume(
     )
 
 
-def _step_assert(
-    stmt: SmtAssert,
-    cur: _BlockState,
-    rec_budget: RecursionBudget,
-) -> _BlockState:
+def _step_assert(stmt: SmtAssert, cur: _BlockState, rec_budget: RecursionBudget) -> _BlockState:
     cond_v, c_safe = _subst_expr(stmt.cond, cur.env, rec_budget)
     held = _and_expr(c_safe, cond_v)
     return _BlockState(
@@ -228,16 +248,19 @@ def _step_assert(
     )
 
 
-def _step_return(
-    stmt: SmtReturn,
-    cur: _BlockState,
-    rec_budget: RecursionBudget,
-) -> _BlockState:
+def _step_return(stmt: SmtReturn, cur: _BlockState, rec_budget: RecursionBudget) -> _BlockState:
     ret_v, r_safe = _subst_expr(stmt.value, cur.env, rec_budget)
+    sub_fields: dict[str, SmtExpr] = {}
+    all_safe = r_safe
+    for fname, fexpr in stmt.fields.items():
+        fv, fs = _subst_expr(fexpr, cur.env, rec_budget)
+        sub_fields[fname] = fv
+        all_safe = _and_expr(all_safe, fs)
     branch = _ReturnBranch(
         guard=cur.active_guard,
         value=ret_v,
-        well_defined=_and_expr(cur.safety_cond, r_safe),
+        well_defined=_and_expr(cur.safety_cond, all_safe),
+        fields=sub_fields,
     )
     return _BlockState(
         env=cur.env,
@@ -356,10 +379,7 @@ def _as_seq(term: z3.ExprRef) -> z3.SeqRef:
 
 
 def _as_arith_pair(
-    left: z3.ExprRef,
-    right: z3.ExprRef,
-    *,
-    force_real: bool = False,
+    left: z3.ExprRef, right: z3.ExprRef, *, force_real: bool = False
 ) -> tuple[z3.ArithRef, z3.ArithRef]:
     if not isinstance(left, z3.ArithRef) or not isinstance(right, z3.ArithRef):
         msg = f"Expected numeric Z3 expressions, got '{left}' and '{right}'."
@@ -393,13 +413,20 @@ _ORDER_BIN_OPS: Final[Mapping[SmtBinaryOp, Callable[[z3.ArithRef, z3.ArithRef], 
         }
     )
 )
+_STR_BIN_OPS: Final[Mapping[SmtBinaryOp, Callable[[z3.SeqRef, z3.SeqRef], z3.ExprRef]]] = (
+    MappingProxyType(
+        {
+            SmtBinaryOp.STR_CONCAT: lambda a, b: z3.Concat(a, b),
+            SmtBinaryOp.STR_PREFIX: lambda a, b: z3.PrefixOf(b, a),
+            SmtBinaryOp.STR_SUFFIX: lambda a, b: z3.SuffixOf(b, a),
+            SmtBinaryOp.STR_CONTAINS: lambda a, b: z3.Contains(a, b),
+        }
+    )
+)
 
 
 def _lower_binary_z3(
-    op: SmtBinaryOp,
-    lhs: z3.ExprRef,
-    rhs: z3.ExprRef,
-    ctx: z3.Context,
+    op: SmtBinaryOp, lhs: z3.ExprRef, rhs: z3.ExprRef, ctx: z3.Context
 ) -> z3.ExprRef:
     arith_fn = _ARITH_BIN_OPS.get(op)
     if arith_fn is not None:
@@ -409,6 +436,9 @@ def _lower_binary_z3(
     if order_fn is not None:
         la, ra = _as_arith_pair(lhs, rhs)
         return order_fn(la, ra)
+    str_fn = _STR_BIN_OPS.get(op)
+    if str_fn is not None:
+        return str_fn(_as_seq(lhs), _as_seq(rhs))
     if op in {SmtBinaryOp.EQ, SmtBinaryOp.NE}:
         pair = (
             _as_arith_pair(lhs, rhs)
@@ -417,10 +447,6 @@ def _lower_binary_z3(
         )
         neq = z3.Distinct(pair[0], pair[1])
         return neq if op == SmtBinaryOp.NE else z3.Not(neq, ctx)
-    if op == SmtBinaryOp.STR_CONCAT:
-        return z3.Concat(_as_seq(lhs), _as_seq(rhs))
-    if op == SmtBinaryOp.STR_PREFIX:
-        return z3.PrefixOf(_as_seq(rhs), _as_seq(lhs))
     lb, rb = _as_bool(lhs), _as_bool(rhs)
     bool_ops: dict[SmtBinaryOp, Callable[[], z3.BoolRef]] = {
         SmtBinaryOp.AND: lambda: z3.And(lb, rb, ctx),
@@ -458,39 +484,219 @@ def _lower_atom_z3(
     return _mk_z3_var(SymbolicVar(name=expr.name, sort=expr.sort), ctx)
 
 
-def _lower_ite_z3(
-    expr: SmtIte,
-    z3_vars: Mapping[str, z3.ExprRef],
-    ctx: z3.Context,
-    budget: RecursionBudget,
-) -> z3.ExprRef:
-    cond = _as_bool(_lower_z3_expr(expr.cond, z3_vars, ctx, budget))
-    t_val = _lower_z3_expr(expr.then_expr, z3_vars, ctx, budget)
-    e_val = _lower_z3_expr(expr.else_expr, z3_vars, ctx, budget)
+def _read_regex_char(body: str, pos: int) -> tuple[str, int]:
+    ch = body[pos]
+    if ch != "\\":
+        return ch, pos + 1
+    if pos + 1 >= len(body):
+        raise ValueError("Trailing backslash in regex pattern.")
+    esc = body[pos + 1]
+    if esc == "x" and pos + 4 <= len(body):
+        code = int(body[pos + 2 : pos + 4], 16)
+        return chr(code), pos + 4
+    mapped = _SIMPLE_ESCAPES.get(esc)
+    if mapped is None:
+        raise ValueError(f"Unsupported regex escape '\\{esc}'.")
+    return mapped, pos + 2
+
+
+def _step_re_char_range(body: str, idx: int, ctx: z3.Context) -> tuple[z3.ReRef, int]:
+    lo_ch, next_idx = _read_regex_char(body, idx)
+    if next_idx + 1 < len(body) and body[next_idx] == "-" and body[next_idx + 1] != "]":
+        hi_ch, after_hi = _read_regex_char(body, next_idx + 1)
+        return z3.Range(z3.StringVal(lo_ch, ctx), z3.StringVal(hi_ch, ctx), ctx), after_hi
+    return z3.Re(z3.StringVal(lo_ch, ctx), ctx), next_idx
+
+
+def _parse_re_char_class(body: str, pos: int, ctx: z3.Context) -> tuple[z3.ReRef, int]:
+    re_sort = z3.ReSort(z3.StringSort(ctx))
+    if body.startswith(r"[\s\S]", pos):
+        return z3.AllChar(re_sort), pos + 6
+    negated = pos + 1 < len(body) and body[pos + 1] == "^"
+    idx = pos + 2 if negated else pos + 1
+    parts: list[z3.ReRef] = []
+    loop = LoopBudget(max_steps=_MAX_REGEX_LEN)
+    while idx < len(body) and body[idx] != "]":
+        loop.tick()
+        part, idx = _step_re_char_range(body, idx, ctx)
+        parts.append(part)
+    if idx >= len(body) or body[idx] != "]" or not parts:
+        raise ValueError("Empty or unterminated character class in regex.")
+    atom = parts[0] if len(parts) == 1 else z3.Union(*parts)
+    return (z3.Diff(z3.AllChar(re_sort), atom) if negated else atom), idx + 1
+
+
+@dataclass(frozen=True)
+class _QuantifiedAtom:
+    strict_re: z3.ReRef
+    star_re: z3.ReRef
+    min_len: int
+    max_len: int | None
+    next_pos: int
+
+
+def _parse_re_brace_quant(atom: z3.ReRef, body: str, pos: int) -> _QuantifiedAtom:
+    close = body.find("}", pos + 1)
+    if close < 0:
+        raise ValueError("Unterminated '{m,n}' quantifier in regex.")
+    spec = body[pos + 1 : close]
+    if "," in spec:
+        lo_s, hi_s = spec.split(",", maxsplit=1)
+        lo_n, hi_n = int(lo_s), int(hi_s)
+    else:
+        lo_n = int(spec)
+        hi_n = lo_n
+    if lo_n < 0 or hi_n < lo_n or hi_n > _MAX_REGEX_LEN:
+        raise ValueError("Out-of-range '{m,n}' quantifier in regex.")
+    loop_re = z3.Loop(atom, lo_n, hi_n)
+    star_re = loop_re if lo_n == hi_n else z3.Star(atom)
+    return _QuantifiedAtom(loop_re, star_re, lo_n, hi_n, close + 1)
+
+
+def _apply_re_quantifier(atom: z3.ReRef, body: str, pos: int) -> _QuantifiedAtom:
+    if pos >= len(body):
+        return _QuantifiedAtom(atom, atom, 1, 1, pos)
+    q = body[pos]
+    if q == "*":
+        return _QuantifiedAtom(z3.Star(atom), z3.Star(atom), 0, None, pos + 1)
+    if q == "+":
+        return _QuantifiedAtom(z3.Plus(atom), z3.Plus(atom), 1, None, pos + 1)
+    if q == "?":
+        return _QuantifiedAtom(z3.Option(atom), z3.Star(atom), 0, 1, pos + 1)
+    if q == "{":
+        return _parse_re_brace_quant(atom, body, pos)
+    return _QuantifiedAtom(atom, atom, 1, 1, pos)
+
+
+def _parse_re_atom(body: str, pos: int, ctx: z3.Context) -> tuple[z3.ReRef, int]:
+    ch = body[pos]
+    if ch == "[":
+        return _parse_re_char_class(body, pos, ctx)
+    if ch in _UNSUPPORTED_META or ch in {"^", "$"}:
+        raise ValueError(f"Unsupported regex metacharacter '{ch}'.")
+    lit, next_pos = _read_regex_char(body, pos)
+    return z3.Re(z3.StringVal(lit, ctx), ctx), next_pos
+
+
+def _strip_regex_anchors(pattern: str) -> tuple[str, bool, bool]:
+    if not pattern or len(pattern) > _MAX_REGEX_LEN:
+        raise ValueError("Regex pattern exceeds solver length bounds.")
+    anchored_start = pattern.startswith("^")
+    body = pattern[1:] if anchored_start else pattern
+    anchored_end = body.endswith("$") and not body.endswith(r"\$")
+    if anchored_end:
+        body = body[:-1]
+    return body, anchored_start, anchored_end
+
+
+def _join_z3_re_parts(parts: Sequence[z3.ReRef], ctx: z3.Context) -> z3.ReRef:
+    if not parts:
+        return z3.Re(z3.StringVal("", ctx), ctx)
+    return parts[0] if len(parts) == 1 else z3.Concat(*parts)
+
+
+def _lower_regex_match_z3(seq: z3.SeqRef, pattern: str, ctx: z3.Context) -> z3.BoolRef:
+    body, anchored_start, anchored_end = _strip_regex_anchors(pattern)
+    items: list[_QuantifiedAtom] = []
+    pos = 0
+    loop = LoopBudget(max_steps=_MAX_REGEX_LEN)
+    while pos < len(body):
+        loop.tick()
+        atom, next_pos = _parse_re_atom(body, pos, ctx)
+        q_item = _apply_re_quantifier(atom, body, next_pos)
+        items.append(q_item)
+        pos = q_item.next_pos
+    var_steps = sum(1 for it in items if it.min_len != it.max_len)
+    bounded_all = all(it.max_len is not None for it in items)
+    if anchored_start and anchored_end and var_steps == 1 and bounded_all:
+        lo_total = sum(it.min_len for it in items)
+        hi_total = sum(it.max_len or 0 for it in items)
+        star_re = _join_z3_re_parts([it.star_re for it in items], ctx)
+        seq_len = z3.Length(seq)
+        return z3.And(
+            z3.InRe(seq, star_re),
+            seq_len >= z3.IntVal(lo_total, ctx),
+            seq_len <= z3.IntVal(hi_total, ctx),
+            ctx,
+        )
+    strict_parts = [it.strict_re for it in items]
+    if not anchored_end:
+        strict_parts.append(z3.Full(z3.ReSort(z3.StringSort(ctx))))
+    return z3.InRe(seq, _join_z3_re_parts(strict_parts, ctx))
+
+
+def _lower_str_slice_z3(expr: SmtStrSlice, env: _Z3LowerEnv, budget: RecursionBudget) -> z3.ExprRef:
+    seq = _as_seq(_lower_z3_expr(expr.operand, env, budget))
+    raw_idx = _lower_z3_expr(expr.start, env, budget)
+    if not isinstance(raw_idx, z3.ArithRef) or not raw_idx.is_int():
+        msg = f"Expected integer slice index, got '{raw_idx}'."
+        raise ValueError(msg)
+    zero = z3.IntVal(0, env.ctx)
+    clamped = z3.If(raw_idx < zero, zero, raw_idx, env.ctx)
+    seq_len = z3.Length(seq)
+    return z3.If(
+        clamped >= seq_len,
+        z3.StringVal("", env.ctx),
+        z3.SubString(seq, clamped, seq_len - clamped),
+        env.ctx,
+    )
+
+
+def _lower_round_z3(expr: SmtRound, env: _Z3LowerEnv, budget: RecursionBudget) -> z3.ExprRef:
+    if isinstance(expr.operand, SmtConstInt | SmtConstReal):
+        folded = round(float(expr.operand.value), expr.ndigits)
+        return z3.RealVal(repr(folded), env.ctx)
+    raw = _lower_z3_expr(expr.operand, env, budget)
+    if not isinstance(raw, z3.ArithRef):
+        msg = f"Expected numeric Z3 operand for round(), got '{raw}'."
+        raise ValueError(msg)
+    op_real = z3.ToReal(raw) if raw.is_int() else raw
+    cache_key = (op_real.sexpr(), expr.ndigits)
+    cached = env.round_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    r_var = z3.Real(f"__jezz_round_{len(env.round_cache)}", env.ctx)
+    env.round_cache[cache_key] = r_var
+    half_ulp = z3.RealVal(f"1/{2 * (10**expr.ndigits)}", env.ctx)
+    env.side_constraints.append(r_var >= op_real - half_ulp)
+    env.side_constraints.append(r_var <= op_real + half_ulp)
+    for landmark in _ROUND_LANDMARKS:
+        b_val = z3.RealVal(landmark, env.ctx)
+        env.side_constraints.append(z3.Implies(op_real >= b_val, r_var >= b_val, env.ctx))
+        env.side_constraints.append(z3.Implies(op_real <= b_val, r_var <= b_val, env.ctx))
+    return r_var
+
+
+def _lower_ite_z3(expr: SmtIte, env: _Z3LowerEnv, budget: RecursionBudget) -> z3.ExprRef:
+    cond = _as_bool(_lower_z3_expr(expr.cond, env, budget))
+    t_val = _lower_z3_expr(expr.then_expr, env, budget)
+    e_val = _lower_z3_expr(expr.else_expr, env, budget)
     if isinstance(t_val, z3.ArithRef) and isinstance(e_val, z3.ArithRef):
         ta, ea = _as_arith_pair(t_val, e_val)
-        return z3.If(cond, ta, ea, ctx)
-    return z3.If(cond, t_val, e_val, ctx)
+        return z3.If(cond, ta, ea, env.ctx)
+    return z3.If(cond, t_val, e_val, env.ctx)
 
 
-def _lower_z3_expr(
-    expr: SmtExpr,
-    z3_vars: Mapping[str, z3.ExprRef],
-    ctx: z3.Context,
-    budget: RecursionBudget,
-) -> z3.ExprRef:
+def _lower_z3_expr(expr: SmtExpr, env: _Z3LowerEnv, budget: RecursionBudget) -> z3.ExprRef:
     with budget:
         if isinstance(expr, SmtConstInt | SmtConstReal | SmtConstBool | SmtConstStr | SmtVar):
-            return _lower_atom_z3(expr, z3_vars, ctx)
+            return _lower_atom_z3(expr, env.z3_vars, env.ctx)
         if isinstance(expr, SmtLen):
-            return z3.Length(_as_seq(_lower_z3_expr(expr.operand, z3_vars, ctx, budget)))
+            return z3.Length(_as_seq(_lower_z3_expr(expr.operand, env, budget)))
+        if isinstance(expr, SmtStrSlice):
+            return _lower_str_slice_z3(expr, env, budget)
+        if isinstance(expr, SmtRegexMatch):
+            seq = _as_seq(_lower_z3_expr(expr.operand, env, budget))
+            return _lower_regex_match_z3(seq, expr.pattern, env.ctx)
+        if isinstance(expr, SmtRound):
+            return _lower_round_z3(expr, env, budget)
         if isinstance(expr, SmtUnary):
-            return _lower_unary_z3(expr.op, _lower_z3_expr(expr.operand, z3_vars, ctx, budget), ctx)
+            return _lower_unary_z3(expr.op, _lower_z3_expr(expr.operand, env, budget), env.ctx)
         if isinstance(expr, SmtBinary):
-            lhs = _lower_z3_expr(expr.left, z3_vars, ctx, budget)
-            rhs = _lower_z3_expr(expr.right, z3_vars, ctx, budget)
-            return _lower_binary_z3(expr.op, lhs, rhs, ctx)
-        return _lower_ite_z3(expr, z3_vars, ctx, budget)
+            lhs = _lower_z3_expr(expr.left, env, budget)
+            rhs = _lower_z3_expr(expr.right, env, budget)
+            return _lower_binary_z3(expr.op, lhs, rhs, env.ctx)
+        return _lower_ite_z3(expr, env, budget)
 
 
 def _conjunction_z3(terms: Sequence[z3.BoolRef], ctx: z3.Context) -> z3.BoolRef:
@@ -506,19 +712,15 @@ def _disjunction_z3(terms: Sequence[z3.BoolRef], ctx: z3.Context) -> z3.BoolRef:
 
 
 def _extract_witness(
-    model: z3.ModelRef,
-    variables: Sequence[SymbolicVar],
-    z3_vars: Mapping[str, z3.ExprRef],
+    model: z3.ModelRef, variables: Sequence[SymbolicVar], z3_vars: Mapping[str, z3.ExprRef]
 ) -> dict[IdentifierStr, BoundedText]:
     witness: dict[str, str] = {}
     for var in variables:
-        if var.name == "result":
+        if var.name == "result" or var.name.startswith("result__"):
             continue
         ref = z3_vars.get(var.name)
-        if ref is None:
-            continue
-        evaluated = model.eval(ref, model_completion=True)
-        witness[var.name] = str(evaluated)[:1024]
+        if ref is not None:
+            witness[var.name] = str(model.eval(ref, model_completion=True))[:1024]
     return witness
 
 
@@ -550,35 +752,35 @@ def _compile_branch_obligations(
     ob: ContractObligation,
     returns: Sequence[_ReturnBranch],
     init_env: Mapping[str, SmtExpr],
-    z3_vars: Mapping[str, z3.ExprRef],
-    ctx: z3.Context,
+    env: _Z3LowerEnv,
     rec: RecursionBudget,
 ) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
     reach_guards: list[z3.BoolRef] = []
     violation_disjuncts: list[z3.BoolRef] = []
     for br in returns:
-        g_z3 = _as_bool(_lower_z3_expr(br.guard, z3_vars, ctx, rec))
-        safe_z3 = _as_bool(_lower_z3_expr(br.well_defined, z3_vars, ctx, rec))
+        g_z3 = _as_bool(_lower_z3_expr(br.guard, env, rec))
+        safe_z3 = _as_bool(_lower_z3_expr(br.well_defined, env, rec))
         reach_guards.append(g_z3)
         post_terms: list[z3.BoolRef] = [safe_z3]
-        sub_env = {**init_env, "result": br.value}
+        field_bindings = {f"result__{k}": v for k, v in br.fields.items()}
+        sub_env = {**init_env, "result": br.value, **field_bindings}
         for q_expr in ob.postconditions:
             q_sub, q_safe = _subst_expr(q_expr, sub_env, rec)
-            post_terms.append(_as_bool(_lower_z3_expr(_and_expr(q_safe, q_sub), z3_vars, ctx, rec)))
-        violation_disjuncts.append(z3.And(g_z3, z3.Not(_conjunction_z3(post_terms, ctx), ctx), ctx))
+            post_terms.append(_as_bool(_lower_z3_expr(_and_expr(q_safe, q_sub), env, rec)))
+        violation_disjuncts.append(
+            z3.And(g_z3, z3.Not(_conjunction_z3(post_terms, env.ctx), env.ctx), env.ctx)
+        )
     return reach_guards, violation_disjuncts
 
 
 def _verify_body_branches(
-    ob: ContractObligation,
-    pre_z3: z3.BoolRef,
-    z3_vars: Mapping[str, z3.ExprRef],
-    ctx: z3.Context,
-    timeout_ms: int,
+    ob: ContractObligation, pre_z3: z3.BoolRef, env: _Z3LowerEnv, timeout_ms: int
 ) -> tuple[ContractProofStatus, str, dict[str, str]]:
     rec = RecursionBudget(max_depth=_MAX_SYMBOLIC_DEPTH)
     init_env = {
-        v.name: SmtVar(name=v.name, sort=v.sort) for v in ob.variables if v.name != "result"
+        v.name: SmtVar(name=v.name, sort=v.sort)
+        for v in ob.variables
+        if v.name != "result" and not v.name.startswith("result__")
     }
     final_state = _exec_stmts(
         ob.body_stmts or (),
@@ -593,23 +795,21 @@ def _verify_body_branches(
             "No reachable return branch exists in lowered body.",
             {},
         )
-
     reach_guards, violation_disjuncts = _compile_branch_obligations(
-        ob, final_state.returns, init_env, z3_vars, ctx, rec
+        ob, final_state.returns, init_env, env, rec
     )
-    reach_solver = z3.Solver(ctx=ctx)
+    reach_solver = z3.Solver(ctx=env.ctx)
     reach_solver.set("timeout", timeout_ms)
-    reach_solver.add(pre_z3, _disjunction_z3(reach_guards, ctx))
+    reach_solver.add(pre_z3, _disjunction_z3(reach_guards, env.ctx), *env.side_constraints)
     if reach_solver.check() == z3.unsat:
         return (
             ContractProofStatus.VACUOUS_CONTRACT,
             "Every execution path aborts or diverges under declared preconditions.",
             {},
         )
-
-    vc_solver = z3.Solver(ctx=ctx)
+    vc_solver = z3.Solver(ctx=env.ctx)
     vc_solver.set("timeout", timeout_ms)
-    vc_solver.add(pre_z3, _disjunction_z3(violation_disjuncts, ctx))
+    vc_solver.add(pre_z3, _disjunction_z3(violation_disjuncts, env.ctx), *env.side_constraints)
     verdict = vc_solver.check()
     if verdict == z3.unsat:
         return (
@@ -618,31 +818,27 @@ def _verify_body_branches(
             {},
         )
     if verdict == z3.sat:
-        witness = _extract_witness(vc_solver.model(), ob.variables, z3_vars)
+        witness = _extract_witness(vc_solver.model(), ob.variables, env.z3_vars)
         return (
             ContractProofStatus.COUNTEREXAMPLE_FOUND,
             "Z3 found concrete input violating postcondition or division safety.",
             witness,
         )
     return (
-        ContractProofStatus.BOUNDED_BY_PBT,
-        f"Z3 returned unknown ({vc_solver.reason_unknown()}); deferred to dynamic PBT.",
+        ContractProofStatus.UNPROVED_OPAQUE,
+        f"Z3 returned unknown ({vc_solver.reason_unknown()}); callable body unproved.",
         {},
     )
 
 
 def _check_contract_satisfiability(
-    ob: ContractObligation,
-    z3_vars: Mapping[str, z3.ExprRef],
-    ctx: z3.Context,
-    rec: RecursionBudget,
-    timeout_ms: int,
+    ob: ContractObligation, env: _Z3LowerEnv, rec: RecursionBudget, timeout_ms: int
 ) -> tuple[z3.BoolRef, ContractProofStatus | None, str]:
-    pre_terms = [_as_bool(_lower_z3_expr(p, z3_vars, ctx, rec)) for p in ob.preconditions]
-    pre_z3 = _conjunction_z3(pre_terms, ctx)
-    pre_solver = z3.Solver(ctx=ctx)
+    pre_terms = [_as_bool(_lower_z3_expr(p, env, rec)) for p in ob.preconditions]
+    pre_z3 = _conjunction_z3(pre_terms, env.ctx)
+    pre_solver = z3.Solver(ctx=env.ctx)
     pre_solver.set("timeout", timeout_ms)
-    pre_solver.add(pre_z3)
+    pre_solver.add(pre_z3, *env.side_constraints)
     pre_chk = pre_solver.check()
     if pre_chk == z3.unsat:
         return (
@@ -653,14 +849,20 @@ def _check_contract_satisfiability(
     if pre_chk == z3.unknown:
         return (
             pre_z3,
-            ContractProofStatus.BOUNDED_BY_PBT,
-            "Precondition satisfiability returned unknown; deferred to PBT.",
+            ContractProofStatus.UNPROVED_OPAQUE,
+            "Precondition satisfiability returned unknown; callable body unproved.",
         )
     if ob.postconditions:
-        post_terms = [_as_bool(_lower_z3_expr(q, z3_vars, ctx, rec)) for q in ob.postconditions]
-        feas_solver = z3.Solver(ctx=ctx)
+        feas_env = _Z3LowerEnv(
+            z3_vars=env.z3_vars,
+            ctx=env.ctx,
+            side_constraints=list(env.side_constraints),
+            round_cache=dict(env.round_cache),
+        )
+        post_terms = [_as_bool(_lower_z3_expr(q, feas_env, rec)) for q in ob.postconditions]
+        feas_solver = z3.Solver(ctx=env.ctx)
         feas_solver.set("timeout", timeout_ms)
-        feas_solver.add(pre_z3, _conjunction_z3(post_terms, ctx))
+        feas_solver.add(pre_z3, _conjunction_z3(post_terms, env.ctx), *feas_env.side_constraints)
         if feas_solver.check() == z3.unsat:
             return (
                 pre_z3,
@@ -683,26 +885,33 @@ def discharge_obligation(
     rec = RecursionBudget(max_depth=_MAX_SYMBOLIC_DEPTH)
     try:
         z3_vars = {v.name: _mk_z3_var(v, ctx) for v in obligation.variables}
+        env = _Z3LowerEnv(z3_vars=z3_vars, ctx=ctx)
         pre_z3, early_status, early_msg = _check_contract_satisfiability(
-            obligation, z3_vars, ctx, rec, timeout_ms
+            obligation, env, rec, timeout_ms
         )
         if early_status is not None:
             return _build_result(obligation, early_status, early_msg, started, clock)
+        if obligation.is_schema_obligation:
+            reason = obligation.opaque_reason or "Schema domain bounds satisfiable (non-vacuous)."
+            return _build_result(
+                obligation, ContractProofStatus.SCHEMA_NON_VACUOUS, reason, started, clock
+            )
         has_goals = bool(obligation.postconditions) or obligation.assertion_count > 0
         if obligation.body_stmts is None or obligation.has_opaque_postcondition or not has_goals:
-            reason = obligation.opaque_reason or "Contract satisfiable; body verified via PBT."
-            return _build_result(
-                obligation, ContractProofStatus.BOUNDED_BY_PBT, reason, started, clock
+            reason = (
+                obligation.opaque_reason
+                or "Contract satisfiable; callable body outside decidable SMT fragment."
             )
-        status, detail, witness = _verify_body_branches(
-            obligation, pre_z3, z3_vars, ctx, timeout_ms
-        )
+            return _build_result(
+                obligation, ContractProofStatus.UNPROVED_OPAQUE, reason, started, clock
+            )
+        status, detail, witness = _verify_body_branches(obligation, pre_z3, env, timeout_ms)
         return _build_result(obligation, status, detail, started, clock, witness)
     except (ValueError, BudgetExceededError, z3.Z3Exception) as exc:
         return _build_result(
             obligation,
-            ContractProofStatus.BOUNDED_BY_PBT,
-            f"Symbolic evaluation deferred ({exc}); verified via PBT.",
+            ContractProofStatus.UNPROVED_OPAQUE,
+            f"Symbolic evaluation aborted ({exc}); callable body unproved.",
             started,
             clock,
         )
@@ -719,13 +928,15 @@ def prove_obligations(
     ordered = sorted(obligations, key=lambda item: item.obligation_id)
     results = tuple(discharge_obligation(ob, timeout_ms=timeout_ms, clock=clock) for ob in ordered)
     proved = sum(1 for r in results if r.status == ContractProofStatus.PROVED_DEDUCTIVE)
-    pbt = sum(1 for r in results if r.status == ContractProofStatus.BOUNDED_BY_PBT)
+    schemas = sum(1 for r in results if r.status == ContractProofStatus.SCHEMA_NON_VACUOUS)
+    unproved = sum(1 for r in results if r.status == ContractProofStatus.UNPROVED_OPAQUE)
     vacuous = sum(1 for r in results if r.status == ContractProofStatus.VACUOUS_CONTRACT)
     cex = sum(1 for r in results if r.status == ContractProofStatus.COUNTEREXAMPLE_FOUND)
     return SmtProofReport(
         total_obligations=len(results),
         proved_deductive_count=proved,
-        bounded_by_pbt_count=pbt,
+        schema_non_vacuous_count=schemas,
+        unproved_opaque_count=unproved,
         vacuous_count=vacuous,
         counterexample_count=cex,
         has_failures=(vacuous + cex) > 0,

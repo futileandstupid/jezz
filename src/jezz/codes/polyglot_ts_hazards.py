@@ -1,7 +1,7 @@
-"""TypeScript (.ts/.tsx) CST hazard scanners for JBC v1.2 inspection."""
+"""TypeScript (.ts/.tsx) CST hazard scanners for JBC Edition 1.3 inspection."""
 
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 
@@ -31,6 +31,23 @@ TS_SCOPE_BOUNDARIES: Final[frozenset[str]] = frozenset(
     }
 )
 
+_TS_CHILD_PROCESS_SPECS: Final[frozenset[str]] = frozenset({"child_process", "node:child_process"})
+_TS_BANNED_EXEC_SINKS: Final[frozenset[str]] = frozenset(
+    {"eval", "Function", "child_process.exec", "child_process.execSync", "exec"}
+)
+_TS_SHELL_OPT_SINKS: Final[frozenset[str]] = frozenset(
+    {
+        "child_process.spawn",
+        "child_process.spawnSync",
+        "child_process.execFile",
+        "child_process.execFileSync",
+        "spawn",
+        "spawnSync",
+        "execFile",
+        "execFileSync",
+    }
+)
+_TS_SHELL_TRUE_RE: Final[re.Pattern[str]] = re.compile(r"\bshell\s*:\s*true\b")
 _TS_SQL_METHODS: Final[frozenset[str]] = frozenset({"query", "execute", "raw", "exec"})
 TS_RAW_FS_SINKS: Final[frozenset[str]] = frozenset(
     {
@@ -64,6 +81,83 @@ def _ts_callee_name(call_node: ts.Node) -> str:
     if fn is None:
         return ""
     return re.sub(r"\s+", "", node_text(fn))[:256]
+
+
+def _resolve_ts_alias_str(raw: str, aliases: Mapping[str, str]) -> str:
+    if not raw:
+        return ""
+    head, dot, tail = raw.partition(".")
+    mapped = aliases.get(head)
+    if mapped is None:
+        return raw
+    return f"{mapped}.{tail}" if dot else mapped
+
+
+def _bind_ts_identifier_children(node: ts.Node, target: str, aliases: dict[str, str]) -> None:
+    for child in node.named_children:
+        if child.type == "identifier":
+            aliases[node_text(child).strip()] = target
+
+
+def _record_ts_import_specifier(sub: ts.Node, aliases: dict[str, str]) -> None:
+    orig_n = sub.child_by_field_name("name")
+    alias_n = sub.child_by_field_name("alias")
+    orig = node_text(orig_n).strip() if orig_n is not None else ""
+    local = node_text(alias_n).strip() if alias_n is not None else orig
+    if orig and local:
+        aliases[local] = f"child_process.{orig}"
+
+
+def _record_ts_child_process_import(stmt: ts.Node, aliases: dict[str, str]) -> None:
+    src_node = stmt.child_by_field_name("source")
+    if src_node is None:
+        return
+    if unquote_cst_string(node_text(src_node)).strip() not in _TS_CHILD_PROCESS_SPECS:
+        return
+    for sub in iter_cst_nodes(stmt):
+        if sub.type in {"namespace_import", "import_clause"}:
+            _bind_ts_identifier_children(sub, "child_process", aliases)
+        if sub.type == "import_specifier":
+            _record_ts_import_specifier(sub, aliases)
+
+
+def _extract_ts_var_rebind(node: ts.Node) -> tuple[str, str] | None:
+    n_node = node.child_by_field_name("name")
+    v_node = node.child_by_field_name("value")
+    if n_node is None or v_node is None or n_node.type != "identifier":
+        return None
+    lhs = node_text(n_node).strip()
+    rhs_txt = re.sub(r"\s+", "", node_text(v_node))
+    if rhs_txt in {'require("child_process")', 'require("node:child_process")'}:
+        return lhs, "child_process"
+    if v_node.type in {"identifier", "member_expression"}:
+        return lhs, rhs_txt[:256]
+    return None
+
+
+def _propagate_ts_rebinds(
+    rebinds: Sequence[tuple[str, str]],
+    aliases: dict[str, str],
+) -> None:
+    for _ in range(3):
+        for lhs, rhs in rebinds:
+            resolved = _resolve_ts_alias_str(rhs, aliases)
+            if lhs != resolved and resolved.startswith("child_process"):
+                aliases[lhs] = resolved
+
+
+def _collect_ts_exec_aliases(root: ts.Node) -> Mapping[str, str]:
+    aliases: dict[str, str] = {}
+    rebinds: list[tuple[str, str]] = []
+    for node in iter_cst_nodes(root):
+        if node.type == "import_statement":
+            _record_ts_child_process_import(node, aliases)
+        if node.type == "variable_declarator":
+            pair = _extract_ts_var_rebind(node)
+            if pair is not None and pair[1]:
+                rebinds.append(pair)
+    _propagate_ts_rebinds(rebinds, aliases)
+    return MappingProxyType(aliases)
 
 
 def _check_ts_catch_node(file_path: str, node: ts.Node, _is_test: bool) -> list[RawDiscrepancy]:
@@ -290,10 +384,11 @@ def _check_ts_sql_or_exec_call(
     span: SourceSpan,
     call: ts.Node,
     callee: str,
+    args_txt: str,
     first_arg: ts.Node | None,
 ) -> list[RawDiscrepancy]:
     out: list[RawDiscrepancy] = []
-    if callee in {"eval", "Function", "child_process.exec", "exec"}:
+    if callee in _TS_BANNED_EXEC_SINKS:
         out.append(
             RawDiscrepancy(
                 code_id="JBC-SEC-001",
@@ -302,9 +397,19 @@ def _check_ts_sql_or_exec_call(
                 remediation="Use structured parsers or argument-array execFile/spawn.",
             )
         )
+    elif callee in _TS_SHELL_OPT_SINKS and _TS_SHELL_TRUE_RE.search(args_txt) is not None:
+        out.append(
+            RawDiscrepancy(
+                code_id="JBC-SEC-001",
+                location=span,
+                message=f"Process call '{callee}()' enables shell execution via 'shell: true'.",
+                remediation="Pass discrete argument arrays with shell disabled.",
+            )
+        )
     tail = callee.rsplit(".", maxsplit=1)[-1]
     if (
-        tail in _TS_SQL_METHODS
+        callee not in _TS_BANNED_EXEC_SINKS
+        and tail in _TS_SQL_METHODS
         and first_arg is not None
         and _is_ts_sql_alias_interpolated(call, first_arg)
     ):
@@ -473,14 +578,19 @@ def _check_ts_obs_vrf_call(
     return out
 
 
-def _check_ts_call_node(file_path: str, call: ts.Node, is_test: bool) -> list[RawDiscrepancy]:
-    callee = _ts_callee_name(call)
+def _check_ts_call_node(
+    file_path: str,
+    call: ts.Node,
+    is_test: bool,
+    aliases: Mapping[str, str],
+) -> list[RawDiscrepancy]:
+    callee = _resolve_ts_alias_str(_ts_callee_name(call), aliases)
     args_node = call.child_by_field_name("arguments")
     args_txt = node_text(args_node) if args_node is not None else "()"
     first_arg = _first_named_arg(args_node)
     span = node_span(file_path, call)
     return [
-        *_check_ts_sql_or_exec_call(span, call, callee, first_arg),
+        *_check_ts_sql_or_exec_call(span, call, callee, args_txt, first_arg),
         *_check_ts_io_and_fetch_call(span, callee, args_txt, first_arg, is_test),
         *_check_ts_json_or_path_call(span, call, callee, first_arg, is_test),
         *_check_ts_obs_vrf_call(span, callee, first_arg, is_test),
@@ -498,7 +608,6 @@ _TS_NODE_SCANNERS: Final[Mapping[str, _TsHazardScanner]] = MappingProxyType(
         "unary_expression": _check_ts_unary_node,
         "assignment_expression": _check_ts_assign_node,
         "variable_declarator": _check_ts_declarator_node,
-        "call_expression": _check_ts_call_node,
     }
 )
 
@@ -511,8 +620,12 @@ def scan_typescript_cst_hazards(
     is_test: bool = False,
 ) -> list[RawDiscrepancy]:
     """Scan a TypeScript CST ``root`` for Articles I-VI node-level discrepancies."""
+    aliases = _collect_ts_exec_aliases(root)
     out: list[RawDiscrepancy] = []
     for node in iter_cst_nodes(root):
+        if node.type == "call_expression":
+            out.extend(_check_ts_call_node(file_path, node, is_test, aliases))
+            continue
         scanner = _TS_NODE_SCANNERS.get(node.type)
         if scanner is not None:
             out.extend(scanner(file_path, node, is_test))

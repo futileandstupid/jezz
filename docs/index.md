@@ -16,4 +16,4 @@
 - [**Interactive CAD Blueprint (`A-1` $\leftrightarrow$ `E-1`)**](interactive-blueprint.md) — Explore `jezz`'s own self-hosted compartment floor plan and wiring schematic in the browser.
 - [**JBC Edition 1.3 Reference Manual (`32` Rules)**](jbc-codebook-reference.md) — Every provision, normative rule, hazard, pass criterion, and CWE/CERT/ISO/NASA lineage.
 - [**Ecosystem Landscape Comparison**](landscape-comparison.md) — `jezz` compared against `spec-kit`, `OpenSpec`, `Kiro`, `Tessl`, `Tach`, `LikeC4`, `Dafny`, `Verus`, and `Lean 4`.
-- [**Technical White Paper**](whitepaper.md) & [**Primary-Source Bibliography**](references.md) — Full mathematical derivations and empirical evaluation across `89` controlled A/B builds and `7.71M` brownfield LOC.
+- [**Technical White Paper**](whitepaper.md) & [**Primary-Source Bibliography**](references.md) — Full mathematical derivations and empirical evaluation across `137` controlled A/B builds (`Tracks 4, 7, 10, & 21`, including `48` 4-language `Wave 21B` builds under full invariant parity) and `7.71M` brownfield LOC.
