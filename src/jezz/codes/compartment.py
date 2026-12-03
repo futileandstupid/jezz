@@ -11,7 +11,7 @@ from typing import Annotated, Final
 import icontract
 from pydantic import BaseModel, Field
 
-from jezz.codes.ast_graph import build_workspace_ast_graph
+from jezz.codes.ast_graph import build_workspace_import_map
 from jezz.codes.ast_utils import RawDiscrepancy, SourceSpan, SourceUnit, is_type_checking_guard
 from jezz.codes.complexity import PermitProfile
 from jezz.codes.dep_graph import find_tarjan_cycles
@@ -29,6 +29,7 @@ from jezz.guards import (
     BoundedText,
     FiniteFloat,
     IdentifierStr,
+    InstanceGuard,
     LoopBudget,
     NonNegativeInt,
     PositiveInt,
@@ -128,6 +129,7 @@ class _WorkspaceTopology:
     prod_units: tuple[InspectedUnit, ...]
     placements: Mapping[str, UnitPlacement]
     file_outgoing: Mapping[str, frozenset[str]]
+    file_incoming: Mapping[str, frozenset[str]]
     mod_key_by_file: Mapping[str, str]
     units_by_file: Mapping[str, InspectedUnit]
 
@@ -164,34 +166,39 @@ def _python_pkg_and_dirs(file_dir: Sequence[str]) -> tuple[str, tuple[str, ...]]
     return file_dir[0], tuple(file_dir[1:])
 
 
-@jezz_callable
-def classify_unit_placement(
-    file_path: IdentifierStr,
+def _classify_placement_fast(
+    file_path: str,
     language: SupportedLanguage | None = None,
 ) -> UnitPlacement:
-    """Map workspace-relative ``file_path`` to its member, package, and compartment hierarchy."""
     clean = file_path.strip("/")
     parts = [seg for seg in clean.split("/") if seg]
     member_id, inner = _split_member_parts(parts)
     file_dir = inner[:-1]
     eff_lang = language if language is not None else detect_language_for_path(clean)
-
     if eff_lang == SupportedLanguage.PYTHON:
         pkg_name, comp_dirs = _python_pkg_and_dirs(file_dir)
     else:
         rel_dir = file_dir[1:] if (file_dir and file_dir[0] == "src") else file_dir
         pkg_name = member_id.split("/")[-1] if member_id != "." else "root"
         comp_dirs = tuple(rel_dir)
-
     package_key = f"{member_id}:{pkg_name}"
     comp_key = f"{package_key}/{'/'.join(comp_dirs)}" if comp_dirs else ""
-    return UnitPlacement(
-        file_path=clean,
-        member_id=member_id,
-        package_key=package_key,
-        compartment_dirs=comp_dirs,
-        compartment_key=comp_key,
+    return UnitPlacement.model_construct(
+        file_path=clean[:256],
+        member_id=member_id[:256],
+        package_key=package_key[:256],
+        compartment_dirs=comp_dirs[:32],
+        compartment_key=comp_key[:65_536],
     )
+
+
+@jezz_callable
+def classify_unit_placement(
+    file_path: IdentifierStr,
+    language: SupportedLanguage | None = None,
+) -> UnitPlacement:
+    """Map workspace-relative ``file_path`` to its member, package, and compartment hierarchy."""
+    return _classify_placement_fast(file_path, language)
 
 
 def _unit_language(unit: InspectedUnit) -> SupportedLanguage:
@@ -222,7 +229,7 @@ def _resolve_entry_file_targets(
 def _build_workspace_topology(units: Sequence[InspectedUnit]) -> _WorkspaceTopology:
     prod = tuple(sorted((u for u in units if not u.is_test_file), key=lambda u: u.file_path))
     placements = {
-        u.file_path: classify_unit_placement(u.file_path, _unit_language(u)) for u in prod
+        u.file_path: _classify_placement_fast(u.file_path, _unit_language(u)) for u in prod
     }
     units_by_file = {u.file_path: u for u in prod}
     mod_key_by_file = {u.file_path: _unit_module_key(u) for u in prod}
@@ -232,20 +239,26 @@ def _build_workspace_topology(units: Sequence[InspectedUnit]) -> _WorkspaceTopol
         if u.module_name:
             files_by_lang_mod.setdefault((_unit_language(u), u.module_name), []).append(u.file_path)
 
-    ast_graph = build_workspace_ast_graph(prod)
+    import_map = build_workspace_import_map(prod)
     outgoing = {
-        entry.file_path: _resolve_entry_file_targets(
-            entry.file_path,
-            _unit_language(units_by_file[entry.file_path]),
-            entry.imports,
+        u.file_path: _resolve_entry_file_targets(
+            u.file_path,
+            _unit_language(u),
+            import_map.get(u.file_path, ()),
             files_by_lang_mod,
         )
-        for entry in ast_graph.modules
+        for u in prod
     }
+    raw_in: dict[str, set[str]] = {}
+    for src_fp, dsts in outgoing.items():
+        for dst_fp in dsts:
+            raw_in.setdefault(dst_fp, set()).add(src_fp)
+    incoming = {fp: frozenset(srcs) for fp, srcs in raw_in.items()}
     return _WorkspaceTopology(
         prod_units=prod,
         placements=placements,
         file_outgoing=outgoing,
+        file_incoming=incoming,
         mod_key_by_file=mod_key_by_file,
         units_by_file=units_by_file,
     )
@@ -257,13 +270,11 @@ def _collect_subtree_portals(
 ) -> tuple[set[str], set[str]]:
     portal_mods: set[str] = set()
     external_importers: set[str] = set()
-    for src_fp, dst_files in topo.file_outgoing.items():
-        if src_fp in subtree_files:
-            continue
-        hit_targets = dst_files & subtree_files
-        if hit_targets:
-            external_importers.add(topo.mod_key_by_file[src_fp])
-            portal_mods.update(topo.mod_key_by_file[t] for t in hit_targets)
+    for dst_fp in subtree_files:
+        for src_fp in topo.file_incoming.get(dst_fp, ()):
+            if src_fp not in subtree_files:
+                external_importers.add(topo.mod_key_by_file[src_fp])
+                portal_mods.add(topo.mod_key_by_file[dst_fp])
     return portal_mods, external_importers
 
 
@@ -273,11 +284,11 @@ def _compute_single_compartment_metrics(
     prefix: tuple[str, ...],
     pkg_files: Sequence[str],
     topo: _WorkspaceTopology,
-) -> CompartmentMetrics:
+) -> tuple[CompartmentMetrics, frozenset[str]]:
     plen = len(prefix)
-    subtree_files = {
+    subtree_files = frozenset(
         fp for fp in pkg_files if topo.placements[fp].compartment_dirs[:plen] == prefix
-    }
+    )
     direct_mods = {
         topo.mod_key_by_file[fp]
         for fp in subtree_files
@@ -293,10 +304,10 @@ def _compute_single_compartment_metrics(
     )
     denom = max(1, len(subtree_mods))
     member_id = pkg_key.split(":", maxsplit=1)[0]
-    return CompartmentMetrics(
-        compartment_key=comp_key,
-        package_key=pkg_key,
-        member_id=member_id,
+    metrics = CompartmentMetrics.model_construct(
+        compartment_key=comp_key[:256],
+        package_key=pkg_key[:256],
+        member_id=member_id[:256],
         direct_module_count=len(direct_mods),
         subtree_module_count=len(subtree_mods),
         external_portal_count=len(portal_mods),
@@ -304,14 +315,12 @@ def _compute_single_compartment_metrics(
         inbound_external_importers=len(external_importers),
         internal_edge_count=internal_edges,
     )
+    return metrics, subtree_files
 
 
-@jezz_callable
-def analyze_workspace_compartments(
-    units: Annotated[Sequence[InspectedUnit], Field(max_length=100_000)],
-) -> WorkspaceCompartmentSummary:
-    """Compute deterministic compartment and package floorplate metrics over ``units``."""
-    topo = _build_workspace_topology(units)
+def _summarize_topology(
+    topo: _WorkspaceTopology,
+) -> tuple[WorkspaceCompartmentSummary, dict[str, frozenset[str]]]:
     files_by_pkg: dict[str, list[str]] = {}
     prefixes_by_pkg: dict[str, set[tuple[str, ...]]] = {}
     for fp, pl in topo.placements.items():
@@ -321,25 +330,38 @@ def analyze_workspace_compartments(
 
     comp_metrics: list[CompartmentMetrics] = []
     pkg_floorplates: list[PackageFloorplate] = []
+    subtrees: dict[str, frozenset[str]] = {}
     for pkg_key in sorted(files_by_pkg):
         pkg_files = files_by_pkg[pkg_key]
         pkg_mods = {topo.mod_key_by_file[fp] for fp in pkg_files}
         pkg_floorplates.append(
-            PackageFloorplate(
-                package_key=pkg_key,
-                member_id=pkg_key.split(":", maxsplit=1)[0],
+            PackageFloorplate.model_construct(
+                package_key=pkg_key[:256],
+                member_id=pkg_key.split(":", maxsplit=1)[0][:256],
                 module_count=len(pkg_mods),
             )
         )
         for prefix in sorted(prefixes_by_pkg.get(pkg_key, set())):
             comp_key = f"{pkg_key}/{'/'.join(prefix)}"
-            comp_metrics.append(
-                _compute_single_compartment_metrics(comp_key, pkg_key, prefix, pkg_files, topo)
+            metrics, st_files = _compute_single_compartment_metrics(
+                comp_key, pkg_key, prefix, pkg_files, topo
             )
-    return WorkspaceCompartmentSummary(
-        compartments=tuple(comp_metrics),
-        packages=tuple(pkg_floorplates),
+            comp_metrics.append(metrics)
+            subtrees[metrics.compartment_key] = st_files
+    summary = WorkspaceCompartmentSummary.model_construct(
+        compartments=tuple(comp_metrics[:4096]),
+        packages=tuple(pkg_floorplates[:1024]),
     )
+    return summary, subtrees
+
+
+@jezz_callable
+def analyze_workspace_compartments(
+    units: Annotated[Sequence[InspectedUnit], InstanceGuard(Sequence)],
+) -> WorkspaceCompartmentSummary:
+    """Compute deterministic compartment and package floorplate metrics over ``units``."""
+    summary, _ = _summarize_topology(_build_workspace_topology(units))
+    return summary
 
 
 def _vertex_for_prefix(pl: UnitPlacement, prefix: tuple[str, ...]) -> str | None:
@@ -477,19 +499,20 @@ def _check_quotient_acyclicity(
 
 def _check_floorplate_and_portals(
     summary: WorkspaceCompartmentSummary,
+    subtrees: Mapping[str, frozenset[str]],
     topo: _WorkspaceTopology,
     limits: CompartmentLimits,
     target_paths: AbstractSet[str],
 ) -> list[RawDiscrepancy]:
     findings: list[RawDiscrepancy] = []
+    pkg_touched_by_key: dict[str, list[str]] = {}
+    for fp, pl in topo.placements.items():
+        if fp in target_paths:
+            pkg_touched_by_key.setdefault(pl.package_key, []).append(fp)
     for pkg in summary.packages:
         if pkg.module_count <= limits.max_package_modules:
             continue
-        pkg_touched = sorted(
-            fp
-            for fp, pl in topo.placements.items()
-            if pl.package_key == pkg.package_key and fp in target_paths
-        )
+        pkg_touched = sorted(pkg_touched_by_key.get(pkg.package_key, ()))
         if pkg_touched:
             findings.append(
                 RawDiscrepancy(
@@ -507,49 +530,54 @@ def _check_floorplate_and_portals(
                 )
             )
     findings.extend(
-        _check_compartment_metrics_limits(summary.compartments, topo, limits, target_paths)
+        _check_compartment_metrics_limits(
+            summary.compartments, subtrees, topo, limits, target_paths
+        )
     )
     return findings
 
 
 def _touched_files_for_compartment(
     comp: CompartmentMetrics,
+    subtrees: Mapping[str, frozenset[str]],
     topo: _WorkspaceTopology,
     target_paths: AbstractSet[str],
 ) -> list[str]:
-    prefix_str = (
-        comp.compartment_key.split("/", maxsplit=1)[1] if "/" in comp.compartment_key else ""
-    )
-    prefix = tuple(prefix_str.split("/")) if prefix_str else ()
-    plen = len(prefix)
-    subtree = {
-        fp
-        for fp, pl in topo.placements.items()
-        if pl.package_key == comp.package_key and pl.compartment_dirs[:plen] == prefix
-    }
+    subtree = subtrees.get(comp.compartment_key, frozenset())
     direct_touched = sorted(fp for fp in subtree if fp in target_paths)
     if direct_touched:
         return direct_touched
     return sorted(
-        src_fp
-        for src_fp, dsts in topo.file_outgoing.items()
-        if src_fp in target_paths and src_fp not in subtree and (dsts & subtree)
+        {
+            src_fp
+            for dst_fp in subtree
+            for src_fp in topo.file_incoming.get(dst_fp, ())
+            if src_fp in target_paths and src_fp not in subtree
+        }
     )
 
 
 def _check_compartment_metrics_limits(
     compartments: Sequence[CompartmentMetrics],
+    subtrees: Mapping[str, frozenset[str]],
     topo: _WorkspaceTopology,
     limits: CompartmentLimits,
     target_paths: AbstractSet[str],
 ) -> list[RawDiscrepancy]:
     findings: list[RawDiscrepancy] = []
     for comp in compartments:
+        over_mod = comp.direct_module_count > limits.max_compartment_modules
+        over_portal = (
+            comp.subtree_module_count >= limits.min_portal_ratio_size
+            and comp.portal_ratio > limits.max_portal_ratio
+        )
+        if not (over_mod or over_portal):
+            continue
         label = comp.compartment_key.removeprefix(".:")
-        touched = _touched_files_for_compartment(comp, topo, target_paths)
+        touched = _touched_files_for_compartment(comp, subtrees, topo, target_paths)
         if not touched:
             continue
-        if comp.direct_module_count > limits.max_compartment_modules:
+        if over_mod:
             findings.append(
                 RawDiscrepancy(
                     code_id="JBC-COG-006",
@@ -564,10 +592,7 @@ def _check_compartment_metrics_limits(
                     ),
                 )
             )
-        if (
-            comp.subtree_module_count >= limits.min_portal_ratio_size
-            and comp.portal_ratio > limits.max_portal_ratio
-        ):
+        if over_portal:
             findings.append(
                 RawDiscrepancy(
                     code_id="JBC-COG-006",
@@ -839,13 +864,19 @@ def _index_python_package_owners(
     return owners
 
 
-def _root_go_package_dirs(units: Sequence[InspectedUnit]) -> frozenset[str]:
+def _root_go_package_dirs(
+    units: Sequence[InspectedUnit], placements: Mapping[str, UnitPlacement]
+) -> frozenset[str]:
     return frozenset(
         PurePosixPath(u.file_path).parent.as_posix().strip("/")
         for u in units
         if not isinstance(u, SourceUnit)
         and u.language == SupportedLanguage.GO
-        and classify_unit_placement(u.file_path, SupportedLanguage.GO).member_id == "."
+        and (
+            placements.get(u.file_path)
+            or _classify_placement_fast(u.file_path, SupportedLanguage.GO)
+        ).member_id
+        == "."
     )
 
 
@@ -856,12 +887,14 @@ def _check_workspace_firewalls(
 ) -> list[RawDiscrepancy]:
     member_slugs = _member_slugs_index(placements)
     py_pkg_owners = _index_python_package_owners(units, placements)
-    root_go_dirs = _root_go_package_dirs(units)
+    root_go_dirs = _root_go_package_dirs(units, placements)
     findings: list[RawDiscrepancy] = []
     for u in units:
         if u.file_path not in target_paths:
             continue
-        u_pl = classify_unit_placement(u.file_path, _unit_language(u))
+        u_pl = placements.get(u.file_path) or _classify_placement_fast(
+            u.file_path, _unit_language(u)
+        )
         if isinstance(u, SourceUnit):
             findings.extend(_check_python_unit_firewalls(u, u_pl, py_pkg_owners))
         else:
@@ -873,8 +906,10 @@ def _check_workspace_firewalls(
 
 @jezz_callable
 def check_cog_006_for_paths(
-    units: Annotated[Sequence[InspectedUnit], Field(max_length=100_000)],
-    target_paths: Annotated[AbstractSet[IdentifierStr], WIRE_FROZENSET_VALIDATOR],
+    units: Annotated[Sequence[InspectedUnit], InstanceGuard(Sequence)],
+    target_paths: Annotated[
+        AbstractSet[IdentifierStr], WIRE_FROZENSET_VALIDATOR, InstanceGuard(AbstractSet)
+    ],
     *,
     profile: PermitProfile = PermitProfile.STANDARD,
 ) -> list[RawDiscrepancy]:
@@ -883,10 +918,10 @@ def check_cog_006_for_paths(
         return []
     limits = resolve_compartment_limits(profile)
     topo = _build_workspace_topology(units)
-    summary = analyze_workspace_compartments(units)
+    summary, subtrees = _summarize_topology(topo)
     findings = [
         *_check_quotient_acyclicity(topo, target_paths),
-        *_check_floorplate_and_portals(summary, topo, limits, target_paths),
+        *_check_floorplate_and_portals(summary, subtrees, topo, limits, target_paths),
         *_check_workspace_firewalls(units, topo.placements, target_paths),
     ]
     findings.sort(key=lambda d: (d.location.file_path, d.location.line, d.message))
@@ -895,7 +930,7 @@ def check_cog_006_for_paths(
 
 @jezz_callable
 def check_cog_006(
-    units: Annotated[Sequence[InspectedUnit], Field(max_length=100_000)],
+    units: Annotated[Sequence[InspectedUnit], InstanceGuard(Sequence)],
     *,
     profile: PermitProfile = PermitProfile.STANDARD,
 ) -> list[RawDiscrepancy]:

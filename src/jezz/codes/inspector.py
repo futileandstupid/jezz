@@ -83,7 +83,7 @@ from jezz.codes.rules_sec_obs import (
 from jezz.codes.rules_vrf import (
     check_vrf_001,
     check_vrf_002,
-    check_vrf_003,
+    check_vrf_003_batch,
     check_vrf_004,
     check_vrf_005,
     check_vrf_006,
@@ -94,6 +94,7 @@ from jezz.guards import (
     BoundedText,
     ContainedPath,
     IdentifierStr,
+    InstanceGuard,
     NonNegativeInt,
     jezz_callable,
     read_bounded_text,
@@ -383,6 +384,19 @@ def _apply_permit_variances(
     permit: CodePermit,
     reference_date: date,
 ) -> list[InspectionFinding]:
+    if not permit.variances:
+        return [
+            InspectionFinding.model_construct(
+                code_id=raw.code_id,
+                severity=CODE_BOOK[raw.code_id].severity,
+                disposition=FindingDisposition.VIOLATION,
+                location=raw.location,
+                message=raw.message,
+                remediation=raw.remediation,
+                variance_id=None,
+            )
+            for raw in discrepancies
+        ]
     findings: list[InspectionFinding] = []
     for raw in discrepancies:
         code = CODE_BOOK[raw.code_id]
@@ -461,25 +475,48 @@ def _derive_ruling(verdicts: Sequence[CodeSectionVerdict]) -> OccupancyRuling:
     return OccupancyRuling.APPROVED
 
 
+def _assemble_report_internal(
+    permit: CodePermit,
+    detected_triggers: frozenset[CodeTrigger],
+    effective_ids: frozenset[str],
+    raw_discrepancies: Sequence[RawDiscrepancy],
+    unit_count: int,
+    reference_date: date,
+) -> InspectionReport:
+    findings = _apply_permit_variances(raw_discrepancies, permit, reference_date)
+    verdicts = _build_section_verdicts(effective_ids, findings, unit_count)
+    ruling = _derive_ruling(verdicts)
+    if not permit.variances:
+        return InspectionReport.model_construct(
+            permit_id=permit.permit_id,
+            ruling=ruling,
+            auto_detected_triggers=detected_triggers,
+            effective_code_ids=effective_ids,
+            section_verdicts=verdicts,
+            findings=tuple(findings),
+        )
+    return InspectionReport(
+        permit_id=permit.permit_id,
+        ruling=ruling,
+        auto_detected_triggers=detected_triggers,
+        effective_code_ids=effective_ids,
+        section_verdicts=verdicts,
+        findings=tuple(findings),
+    )
+
+
 @jezz_callable
 def assemble_inspection_report(
     permit: CodePermit,
     detected_triggers: frozenset[CodeTrigger],
     effective_ids: frozenset[IdentifierStr],
-    raw_discrepancies: Annotated[Sequence[RawDiscrepancy], Field(max_length=5_000_000)],
+    raw_discrepancies: Annotated[Sequence[RawDiscrepancy], InstanceGuard(Sequence)],
     unit_count: NonNegativeInt,
     reference_date: date,
 ) -> InspectionReport:
     """Apply active/expired variances and assemble a canonical ``InspectionReport``."""
-    findings = _apply_permit_variances(raw_discrepancies, permit, reference_date)
-    verdicts = _build_section_verdicts(effective_ids, findings, unit_count)
-    return InspectionReport(
-        permit_id=permit.permit_id,
-        ruling=_derive_ruling(verdicts),
-        auto_detected_triggers=detected_triggers,
-        effective_code_ids=effective_ids,
-        section_verdicts=verdicts,
-        findings=tuple(findings),
+    return _assemble_report_internal(
+        permit, detected_triggers, effective_ids, raw_discrepancies, unit_count, reference_date
     )
 
 
@@ -516,16 +553,12 @@ def _run_python_per_unit_code(
             if u.module_name and not u.is_test_file
         }
         merged_ws = manifest.workspace_roots | unit_roots
-        return [
-            item
-            for unit in units
-            for item in check_vrf_003(
-                unit,
-                runtime_roots=manifest.runtime_roots,
-                dev_roots=manifest.dev_roots,
-                workspace_roots=merged_ws,
-            )
-        ]
+        return check_vrf_003_batch(
+            units,
+            runtime_roots=manifest.runtime_roots,
+            dev_roots=manifest.dev_roots,
+            workspace_roots=merged_ws,
+        )
     return []
 
 

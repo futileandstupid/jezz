@@ -1,6 +1,7 @@
 """Track 4, 7, & 17: Strict frozen schemas for polyglot SDD vs. PCE evaluation."""
 
 import ast
+from collections.abc import Mapping
 from enum import StrEnum
 from typing import Annotated, Self
 
@@ -162,8 +163,16 @@ class OracleSuiteVerdict(BaseModel):
     tests_passed: NonNegativeInt
     tests_failed: NonNegativeInt
     mypy_strict_passed: bool
+    src_typecheck_passed: bool = True
     self_tests_passed: bool
     summary: BoundedText
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_src_typecheck_from_strict(cls, data: object) -> object:
+        if isinstance(data, Mapping) and "src_typecheck_passed" not in data:
+            return {**data, "src_typecheck_passed": bool(data.get("mypy_strict_passed", False))}
+        return data
 
     @property
     def survival_rate(self) -> float:
@@ -250,6 +259,7 @@ class BenchmarkRunConfig(BaseModel):
     trials_per_case: Annotated[int, Field(ge=1, le=16)] = 1
     base_seed: NonNegativeInt = 0
     sdd_enable_verify_tool: bool = True
+    sdd_require_verify_tool: bool = False
     suite_slug: IdentifierStr = "default"
     artifacts_rel_dir: BoundedText = ""
 

@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import PurePosixPath
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final
 
@@ -10,6 +10,7 @@ import tree_sitter as ts
 
 from jezz.codes.ast_utils import RawDiscrepancy, SourceSpan
 from jezz.codes.polyglot_cst import (
+    has_shell_exec_vector,
     is_sensitive_identifier,
     iter_cst_nodes,
     iter_local_cst_nodes,
@@ -24,15 +25,22 @@ GO_SCOPE_BOUNDARIES: Final[frozenset[str]] = frozenset(
     {"function_declaration", "method_declaration", "func_literal"}
 )
 
-_GO_SHELL_BASENAMES: Final[frozenset[str]] = frozenset(
-    {"sh", "bash", "zsh", "dash", "ksh", "cmd", "cmd.exe", "powershell", "pwsh"}
+_GO_EXEC_ARGV_CALLS: Final[frozenset[str]] = frozenset(
+    {
+        "os.StartProcess",
+        "syscall.Exec",
+        "syscall.ForkExec",
+        "syscall.StartProcess",
+        "unix.Exec",
+    }
 )
-_GO_SHELL_EXEC_FLAGS: Final[frozenset[str]] = frozenset({"-c", "-lc", "/c", "/C", "-Command"})
 _GO_TRACKED_PKGS: Final[Mapping[str, str]] = MappingProxyType(
     {
         "os/exec": "exec",
         "net/http": "http",
         "os": "os",
+        "syscall": "syscall",
+        "golang.org/x/sys/unix": "unix",
         "database/sql": "sql",
         "io": "io",
         "io/ioutil": "ioutil",
@@ -43,9 +51,20 @@ _GO_TRACKED_PKGS: Final[Mapping[str, str]] = MappingProxyType(
 )
 _GO_DOT_IMPORT_EXPORTS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
     {
-        "exec": ("Command", "CommandContext"),
+        "exec": ("Command", "CommandContext", "Cmd"),
         "http": ("Get", "Post", "Head", "PostForm", "DefaultClient"),
-        "os": ("Open", "ReadFile", "WriteFile", "Remove", "RemoveAll", "Create", "Setenv"),
+        "os": (
+            "Open",
+            "ReadFile",
+            "WriteFile",
+            "Remove",
+            "RemoveAll",
+            "Create",
+            "Setenv",
+            "StartProcess",
+        ),
+        "syscall": ("Exec", "ForkExec", "StartProcess"),
+        "unix": ("Exec",),
         "sql": ("Open",),
         "io": ("ReadAll",),
         "json": ("NewDecoder", "Unmarshal"),
@@ -107,9 +126,42 @@ def _extract_go_spec_str_pair(spec: ts.Node) -> tuple[str, str] | None:
     return (lhs, unquote_cst_string(node_text(rhs))) if lhs else None
 
 
+@dataclass(frozen=True)
+class _GoExecEnv:
+    aliases: Mapping[str, str]
+    str_consts: Mapping[str, str]
+    slice_consts: Mapping[str, tuple[str | None, ...]]
+
+
+def _unwrap_go_lit_elem(node: ts.Node) -> ts.Node:
+    if node.type == "literal_element" and len(node.named_children) == 1:
+        return node.named_children[0]
+    return node
+
+
+def _resolve_go_str_arg(arg_node: ts.Node, str_consts: Mapping[str, str]) -> str | None:
+    inner = _unwrap_go_lit_elem(arg_node)
+    if inner.type in {"interpreted_string_literal", "raw_string_literal"}:
+        return unquote_cst_string(node_text(inner))[:256]
+    if inner.type == "identifier":
+        return str_consts.get(node_text(inner).strip())
+    return None
+
+
+def _extract_go_composite_slice_tokens(
+    comp_node: ts.Node,
+    str_consts: Mapping[str, str],
+) -> tuple[str | None, ...]:
+    body = comp_node.child_by_field_name("body")
+    if body is None:
+        return ()
+    return tuple(_resolve_go_str_arg(c, str_consts) for c in body.named_children[:64])
+
+
 def _record_go_assign_entry(
     node: ts.Node,
     str_consts: dict[str, str],
+    slice_nodes: dict[str, ts.Node],
     rebinds: list[tuple[str, str]],
 ) -> None:
     left = node.child_by_field_name("left")
@@ -125,6 +177,9 @@ def _record_go_assign_entry(
     lhs = node_text(lhs_node).strip()
     if rhs_node.type in {"interpreted_string_literal", "raw_string_literal"}:
         str_consts[lhs] = unquote_cst_string(node_text(rhs_node))[:256]
+        return
+    if rhs_node.type == "composite_literal":
+        slice_nodes[lhs] = rhs_node
         return
     if rhs_node.type in {"identifier", "selector_expression"}:
         rebinds.append((lhs, re.sub(r"\s+", "", node_text(rhs_node))[:256]))
@@ -147,9 +202,10 @@ def _propagate_go_rebinds(
                 aliases[lhs] = resolved
 
 
-def _collect_go_exec_aliases(root: ts.Node) -> tuple[Mapping[str, str], Mapping[str, str]]:
+def _collect_go_exec_env(root: ts.Node) -> _GoExecEnv:
     aliases: dict[str, str] = {}
     str_consts: dict[str, str] = {}
+    slice_nodes: dict[str, ts.Node] = {}
     rebinds: list[tuple[str, str]] = []
     for node in iter_cst_nodes(root):
         if node.type == "import_spec":
@@ -161,9 +217,16 @@ def _collect_go_exec_aliases(root: ts.Node) -> tuple[Mapping[str, str], Mapping[
                 str_consts[pair[0]] = pair[1][:256]
             continue
         if node.type in {"short_var_declaration", "assignment_statement"}:
-            _record_go_assign_entry(node, str_consts, rebinds)
+            _record_go_assign_entry(node, str_consts, slice_nodes, rebinds)
     _propagate_go_rebinds(rebinds, aliases, str_consts)
-    return MappingProxyType(aliases), MappingProxyType(str_consts)
+    slice_consts = {
+        k: _extract_go_composite_slice_tokens(v, str_consts) for k, v in slice_nodes.items()
+    }
+    return _GoExecEnv(
+        aliases=MappingProxyType(aliases),
+        str_consts=MappingProxyType(str_consts),
+        slice_consts=MappingProxyType(slice_consts),
+    )
 
 
 def _identifiers_in_go_node(node: ts.Node | None) -> set[str]:
@@ -423,30 +486,42 @@ def _go_arg_is_dynamic_sql_alias(call: ts.Node, args_txt: str) -> bool:
     return False
 
 
-def _resolve_go_str_arg(arg_node: ts.Node, str_consts: Mapping[str, str]) -> str | None:
-    if arg_node.type in {"interpreted_string_literal", "raw_string_literal"}:
-        return unquote_cst_string(node_text(arg_node))
-    if arg_node.type == "identifier":
-        return str_consts.get(node_text(arg_node).strip())
-    return None
+def _resolve_go_slice_arg(arg_node: ts.Node, env: _GoExecEnv) -> Sequence[str | None]:
+    inner = _unwrap_go_lit_elem(arg_node)
+    if inner.type == "composite_literal":
+        return _extract_go_composite_slice_tokens(inner, env.str_consts)
+    if inner.type == "identifier":
+        return env.slice_consts.get(node_text(inner).strip(), ())
+    return ()
 
 
-def _is_go_exec_shell_hazard(call: ts.Node, callee: str, str_consts: Mapping[str, str]) -> bool:
-    if callee not in {"exec.Command", "exec.CommandContext"}:
-        return False
+def _collect_go_command_tokens(args: Sequence[ts.Node], env: _GoExecEnv) -> list[str | None]:
+    toks: list[str | None] = []
+    for arg in args:
+        if arg.type == "variadic_argument" and arg.named_children:
+            toks.extend(_resolve_go_slice_arg(arg.named_children[0], env))
+        else:
+            toks.append(_resolve_go_str_arg(arg, env.str_consts))
+    return toks
+
+
+def _is_go_exec_shell_hazard(call: ts.Node, callee: str, env: _GoExecEnv) -> bool:
     args_node = call.child_by_field_name("arguments")
     if args_node is None:
         return False
-    start_idx = 1 if callee == "exec.CommandContext" else 0
     args = args_node.named_children
-    if len(args) <= start_idx + 1:
-        return False
-    bin_val = _resolve_go_str_arg(args[start_idx], str_consts)
-    if bin_val is None or PurePosixPath(bin_val).name not in _GO_SHELL_BASENAMES:
-        return False
-    return any(
-        (_resolve_go_str_arg(a, str_consts) in _GO_SHELL_EXEC_FLAGS) for a in args[start_idx + 1 :]
-    )
+    if callee in {"exec.Command", "exec.CommandContext"}:
+        start_idx = 1 if callee == "exec.CommandContext" else 0
+        if len(args) <= start_idx + 1:
+            return False
+        return has_shell_exec_vector(_collect_go_command_tokens(args[start_idx:], env))
+    if callee in _GO_EXEC_ARGV_CALLS and len(args) >= 2:
+        bin_tok = _resolve_go_str_arg(args[0], env.str_consts)
+        argv_toks = _resolve_go_slice_arg(args[1], env)
+        return has_shell_exec_vector([bin_tok, *argv_toks]) or (
+            bin_tok is None and has_shell_exec_vector(argv_toks)
+        )
+    return False
 
 
 def _check_go_injection_call(
@@ -454,10 +529,10 @@ def _check_go_injection_call(
     call: ts.Node,
     callee: str,
     args_txt: str,
-    str_consts: Mapping[str, str],
+    env: _GoExecEnv,
 ) -> list[RawDiscrepancy]:
     out: list[RawDiscrepancy] = []
-    if _is_go_exec_shell_hazard(call, callee, str_consts):
+    if _is_go_exec_shell_hazard(call, callee, env):
         out.append(
             RawDiscrepancy(
                 code_id="JBC-SEC-001",
@@ -594,14 +669,49 @@ def _check_go_obs_and_vrf_call(
     return out
 
 
+def _check_go_cmd_composite_node(
+    file_path: str,
+    node: ts.Node,
+    env: _GoExecEnv,
+) -> list[RawDiscrepancy]:
+    type_node = node.child_by_field_name("type")
+    body = node.child_by_field_name("body")
+    if type_node is None or body is None:
+        return []
+    resolved_type = _resolve_go_alias_str(re.sub(r"\s+", "", node_text(type_node)), env.aliases)
+    if resolved_type != "exec.Cmd":
+        return []
+    path_tok: str | None = None
+    args_toks: Sequence[str | None] = ()
+    for elem in body.named_children:
+        if elem.type == "keyed_element" and len(elem.named_children) >= 2:
+            key = node_text(_unwrap_go_lit_elem(elem.named_children[0])).strip()
+            val_node = elem.named_children[1]
+            if key == "Path":
+                path_tok = _resolve_go_str_arg(val_node, env.str_consts)
+            elif key == "Args":
+                args_toks = _resolve_go_slice_arg(val_node, env)
+    if has_shell_exec_vector([path_tok, *args_toks]) or (
+        path_tok is None and has_shell_exec_vector(args_toks)
+    ):
+        return [
+            RawDiscrepancy(
+                code_id="JBC-SEC-001",
+                location=node_span(file_path, node),
+                message="Struct literal 'exec.Cmd{...}' configures shell '-c' execution.",
+                remediation="Execute target binary directly with discrete non-shell Args.",
+            )
+        ]
+    return []
+
+
 def _check_go_call_node(
     file_path: str,
     call: ts.Node,
     is_test: bool,
-    aliases: Mapping[str, str],
-    str_consts: Mapping[str, str],
+    env: _GoExecEnv,
 ) -> list[RawDiscrepancy]:
-    callee = _resolve_go_alias_str(_go_callee_name(call), aliases)
+    callee = _resolve_go_alias_str(_go_callee_name(call), env.aliases)
     args_node = call.child_by_field_name("arguments")
     args_txt = node_text(args_node) if args_node is not None else "()"
     first_arg = args_node.named_children[0] if args_node and args_node.named_children else None
@@ -609,7 +719,7 @@ def _check_go_call_node(
     return [
         *_check_go_panic_or_err_call(span, call, callee, args_txt, is_test),
         *_check_go_resource_call(span, call, callee, args_txt, is_test),
-        *_check_go_injection_call(span, call, callee, args_txt, str_consts),
+        *_check_go_injection_call(span, call, callee, args_txt, env),
         *_check_go_wire_json_call(span, call, callee, args_txt, is_test),
         *_check_go_fs_and_path_call(span, callee, first_arg, is_test),
         *_check_go_obs_and_vrf_call(span, callee, is_test),
@@ -667,11 +777,14 @@ def scan_go_cst_hazards(
     is_test: bool = False,
 ) -> list[RawDiscrepancy]:
     """Scan a Go CST ``root`` for Articles I-VI node-level discrepancies."""
-    aliases, str_consts = _collect_go_exec_aliases(root)
+    env = _collect_go_exec_env(root)
     out: list[RawDiscrepancy] = []
     for node in iter_cst_nodes(root):
         if node.type == "call_expression":
-            out.extend(_check_go_call_node(file_path, node, is_test, aliases, str_consts))
+            out.extend(_check_go_call_node(file_path, node, is_test, env))
+            continue
+        if node.type == "composite_literal" and not is_test:
+            out.extend(_check_go_cmd_composite_node(file_path, node, env))
             continue
         scanner = _GO_NODE_SCANNERS.get(node.type)
         if scanner is not None:

@@ -1,16 +1,13 @@
 """Closed symbolic expression, statement, obligation, and proof schemas for SMT discharge."""
 
-import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Annotated, Final, Literal, Self
+from typing import Annotated, Final, Literal
 
-import icontract
-from pydantic import BaseModel, Field, StrictInt, model_validator
+from pydantic import BaseModel, Field, StrictInt
 
-from jezz.codes.permits import SealDigestStr
 from jezz.codes.polyglot_ir import SupportedLanguage
 from jezz.guards import (
     STRICT_FROZEN_CONFIG,
@@ -21,7 +18,6 @@ from jezz.guards import (
     LineNumber,
     NonNegativeInt,
     ShortText,
-    SourceCodeText,
     jezz_callable,
 )
 
@@ -847,106 +843,107 @@ class ObligationProofResult(BaseModel):
     detail: ShortText
 
 
-@icontract.ensure(lambda result: result.startswith("sha256:") and len(result) == 71)
+def _is_const_bool_smt(expr: SmtExpr, expected: bool) -> bool:
+    return isinstance(expr, SmtConstBool) and expr.value is expected
+
+
 @jezz_callable
-def compute_smt_proof_digest(
-    results: Annotated[Sequence[ObligationProofResult], Field(max_length=50_000)],
-) -> SealDigestStr:
-    """Compute canonical SHA-256 commitment over sorted ``(obligation_id, status)`` pairs."""
-    ordered = sorted(results, key=lambda item: item.obligation_id)
-    payload = "\x00".join(f"{item.obligation_id}:{item.status.value}" for item in ordered)
-    return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
+def smt_and(left: SmtExpr, right: SmtExpr) -> SmtExpr:
+    """Conjoin ``left`` and ``right`` with boolean constant short-circuiting."""
+    if _is_const_bool_smt(left, True):
+        return right
+    if _is_const_bool_smt(right, True):
+        return left
+    if _is_const_bool_smt(left, False) or _is_const_bool_smt(right, False):
+        return SmtConstBool(value=False)
+    return SmtBinary(op=SmtBinaryOp.AND, left=left, right=right)
 
 
-class SmtProofReport(BaseModel):
-    """Whole-workspace or scoped polyglot Z3 contract verification ledger."""
+@jezz_callable
+def smt_not(expr: SmtExpr) -> SmtExpr:
+    """Negate ``expr`` folding ``SmtConstBool`` constants."""
+    if isinstance(expr, SmtConstBool):
+        return SmtConstBool(value=not expr.value)
+    return SmtUnary(op=SmtUnaryOp.NOT, operand=expr)
 
-    model_config = STRICT_FROZEN_CONFIG
 
-    schema_version: IdentifierStr = SMT_SCHEMA_VERSION
-    total_obligations: NonNegativeInt
-    proved_deductive_count: NonNegativeInt
-    schema_non_vacuous_count: NonNegativeInt = 0
-    unproved_opaque_count: NonNegativeInt = 0
-    vacuous_count: NonNegativeInt
-    counterexample_count: NonNegativeInt
-    has_failures: bool
-    proof_digest: SealDigestStr
-    results: Annotated[
-        tuple[ObligationProofResult, ...],
-        WIRE_TUPLE_VALIDATOR,
-        Field(max_length=50_000),
-    ] = ()
+@jezz_callable
+def smt_implies(premise: SmtExpr, conclusion: SmtExpr) -> SmtExpr:
+    """Construct ``premise => conclusion`` folding boolean constants."""
+    if _is_const_bool_smt(conclusion, True):
+        return SmtConstBool(value=True)
+    if isinstance(premise, SmtConstBool):
+        return conclusion if premise.value else SmtConstBool(value=True)
+    return SmtBinary(op=SmtBinaryOp.IMPLIES, left=premise, right=conclusion)
 
-    @model_validator(mode="after")
-    def _validate_counts_and_digest(self) -> Self:
-        expected_total = (
-            self.proved_deductive_count
-            + self.schema_non_vacuous_count
-            + self.unproved_opaque_count
-            + self.vacuous_count
-            + self.counterexample_count
+
+def _nonzero_divisor_guard(divisor: SmtExpr) -> SmtExpr:
+    is_real = isinstance(divisor, SmtConstReal | SmtRound) or (
+        isinstance(divisor, SmtVar) and divisor.sort == SmtSort.REAL
+    )
+    zero: SmtExpr = SmtConstReal(value=0.0) if is_real else SmtConstInt(value=0)
+    return SmtBinary(op=SmtBinaryOp.NE, left=divisor, right=zero)
+
+
+def _subst_binary_with_safety(
+    expr: SmtBinary, env: Mapping[str, SmtExpr], remaining_depth: int
+) -> tuple[SmtExpr, SmtExpr]:
+    lhs, l_safe = subst_smt_expr_with_safety(expr.left, env, remaining_depth=remaining_depth - 1)
+    rhs, r_safe = subst_smt_expr_with_safety(expr.right, env, remaining_depth=remaining_depth - 1)
+    rebuilt = SmtBinary(op=expr.op, left=lhs, right=rhs)
+    if expr.op == SmtBinaryOp.AND:
+        return rebuilt, smt_and(l_safe, smt_implies(lhs, r_safe))
+    if expr.op == SmtBinaryOp.OR:
+        return rebuilt, smt_and(l_safe, smt_implies(smt_not(lhs), r_safe))
+    if expr.op in {SmtBinaryOp.FLOORDIV, SmtBinaryOp.TRUEDIV, SmtBinaryOp.MOD}:
+        return rebuilt, smt_and(smt_and(l_safe, r_safe), _nonzero_divisor_guard(rhs))
+    return rebuilt, smt_and(l_safe, r_safe)
+
+
+@jezz_callable
+def subst_smt_expr_with_safety(
+    expr: SmtExpr,
+    env: Annotated[Mapping[IdentifierStr, SmtExpr], Field(max_length=256)],
+    *,
+    remaining_depth: Annotated[StrictInt, Field(ge=0, le=96)] = 96,
+) -> tuple[SmtExpr, SmtExpr]:
+    """Substitute ``env`` into ``expr`` and accumulate division-by-zero safety guards."""
+    if remaining_depth <= 0:
+        raise ValueError("Symbolic expression substitution exceeded depth budget.")
+    t_true = SmtConstBool(value=True)
+    if isinstance(expr, SmtConstInt | SmtConstReal | SmtConstBool | SmtConstStr):
+        return expr, t_true
+    if isinstance(expr, SmtVar):
+        return env.get(expr.name, expr), t_true
+    if isinstance(expr, SmtLen | SmtStrStrip | SmtRegexMatch | SmtRound | SmtUnary):
+        sub_op, safe = subst_smt_expr_with_safety(
+            expr.operand, env, remaining_depth=remaining_depth - 1
         )
-        if self.total_obligations != len(self.results) or self.total_obligations != expected_total:
-            msg = "SmtProofReport summary counts do not match results tuple cardinality."
-            raise ValueError(msg)
-        expected_fail = (self.vacuous_count + self.counterexample_count) > 0
-        if self.has_failures != expected_fail:
-            msg = "SmtProofReport.has_failures contradicts vacuous/counterexample counts."
-            raise ValueError(msg)
-        if self.proof_digest != compute_smt_proof_digest(self.results):
-            msg = "SmtProofReport.proof_digest mismatches canonical SHA-256 obligation digest."
-            raise ValueError(msg)
-        return self
-
-    @property
-    def all_callables_proved_deductively(self) -> bool:
-        """Return True iff >= 1 callable proved deductively, 0 failures, and 0 opaque callables."""
-        return (
-            not self.has_failures
-            and self.unproved_opaque_count == 0
-            and self.proved_deductive_count >= 1
+        rebuilt = _rebuild_unary_smt(expr, sub_op)
+        if rebuilt is None:
+            raise ValueError("Unexpected None rebuilding unary SMT expression.")
+        return rebuilt, safe
+    if isinstance(expr, SmtStrSlice):
+        op_sub, op_safe = subst_smt_expr_with_safety(
+            expr.operand, env, remaining_depth=remaining_depth - 1
         )
-
-    @jezz_callable
-    def to_markdown(self) -> SourceCodeText:
-        """Render a structured Markdown summary of polyglot SMT contract obligations."""
-        if self.has_failures:
-            verdict = "FAILED"
-        elif self.all_callables_proved_deductively:
-            verdict = "VERIFIED_DEDUCTIVE"
-        else:
-            verdict = "NON_VACUOUS_PARTIAL"
-        lines = [
-            f"# Polyglot SMT Contract Proof Report (`{verdict}`)",
-            f"- **Total Obligations:** `{self.total_obligations}`",
-            f"- **Proved Deductive (`UNSAT`):** `{self.proved_deductive_count}`",
-            f"- **Schema Domains Non-Vacuous (`SAT`):** `{self.schema_non_vacuous_count}`",
-            (
-                f"- **Unproved Opaque Callables (`SAT` contract, body unproved):** "
-                f"`{self.unproved_opaque_count}`"
-            ),
-            f"- **Vacuous Contracts (`UNSAT(P)` / `UNSAT(P ∧ Q)`):** `{self.vacuous_count}`",
-            f"- **Counterexamples Found (`SAT` witness):** `{self.counterexample_count}`",
-            f"- **Proof Digest:** `{self.proof_digest}`",
-        ]
-        if self.results:
-            lines.extend(
-                [
-                    "",
-                    "## Obligation Ledger",
-                    "| Symbol | Language | Status | Pre / Post | Detail |",
-                    "| :--- | :---: | :---: | :---: | :--- |",
-                ]
-            )
-            for item in self.results[:300]:
-                witness = f" Counterexample: `{item.counterexample}`" if item.counterexample else ""
-                lines.append(
-                    f"| `{item.symbol}` (`{item.file_path}:{item.line}`) | `{item.language}` | "
-                    f"**`{item.status.upper()}`** | {item.precondition_count}/"
-                    f"{item.postcondition_count} | {item.detail}{witness} |"
-                )
-        return "\n".join(lines)
+        st_sub, st_safe = subst_smt_expr_with_safety(
+            expr.start, env, remaining_depth=remaining_depth - 1
+        )
+        return SmtStrSlice(operand=op_sub, start=st_sub), smt_and(op_safe, st_safe)
+    if isinstance(expr, SmtBinary):
+        return _subst_binary_with_safety(expr, env, remaining_depth)
+    cond_e, c_safe = subst_smt_expr_with_safety(expr.cond, env, remaining_depth=remaining_depth - 1)
+    then_e, t_safe = subst_smt_expr_with_safety(
+        expr.then_expr, env, remaining_depth=remaining_depth - 1
+    )
+    else_e, e_safe = subst_smt_expr_with_safety(
+        expr.else_expr, env, remaining_depth=remaining_depth - 1
+    )
+    ite_safe = smt_and(
+        c_safe, smt_and(smt_implies(cond_e, t_safe), smt_implies(smt_not(cond_e), e_safe))
+    )
+    return SmtIte(cond=cond_e, then_expr=then_e, else_expr=else_e), ite_safe
 
 
 @dataclass(frozen=True)

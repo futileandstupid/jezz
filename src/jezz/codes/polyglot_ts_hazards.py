@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final
 
@@ -9,6 +10,7 @@ import tree_sitter as ts
 
 from jezz.codes.ast_utils import RawDiscrepancy, SourceSpan
 from jezz.codes.polyglot_cst import (
+    has_shell_exec_vector,
     is_sensitive_identifier,
     iter_cst_nodes,
     iter_local_cst_nodes,
@@ -42,12 +44,32 @@ _TS_TRACKED_MOD_SPECS: Final[Mapping[str, str]] = MappingProxyType(
         "path": "path",
         "node:path": "path",
         "undici": "undici",
+        "util": "util",
+        "node:util": "util",
+        "vm": "vm",
+        "node:vm": "vm",
     }
 )
 _TS_GLOBAL_ROOTS: Final[frozenset[str]] = frozenset({"globalThis", "window", "global", "self"})
 _TS_BANNED_EXEC_SINKS: Final[frozenset[str]] = frozenset(
-    {"eval", "Function", "child_process.exec", "child_process.execSync", "exec", "execSync"}
+    {
+        "eval",
+        "Function",
+        "child_process.exec",
+        "child_process.execSync",
+        "exec",
+        "execSync",
+        "vm.runInContext",
+        "vm.runInNewContext",
+        "vm.runInThisContext",
+        "vm.compileFunction",
+        "runInContext",
+        "runInNewContext",
+        "runInThisContext",
+        "compileFunction",
+    }
 )
+_TS_BANNED_NEW_CTORS: Final[frozenset[str]] = frozenset({"Function", "vm.Script", "Script"})
 _TS_SHELL_OPT_SINKS: Final[frozenset[str]] = frozenset(
     {
         "child_process.spawn",
@@ -150,6 +172,29 @@ def _canonical_ts_prop_access(
     return _resolve_ts_alias_str(f"{obj}.{prop}", aliases) if (obj and prop) else ""
 
 
+def _canonical_ts_call_expr(
+    node: ts.Node,
+    aliases: Mapping[str, str],
+    str_consts: Mapping[str, str],
+    remaining_depth: int,
+) -> str:
+    req_mod = _extract_ts_require_spec(node)
+    if req_mod is not None:
+        return req_mod
+    fn_canon = _canonical_ts_expr(
+        node.child_by_field_name("function"),
+        aliases,
+        str_consts,
+        remaining_depth=remaining_depth - 1,
+    )
+    args = node.child_by_field_name("arguments")
+    if fn_canon in {"util.promisify", "promisify"} and args and args.named_children:
+        return _canonical_ts_expr(
+            args.named_children[0], aliases, str_consts, remaining_depth=remaining_depth - 1
+        )
+    return ""
+
+
 def _canonical_ts_expr(
     node: ts.Node | None,
     aliases: Mapping[str, str],
@@ -157,7 +202,7 @@ def _canonical_ts_expr(
     *,
     remaining_depth: int = 16,
 ) -> str:
-    if node is None or remaining_depth <= 0:
+    if node is None or remaining_depth <= 0 or node.type == "new_expression":
         return ""
     if node.type == "parenthesized_expression" and node.named_children:
         return _canonical_ts_expr(
@@ -166,8 +211,7 @@ def _canonical_ts_expr(
     if node.type == "identifier":
         return _resolve_ts_alias_str(node_text(node).strip(), aliases)
     if node.type == "call_expression":
-        req_mod = _extract_ts_require_spec(node)
-        return req_mod if req_mod is not None else ""
+        return _canonical_ts_call_expr(node, aliases, str_consts, remaining_depth)
     if node.type in {"member_expression", "subscript_expression"}:
         return _canonical_ts_prop_access(node, aliases, str_consts, remaining_depth)
     return re.sub(r"\s+", "", node_text(node))[:256]
@@ -230,9 +274,34 @@ def _extract_ts_object_pattern_pairs(
     return pairs
 
 
+@dataclass(frozen=True)
+class _TsExecEnv:
+    aliases: Mapping[str, str]
+    str_consts: Mapping[str, str]
+    arr_consts: Mapping[str, tuple[str | None, ...]]
+    shell_opt_vars: frozenset[str]
+
+
+def _resolve_ts_str_token(node: ts.Node, str_consts: Mapping[str, str]) -> str | None:
+    if node.type in {"string", "template_string"} and "${" not in node_text(node):
+        return unquote_cst_string(node_text(node)).strip()[:256]
+    if node.type == "identifier":
+        return str_consts.get(node_text(node).strip())
+    return None
+
+
+def _extract_ts_array_tokens(
+    arr_node: ts.Node,
+    str_consts: Mapping[str, str],
+) -> tuple[str | None, ...]:
+    return tuple(_resolve_ts_str_token(c, str_consts) for c in arr_node.named_children[:64])
+
+
 def _collect_ts_declarator_entries(
     node: ts.Node,
     str_consts: dict[str, str],
+    arr_nodes: dict[str, ts.Node],
+    shell_opts: set[str],
     rebinds: list[tuple[str, ts.Node, str]],
 ) -> None:
     n_node = node.child_by_field_name("name")
@@ -248,15 +317,23 @@ def _collect_ts_declarator_entries(
     if v_node.type in {"string", "template_string"} and "${" not in node_text(v_node):
         str_consts[lhs] = unquote_cst_string(node_text(v_node)).strip()[:256]
         return
+    if v_node.type == "array":
+        arr_nodes[lhs] = v_node
+        return
+    if v_node.type == "object" and _TS_SHELL_TRUE_RE.search(node_text(v_node)) is not None:
+        shell_opts.add(lhs)
+        return
     rebinds.append((lhs, v_node, ""))
 
 
 def _is_ts_trackable_alias(resolved: str) -> bool:
     return (
-        resolved in {"fetch", "eval", "Function", "exec", "execSync"}
+        resolved in {"fetch", "eval", "Function", "exec", "execSync", "promisify"}
+        or resolved in _TS_BANNED_EXEC_SINKS
+        or resolved in _TS_BANNED_NEW_CTORS
         or resolved in _TS_SHELL_OPT_SINKS
         or resolved in TS_RAW_FS_SINKS
-        or resolved.startswith(("child_process", "fs", "path"))
+        or resolved.startswith(("child_process", "fs", "path", "util", "vm"))
     )
 
 
@@ -275,17 +352,25 @@ def _propagate_ts_rebinds(
                 aliases[lhs] = full
 
 
-def _collect_ts_exec_aliases(root: ts.Node) -> tuple[Mapping[str, str], Mapping[str, str]]:
+def _collect_ts_exec_env(root: ts.Node) -> _TsExecEnv:
     aliases: dict[str, str] = {}
     str_consts: dict[str, str] = {}
+    arr_nodes: dict[str, ts.Node] = {}
+    shell_opts: set[str] = set()
     rebinds: list[tuple[str, ts.Node, str]] = []
     for node in iter_cst_nodes(root):
         if node.type == "import_statement":
             _record_ts_tracked_import(node, aliases)
         if node.type == "variable_declarator":
-            _collect_ts_declarator_entries(node, str_consts, rebinds)
+            _collect_ts_declarator_entries(node, str_consts, arr_nodes, shell_opts, rebinds)
     _propagate_ts_rebinds(rebinds, aliases, str_consts)
-    return MappingProxyType(aliases), MappingProxyType(str_consts)
+    arr_consts = {k: _extract_ts_array_tokens(v, str_consts) for k, v in arr_nodes.items()}
+    return _TsExecEnv(
+        aliases=MappingProxyType(aliases),
+        str_consts=MappingProxyType(str_consts),
+        arr_consts=MappingProxyType(arr_consts),
+        shell_opt_vars=frozenset(shell_opts),
+    )
 
 
 def _check_ts_catch_node(file_path: str, node: ts.Node, _is_test: bool) -> list[RawDiscrepancy]:
@@ -508,14 +593,47 @@ def _is_ts_sql_alias_interpolated(call: ts.Node, first_arg: ts.Node) -> bool:
     return False
 
 
+def _has_ts_shell_opt_or_argv(
+    args_node: ts.Node | None,
+    args_txt: str,
+    env: _TsExecEnv,
+    is_test: bool,
+) -> bool:
+    if _TS_SHELL_TRUE_RE.search(args_txt) is not None:
+        return True
+    if args_node is None or not args_node.named_children:
+        return False
+    named = args_node.named_children
+    if env.shell_opt_vars and any(
+        sub.type == "identifier" and node_text(sub).strip() in env.shell_opt_vars
+        for arg in named[1:]
+        for sub in iter_cst_nodes(arg)
+    ):
+        return True
+    if is_test:
+        return False
+    prog_tok = _resolve_ts_str_token(named[0], env.str_consts)
+    arg_toks: Sequence[str | None] = ()
+    if len(named) >= 2:
+        sec = named[1]
+        if sec.type == "array":
+            arg_toks = _extract_ts_array_tokens(sec, env.str_consts)
+        elif sec.type == "identifier":
+            arg_toks = env.arr_consts.get(node_text(sec).strip(), ())
+    return has_shell_exec_vector([prog_tok, *arg_toks])
+
+
 def _check_ts_sql_or_exec_call(
     span: SourceSpan,
     call: ts.Node,
     callee: str,
-    args_txt: str,
-    first_arg: ts.Node | None,
+    env: _TsExecEnv,
+    is_test: bool,
 ) -> list[RawDiscrepancy]:
     out: list[RawDiscrepancy] = []
+    args_node = call.child_by_field_name("arguments")
+    args_txt = node_text(args_node) if args_node is not None else "()"
+    first_arg = _first_named_arg(args_node)
     if callee in _TS_BANNED_EXEC_SINKS:
         out.append(
             RawDiscrepancy(
@@ -525,13 +643,15 @@ def _check_ts_sql_or_exec_call(
                 remediation="Use structured parsers or argument-array execFile/spawn.",
             )
         )
-    elif callee in _TS_SHELL_OPT_SINKS and _TS_SHELL_TRUE_RE.search(args_txt) is not None:
+    elif callee in _TS_SHELL_OPT_SINKS and _has_ts_shell_opt_or_argv(
+        args_node, args_txt, env, is_test
+    ):
         out.append(
             RawDiscrepancy(
                 code_id="JBC-SEC-001",
                 location=span,
-                message=f"Process call '{callee}()' enables shell execution via 'shell: true'.",
-                remediation="Pass discrete argument arrays with shell disabled.",
+                message=f"Process call '{callee}()' invokes a shell via 'shell: true' or '-c'.",
+                remediation="Pass discrete non-shell argument arrays with shell disabled.",
             )
         )
     tail = callee.rsplit(".", maxsplit=1)[-1]
@@ -706,20 +826,37 @@ def _check_ts_obs_vrf_call(
     return out
 
 
+def _check_ts_new_node(
+    file_path: str,
+    node: ts.Node,
+    env: _TsExecEnv,
+) -> list[RawDiscrepancy]:
+    ctor = _canonical_ts_expr(node.child_by_field_name("constructor"), env.aliases, env.str_consts)
+    if ctor not in _TS_BANNED_NEW_CTORS:
+        return []
+    return [
+        RawDiscrepancy(
+            code_id="JBC-SEC-001",
+            location=node_span(file_path, node),
+            message=f"Prohibited dynamic code compilation constructor 'new {ctor}()'.",
+            remediation="Eliminate dynamic code compilation in favor of static dispatch.",
+        )
+    ]
+
+
 def _check_ts_call_node(
     file_path: str,
     call: ts.Node,
     is_test: bool,
-    aliases: Mapping[str, str],
-    str_consts: Mapping[str, str],
+    env: _TsExecEnv,
 ) -> list[RawDiscrepancy]:
-    callee = _canonical_ts_expr(call.child_by_field_name("function"), aliases, str_consts)
+    callee = _canonical_ts_expr(call.child_by_field_name("function"), env.aliases, env.str_consts)
     args_node = call.child_by_field_name("arguments")
     args_txt = node_text(args_node) if args_node is not None else "()"
     first_arg = _first_named_arg(args_node)
     span = node_span(file_path, call)
     return [
-        *_check_ts_sql_or_exec_call(span, call, callee, args_txt, first_arg),
+        *_check_ts_sql_or_exec_call(span, call, callee, env, is_test),
         *_check_ts_io_and_fetch_call(span, callee, args_txt, first_arg, is_test),
         *_check_ts_json_or_path_call(span, call, callee, first_arg, is_test),
         *_check_ts_obs_vrf_call(span, callee, first_arg, is_test),
@@ -749,11 +886,14 @@ def scan_typescript_cst_hazards(
     is_test: bool = False,
 ) -> list[RawDiscrepancy]:
     """Scan a TypeScript CST ``root`` for Articles I-VI node-level discrepancies."""
-    aliases, str_consts = _collect_ts_exec_aliases(root)
+    env = _collect_ts_exec_env(root)
     out: list[RawDiscrepancy] = []
     for node in iter_cst_nodes(root):
         if node.type == "call_expression":
-            out.extend(_check_ts_call_node(file_path, node, is_test, aliases, str_consts))
+            out.extend(_check_ts_call_node(file_path, node, is_test, env))
+            continue
+        if node.type == "new_expression":
+            out.extend(_check_ts_new_node(file_path, node, env))
             continue
         scanner = _TS_NODE_SCANNERS.get(node.type)
         if scanner is not None:

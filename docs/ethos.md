@@ -33,7 +33,17 @@ Not because the model is dumb—because **an LLM is a ruthless high-gain amplifi
 
 ---
 
-## Act III: The Leverage Inversion (`futileandstupid` Edition)
+## Act III: The Ungrounded Light Switch, Sticker-Price Accounting, & Reflexive Humility
+
+Three objections inevitably surface whenever mechanical governance is proposed. All three deserve direct engineering answers rather than marketing spin:
+
+1. **Orthogonal Axis Blindness (*"The Ungrounded Light Switch"*):** Frontier models running prose `SDD` workflows *do* ship working functional logic—passing `98.6%` (`71/72`) of held-out functional property oracles in `Wave 21C`. Flipping a wall switch and watching the bulb illuminate proves the hot and neutral wires connect; it says nothing about whether the metal housing is bonded to earth ground, the wire gauge matches the breaker, or a hidden junction box is arcing behind drywall. Functional tests only probe the behavioral axes someone thought to write assertions for. Waving through `470` statutory violations (`16` `LIFE_SAFETY`—unbounded loops, swallowed exceptions, unparameterized SQL, uncontained paths) while stamping `- [x] Done` conflates *"passes functional examples"* with *"safe to occupy."* Reporting a measured subset as complete is the exact hazard a building code exists to outlaw.
+2. **Generation Sticker Price vs. Risk-Adjusted Lifecycle Cost:** Closed-loop `PCE` verification is never free at generation time: when provider prompt-cache hit rates are low (e.g., Gemini implicit caching at `15%–29%` in `Wave 21C`), running `7–14` AST, `JBC`, and Z3 verification turns costs `+32.9%` to `+52.0%` more billed input tokens up front than `4`-stage prose generation (even while emitting fewer output tokens and finishing `-29.8%` faster). Optimizing for day-one generation token cost is optimizing for the cheapest unlicensed bid: saving `$0.40` in prefill tokens to inherit `6–13` structural and security defects per module transfers `10x–100x` that cost into senior-engineer review triage, post-hoc refactoring loops, production incident blast radius, and—worst of all—**broken completion trust**, where `"all checks green"` still forces a human to read every line defensively.
+3. **Reflexive Self-Applicability (*No Gate Proves More Than It Models*):** *"All green" tells you a gate found no violation inside its modeled envelope—never that no defect exists outside it.* `jezz` is bound by that exact law. Across three rounds of adversarial external review, `jezz`'s own `APPROVED` and `PROVED_DEDUCTIVE` verdicts coexisted with unmodeled stdlib shell/deserialization aliases (`subprocess.getoutput`, `spawn("sh", ["-c", ...])`, `os.StartProcess`), Z3's internal `U+2FFFF` `StringSort` alphabet ceiling on Plane-14 code points, and silently skipped class `@icontract.invariant` decorators. The difference between QA theatre and statutory engineering is not claiming infallibility; it is **monotonic class closure**—converting every discovered blind spot into a permanent, machine-enforced rule or fail-closed `UNPROVED_OPAQUE` boundary across the entire language grammar so the same bug class can never escape twice.
+
+---
+
+## Act IV: The Leverage Inversion (`futileandstupid` Edition)
 
 Here is the uncomfortable truth that neither Agile transformation consultants nor cloud-token landlords want on a slide deck:
 

@@ -10,9 +10,9 @@ from pydantic import BaseModel, Field
 
 from jezz.guards import (
     STRICT_FROZEN_CONFIG,
+    BudgetExceededError,
     IdentifierStr,
     LineNumber,
-    LoopBudget,
     NonNegativeInt,
     RecursionBudget,
     jezz_callable,
@@ -223,9 +223,7 @@ class _CognitiveComplexityVisitor(ast.NodeVisitor):
         self._visit_nested_stmts(node.body)
 
 
-@jezz_callable
-def strip_leading_docstring(stmts: Sequence[ast.stmt]) -> Sequence[ast.stmt]:
-    """Return ``stmts`` without a leading string-literal docstring statement, if present."""
+def _strip_docstring_fast(stmts: Sequence[ast.stmt]) -> Sequence[ast.stmt]:
     if not stmts:
         return stmts
     first = stmts[0]
@@ -238,20 +236,39 @@ def strip_leading_docstring(stmts: Sequence[ast.stmt]) -> Sequence[ast.stmt]:
     return stmts
 
 
+@jezz_callable
+def strip_leading_docstring(stmts: Sequence[ast.stmt]) -> Sequence[ast.stmt]:
+    """Return ``stmts`` without a leading string-literal docstring statement, if present."""
+    return _strip_docstring_fast(stmts)
+
+
 def _count_local_statements(stmts: Sequence[ast.stmt]) -> int:
     """Count executable AST statements in ``stmts`` without descending into nested defs."""
     total = 0
-    stack: list[ast.AST] = list(strip_leading_docstring(stmts))
-    budget = LoopBudget(max_steps=_MAX_AST_STATEMENT_WALK)
-    while stack:
-        budget.tick()
+    stack: list[ast.AST] = list(_strip_docstring_fast(stmts))
+    for _ in range(_MAX_AST_STATEMENT_WALK):
+        if not stack:
+            return total
         current = stack.pop()
         if isinstance(current, ast.stmt):
             total += 1
         if isinstance(current, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
             continue
-        stack.extend(ast.iter_child_nodes(current))
+        stack.extend(
+            c
+            for c in ast.iter_child_nodes(current)
+            if isinstance(c, ast.stmt | ast.ExceptHandler | ast.match_case)
+        )
+    if stack:
+        raise BudgetExceededError(f"Statement walk exceeded {_MAX_AST_STATEMENT_WALK} steps.")
     return total
+
+
+def _count_params_fast(node: ast.FunctionDef | ast.AsyncFunctionDef, *, is_method: bool) -> int:
+    positional = list(node.args.posonlyargs) + list(node.args.args)
+    receiver_offset = 1 if is_method and positional and positional[0].arg in {"self", "cls"} else 0
+    extra = (1 if node.args.vararg is not None else 0) + (1 if node.args.kwarg is not None else 0)
+    return (len(positional) - receiver_offset) + len(node.args.kwonlyargs) + extra
 
 
 @jezz_callable
@@ -261,10 +278,7 @@ def count_non_receiver_parameters(
     is_method: bool,
 ) -> NonNegativeInt:
     """Count callable parameters excluding ``self``/``cls`` receiver on class methods."""
-    positional = list(node.args.posonlyargs) + list(node.args.args)
-    receiver_offset = 1 if is_method and positional and positional[0].arg in {"self", "cls"} else 0
-    extra = (1 if node.args.vararg is not None else 0) + (1 if node.args.kwarg is not None else 0)
-    return (len(positional) - receiver_offset) + len(node.args.kwonlyargs) + extra
+    return _count_params_fast(node, is_method=is_method)
 
 
 @icontract.ensure(lambda result: result.cognitive_complexity >= 0)
@@ -276,17 +290,16 @@ def compute_callable_metrics(
     is_method: bool = False,
 ) -> CallableMetrics:
     """Compute Cognitive Complexity, nesting depth, parameter arity, and statement span."""
-    effective_body = strip_leading_docstring(node.body)
+    effective_body = _strip_docstring_fast(node.body)
     visitor = _CognitiveComplexityVisitor(root_name=node.name)
     for stmt in effective_body:
         visitor.visit(stmt)
-
     resolved_name = node.name if qualname == "<anonymous>" else qualname
-    return CallableMetrics(
-        qualname=resolved_name,
-        line=node.lineno,
+    return CallableMetrics.model_construct(
+        qualname=resolved_name[:256],
+        line=max(1, node.lineno),
         cognitive_complexity=visitor.score,
         max_nesting_depth=visitor.max_nesting,
-        parameter_count=count_non_receiver_parameters(node, is_method=is_method),
+        parameter_count=_count_params_fast(node, is_method=is_method),
         statement_count=_count_local_statements(node.body),
     )

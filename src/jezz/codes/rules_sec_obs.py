@@ -4,7 +4,6 @@ import ast
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import PurePosixPath
 from typing import Final
 
 from jezz.codes.ast_utils import (
@@ -13,13 +12,26 @@ from jezz.codes.ast_utils import (
     RawDiscrepancy,
     SourceSpan,
     SourceUnit,
-    build_python_symbol_aliases,
-    collect_python_const_bindings,
     dotted_expr_name,
     is_enum_class,
     is_pydantic_model_class,
     iter_effective_call_keywords,
     resolve_aliased_dotted_name,
+)
+from jezz.codes.polyglot_cst import (
+    CREDENTIAL_LITERAL_RE as _CREDENTIAL_LITERAL_RE,
+)
+from jezz.codes.polyglot_cst import (
+    HARDCODED_FS_PATH_RE as _HARDCODED_FS_PATH_RE,
+)
+from jezz.codes.polyglot_cst import (
+    NON_SECRET_PREFIXES as _NON_SECRET_NAME_PREFIXES,
+)
+from jezz.codes.polyglot_cst import (
+    NON_SECRET_SUFFIXES as _NON_SECRET_NAME_SUFFIXES,
+)
+from jezz.codes.polyglot_cst import (
+    has_shell_exec_vector,
 )
 from jezz.codes.rules_vrf import check_obs_001, check_obs_002, check_obs_003
 from jezz.guards import jezz_callable
@@ -40,22 +52,46 @@ _BANNED_EXEC_CALLS: Final[frozenset[str]] = frozenset(
     {
         "eval",
         "exec",
+        "code.InteractiveInterpreter",
+        "code.InteractiveConsole",
+        "code.interact",
         "pickle.load",
         "pickle.loads",
+        "pickle.Unpickler",
+        "_pickle.load",
+        "_pickle.loads",
+        "_pickle.Unpickler",
         "marshal.load",
         "marshal.loads",
+        "shelve.open",
+        "yaml.unsafe_load",
+        "yaml.unsafe_load_all",
+        "yaml.full_load",
+        "yaml.full_load_all",
         "os.system",
         "os.popen",
+        "pty.spawn",
+        "subprocess.getoutput",
+        "subprocess.getstatusoutput",
+        "asyncio.create_subprocess_shell",
     }
+)
+_OS_EXECV_CALLS: Final[frozenset[str]] = frozenset(
+    {"os.execv", "os.execve", "os.execvp", "os.execvpe", "os.posix_spawn", "os.posix_spawnp"}
+)
+_OS_EXECL_CALLS: Final[frozenset[str]] = frozenset(
+    {"os.execl", "os.execle", "os.execlp", "os.execlpe"}
+)
+_OS_SPAWNV_CALLS: Final[frozenset[str]] = frozenset(
+    {"os.spawnv", "os.spawnve", "os.spawnvp", "os.spawnvpe"}
+)
+_OS_SPAWNL_CALLS: Final[frozenset[str]] = frozenset(
+    {"os.spawnl", "os.spawnle", "os.spawnlp", "os.spawnlpe"}
 )
 _SQL_SINK_METHODS: Final[frozenset[str]] = frozenset(
     {"execute", "executemany", "executescript", "raw"}
 )
 _SAFE_YAML_LOADERS: Final[frozenset[str]] = frozenset({"SafeLoader", "CSafeLoader"})
-_SHELL_BASENAMES: Final[frozenset[str]] = frozenset(
-    {"sh", "bash", "zsh", "dash", "ksh", "cmd", "cmd.exe", "powershell", "pwsh"}
-)
-_SHELL_EXEC_FLAGS: Final[frozenset[str]] = frozenset({"-c", "-lc", "/c", "/C", "-Command"})
 _SAFE_ANCHOR_TYPES: Final[frozenset[str]] = frozenset(
     {"Path", "PurePath", "PurePosixPath", "ContainedPath", "HttpUrl", "AnyHttpUrl"}
 )
@@ -67,10 +103,6 @@ _SENSITIVE_NAME_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:^|_)(?:password|passwd|secret|api_key|apikey|access_token|"
     r"auth_token|private_key|client_secret|bearer_token|ssn)(?:$|_)",
     re.IGNORECASE,
-)
-_CREDENTIAL_LITERAL_RE: Final[re.Pattern[str]] = re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----|ghp_[A-Za-z0-9]{20,}|"
-    r"sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}"
 )
 _LOG_METHODS: Final[frozenset[str]] = frozenset(
     {"debug", "info", "warning", "warn", "error", "critical", "exception"}
@@ -97,13 +129,6 @@ _UNANCHORED_PATH_CTORS: Final[frozenset[str]] = frozenset(
         "os.path.realpath",
         "os.path.expanduser",
     }
-)
-_HARDCODED_FS_PATH_RE: Final[re.Pattern[str]] = re.compile(
-    r"^(?:"
-    r"/(?:Users|home|root|tmp|var|etc|opt|private|Volumes|mnt|srv|workspace)(?:/|$)|"
-    r"~/|"
-    r"[A-Za-z]:[\\/]"
-    r")"
 )
 
 
@@ -163,6 +188,7 @@ class _Sec001Context:
     sym_aliases: Mapping[str, str]
     str_vars: Mapping[str, str]
     dict_vars: Mapping[str, Mapping[str, ast.expr]]
+    seq_vars: Mapping[str, tuple[ast.expr, ...]]
 
 
 def _collect_falsy_vars(pairs: Sequence[tuple[str, ast.expr]]) -> frozenset[str]:
@@ -206,6 +232,29 @@ def _resolve_py_str_elt(node: ast.expr, str_vars: Mapping[str, str]) -> str | No
     return str_vars.get(node.id) if isinstance(node, ast.Name) else None
 
 
+def _resolve_py_seq_elts(
+    expr: ast.expr | None,
+    seq_vars: Mapping[str, tuple[ast.expr, ...]],
+) -> Sequence[ast.expr]:
+    if isinstance(expr, ast.List | ast.Tuple):
+        return expr.elts
+    if isinstance(expr, ast.Name):
+        return seq_vars.get(expr.id, ())
+    return ()
+
+
+def _is_exec_path_argv_shell(
+    path_expr: ast.expr,
+    argv_elts: Sequence[ast.expr],
+    str_vars: Mapping[str, str],
+) -> bool:
+    exec_tok = _resolve_py_str_elt(path_expr, str_vars)
+    argv_toks = [_resolve_py_str_elt(e, str_vars) for e in argv_elts]
+    if has_shell_exec_vector([exec_tok, *argv_toks]):
+        return True
+    return exec_tok is None and has_shell_exec_vector(argv_toks)
+
+
 def _is_falsy_shell_expr(expr: ast.expr, falsy_vars: frozenset[str]) -> bool:
     if isinstance(expr, ast.Constant):
         return expr.value in (False, 0, "", None) and expr.value is not True
@@ -217,20 +266,74 @@ def _is_subprocess_shell_hazard(
     ctx: _Sec001Context,
     is_test: bool,
 ) -> bool:
-    for k, v in iter_effective_call_keywords(call, ctx.dict_vars):
+    eff_kws = iter_effective_call_keywords(call, ctx.dict_vars)
+    for k, v in eff_kws:
         if k == "**" and not is_test:
             return True
         if k == "shell" and v is not None and not _is_falsy_shell_expr(v, ctx.falsy_vars):
             return True
-    if is_test or not call.args or not isinstance(call.args[0], ast.List | ast.Tuple):
+    if is_test:
         return False
-    elts = call.args[0].elts
-    if len(elts) < 3:
+    args_expr = (
+        call.args[0]
+        if call.args
+        else next((v for k, v in eff_kws if k == "args" and v is not None), None)
+    )
+    exec_expr = next(
+        (
+            v
+            for k, v in eff_kws
+            if k == "executable"
+            and v is not None
+            and not (isinstance(v, ast.Constant) and v.value is None)
+        ),
+        None,
+    )
+    argv_elts = _resolve_py_seq_elts(args_expr, ctx.seq_vars)
+    if exec_expr is not None:
+        return _is_exec_path_argv_shell(exec_expr, argv_elts, ctx.str_vars)
+    return has_shell_exec_vector([_resolve_py_str_elt(e, ctx.str_vars) for e in argv_elts])
+
+
+def _is_os_or_async_shell_hazard(
+    call: ast.Call,
+    callee: str,
+    ctx: _Sec001Context,
+) -> bool:
+    if callee in _OS_EXECV_CALLS and len(call.args) >= 2:
+        return _is_exec_path_argv_shell(
+            call.args[0], _resolve_py_seq_elts(call.args[1], ctx.seq_vars), ctx.str_vars
+        )
+    if callee in _OS_EXECL_CALLS and len(call.args) >= 2:
+        return _is_exec_path_argv_shell(call.args[0], call.args[1:], ctx.str_vars)
+    if callee in _OS_SPAWNV_CALLS and len(call.args) >= 3:
+        return _is_exec_path_argv_shell(
+            call.args[1], _resolve_py_seq_elts(call.args[2], ctx.seq_vars), ctx.str_vars
+        )
+    if callee in _OS_SPAWNL_CALLS and len(call.args) >= 3:
+        return _is_exec_path_argv_shell(call.args[1], call.args[2:], ctx.str_vars)
+    if callee == "asyncio.create_subprocess_exec" and call.args:
+        return has_shell_exec_vector([_resolve_py_str_elt(a, ctx.str_vars) for a in call.args])
+    if (
+        isinstance(call.func, ast.Attribute)
+        and call.func.attr == "subprocess_exec"
+        and len(call.args) >= 2
+    ):
+        return has_shell_exec_vector([_resolve_py_str_elt(a, ctx.str_vars) for a in call.args[1:]])
+    return False
+
+
+def _has_safe_yaml_loader(call: ast.Call, ctx: _Sec001Context) -> bool:
+    eff_kws = iter_effective_call_keywords(call, ctx.dict_vars)
+    if any(k == "**" for k, _ in eff_kws):
         return False
-    bin_s = _resolve_py_str_elt(elts[0], ctx.str_vars)
-    flag_s = _resolve_py_str_elt(elts[1], ctx.str_vars)
-    bin_ok = bin_s is not None and PurePosixPath(bin_s).name in _SHELL_BASENAMES
-    return bin_ok and (flag_s in _SHELL_EXEC_FLAGS) and not isinstance(elts[2], ast.Constant)
+    return any(
+        k == "Loader"
+        and v is not None
+        and resolve_aliased_dotted_name(v, ctx.sym_aliases).rsplit(".", maxsplit=1)[-1]
+        in _SAFE_YAML_LOADERS
+        for k, v in eff_kws
+    )
 
 
 def _inspect_sec_001_call(
@@ -238,42 +341,36 @@ def _inspect_sec_001_call(
     call: ast.Call,
     ctx: _Sec001Context,
 ) -> RawDiscrepancy | None:
-    callee = resolve_aliased_dotted_name(call.func, ctx.sym_aliases)
-    if callee in _BANNED_EXEC_CALLS:
+    callee = unit.bindings.call_callees.get(id(call), "")
+    is_loop_shell = isinstance(call.func, ast.Attribute) and call.func.attr == "subprocess_shell"
+    if callee in _BANNED_EXEC_CALLS or is_loop_shell:
+        label = callee or ".subprocess_shell"
         return _node_hit(
             "JBC-SEC-001",
             unit,
             call,
-            f"Prohibited dynamic execution or deserialization sink '{callee}()'.",
+            f"Prohibited dynamic execution or deserialization sink '{label}()'.",
             "Use safe typed parsers (tomllib/Pydantic) or arg-list subprocesses.",
         )
-    if callee == "yaml.load":
-        eff_kws = iter_effective_call_keywords(call, ctx.dict_vars)
-        has_opaque = any(k == "**" for k, _ in eff_kws)
-        has_safe = not has_opaque and any(
-            k == "Loader"
-            and v is not None
-            and resolve_aliased_dotted_name(v, ctx.sym_aliases).rsplit(".", maxsplit=1)[-1]
-            in _SAFE_YAML_LOADERS
-            for k, v in eff_kws
-        )
-        if not has_safe:
-            return _node_hit(
-                "JBC-SEC-001",
-                unit,
-                call,
-                "yaml.load() invoked without SafeLoader/CSafeLoader.",
-                "Use yaml.safe_load() or pass Loader=yaml.SafeLoader.",
-            )
-    if callee.startswith("subprocess.") and _is_subprocess_shell_hazard(
-        call, ctx, unit.is_test_file
-    ):
+    if callee in {"yaml.load", "yaml.load_all"} and not _has_safe_yaml_loader(call, ctx):
         return _node_hit(
             "JBC-SEC-001",
             unit,
             call,
-            f"'{callee}()' invoked with shell=True or '-c' command-injection hazard.",
-            "Pass an explicit argument sequence with shell=False.",
+            f"{callee}() invoked without SafeLoader/CSafeLoader.",
+            "Use yaml.safe_load() / yaml.safe_load_all() or pass Loader=yaml.SafeLoader.",
+        )
+    if (
+        callee.startswith("subprocess.")
+        and _is_subprocess_shell_hazard(call, ctx, unit.is_test_file)
+    ) or (not unit.is_test_file and _is_os_or_async_shell_hazard(call, callee, ctx)):
+        label = callee or _dotted_expr(call.func)
+        return _node_hit(
+            "JBC-SEC-001",
+            unit,
+            call,
+            f"'{label}()' invoked with shell=True or '-c' command-injection hazard.",
+            "Pass an explicit non-shell argument sequence with shell=False.",
         )
     if (
         isinstance(call.func, ast.Attribute)
@@ -298,13 +395,14 @@ def _inspect_sec_001_call(
 def check_sec_001(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
     """Inspect ``unit`` for JBC-SEC-001 (injection immunity & eval/deserialization ban)."""
     sql_vars, falsy_vars = _collect_sql_and_falsy_vars(unit.all_nodes)
-    str_vars, dict_vars = collect_python_const_bindings(unit.all_nodes)
+    b = unit.bindings
     ctx = _Sec001Context(
         sql_vars=sql_vars,
         falsy_vars=falsy_vars,
-        sym_aliases=build_python_symbol_aliases(unit.all_nodes),
-        str_vars=str_vars,
-        dict_vars=dict_vars,
+        sym_aliases=b.sym_aliases,
+        str_vars=b.str_vars,
+        dict_vars=b.dict_vars,
+        seq_vars=b.seq_vars,
     )
     discrepancies: list[RawDiscrepancy] = []
     for node in unit.calls:
@@ -312,37 +410,6 @@ def check_sec_001(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
         if finding is not None:
             discrepancies.append(finding)
     return discrepancies
-
-
-_NON_SECRET_NAME_PREFIXES: Final[tuple[str, ...]] = (
-    "method_",
-    "rpc_",
-    "route_",
-    "event_",
-    "metric_",
-)
-_NON_SECRET_NAME_SUFFIXES: Final[tuple[str, ...]] = (
-    "_env",
-    "_env_var",
-    "_var",
-    "_header",
-    "_key_name",
-    "_field_name",
-    "_param_name",
-    "_id",
-    "_ids",
-    "_prefix",
-    "_get",
-    "_store",
-    "_delete",
-    "_list",
-    "_count",
-    "_type",
-    "_kind",
-    "_status",
-    "_mode",
-    "_path",
-)
 
 
 def _is_sensitive_identifier(name: str) -> bool:
@@ -678,32 +745,22 @@ def _has_resolved_path_attr(expr: ast.expr) -> bool:
     return any(isinstance(s, ast.Attribute) and s.attr == "resolved_path" for s in ast.walk(expr))
 
 
-def _step_path_taint_pair(
-    lhs: str,
-    rhs: ast.expr,
-    tainted_strs: set[str],
-    uncontained_paths: set[str],
-) -> None:
-    if _is_sanitizer_call(rhs) or _has_resolved_path_attr(rhs):
-        return
-    refs = _names_in_expr(rhs)
-    if _is_path_wrap_expr(rhs) and (refs & (tainted_strs | uncontained_paths)):
-        uncontained_paths.add(lhs)
-    elif refs & tainted_strs:
-        tainted_strs.add(lhs)
-
-
 def _collect_callable_path_taint(ctx: CallableContext) -> tuple[frozenset[str], frozenset[str]]:
     tainted_strs = _seed_untrusted_param_names(ctx)
     uncontained_paths: set[str] = set()
     assigns = [
-        (lhs, rhs)
+        (lhs, _names_in_expr(rhs), _is_path_wrap_expr(rhs))
         for n in ctx.local_nodes
-        if (rhs := (p := _extract_assign_pair(n))[1]) is not None and (lhs := p[0])
+        if (rhs := (p := _extract_assign_pair(n))[1]) is not None
+        and (lhs := p[0])
+        and not (_is_sanitizer_call(rhs) or _has_resolved_path_attr(rhs))
     ]
     for _ in range(4):
-        for lhs, rhs in assigns:
-            _step_path_taint_pair(lhs, rhs, tainted_strs, uncontained_paths)
+        for lhs, refs, is_wrap in assigns:
+            if is_wrap and (refs & (tainted_strs | uncontained_paths)):
+                uncontained_paths.add(lhs)
+            elif refs & tainted_strs:
+                tainted_strs.add(lhs)
     return frozenset(tainted_strs), frozenset(uncontained_paths)
 
 

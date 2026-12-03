@@ -30,14 +30,14 @@ _SENSITIVE_IDENT_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:Password|Passwd|Secret|ApiKey|APIKey|AccessToken|AuthToken|PrivateKey|"
     r"ClientSecret|BearerToken)$",
 )
-_NON_SECRET_PREFIXES: Final[tuple[str, ...]] = (
+NON_SECRET_PREFIXES: Final[tuple[str, ...]] = (
     "method_",
     "rpc_",
     "route_",
     "event_",
     "metric_",
 )
-_NON_SECRET_SUFFIXES: Final[tuple[str, ...]] = (
+NON_SECRET_SUFFIXES: Final[tuple[str, ...]] = (
     "_env",
     "_env_var",
     "_var",
@@ -59,11 +59,11 @@ _NON_SECRET_SUFFIXES: Final[tuple[str, ...]] = (
     "_mode",
     "_path",
 )
-_CREDENTIAL_LITERAL_RE: Final[re.Pattern[str]] = re.compile(
+CREDENTIAL_LITERAL_RE: Final[re.Pattern[str]] = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----|ghp_[A-Za-z0-9]{20,}|"
     r"sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}"
 )
-_HARDCODED_FS_PATH_RE: Final[re.Pattern[str]] = re.compile(
+HARDCODED_FS_PATH_RE: Final[re.Pattern[str]] = re.compile(
     r"^(?:"
     r"/(?:Users|home|root|tmp|var|etc|opt|private|Volumes|mnt|srv|workspace)(?:/|$)|"
     r"~/|"
@@ -76,6 +76,92 @@ _POLYGLOT_DEFERRED_COMMENT_RE: Final[re.Pattern[str]] = re.compile(
     r"(?i:todo|fixme|xxx|hack|placeholder)(?:\([^)]*\))?\s*:"
     r")"
 )
+SHELL_BASENAMES: Final[frozenset[str]] = frozenset(
+    {
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "ksh",
+        "ash",
+        "csh",
+        "tcsh",
+        "fish",
+        "busybox",
+        "cmd",
+        "cmd.exe",
+        "powershell",
+        "powershell.exe",
+        "pwsh",
+        "pwsh.exe",
+    }
+)
+SHELL_WRAPPER_BASENAMES: Final[frozenset[str]] = frozenset(
+    {"env", "nohup", "nice", "time", "stdbuf", "setsid", "sudo", "doas"}
+)
+_POSIX_SHORT_C_FLAG_RE: Final[re.Pattern[str]] = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")
+_EXPLICIT_SHELL_EXEC_FLAGS: Final[frozenset[str]] = frozenset(
+    {"--command", "-command", "-encodedcommand", "-enc", "/c", "/k"}
+)
+
+
+@jezz_callable
+def exec_token_basename(raw_bin: BoundedText) -> BoundedText:
+    """Normalize a POSIX or Windows executable path to its lowercase basename."""
+    cleaned = raw_bin.strip().replace("\\", "/")
+    return cleaned.rsplit("/", maxsplit=1)[-1].lower()[:256] if cleaned else ""
+
+
+@jezz_callable
+def is_shell_exec_flag(flag_token: BoundedText) -> bool:
+    """Return True iff ``flag_token`` instructs a shell to evaluate a command string."""
+    tok = flag_token.strip()
+    if not tok:
+        return False
+    if tok.lower() in _EXPLICIT_SHELL_EXEC_FLAGS:
+        return True
+    return _POSIX_SHORT_C_FLAG_RE.match(tok) is not None
+
+
+def _advance_past_wrappers(tokens: Sequence[BoundedText | None]) -> int:
+    idx = 0
+    budget = LoopBudget(max_steps=128)
+    while idx < len(tokens):
+        budget.tick()
+        tok = tokens[idx]
+        if tok is None:
+            return -1
+        base = exec_token_basename(tok)
+        if base in SHELL_WRAPPER_BASENAMES:
+            idx += 1
+            continue
+        if idx > 0 and (tok.startswith("-") or ("=" in tok and not tok.startswith("/"))):
+            idx += 1
+            continue
+        return idx
+    return -1
+
+
+@jezz_callable
+def has_shell_exec_vector(
+    tokens: Annotated[Sequence[BoundedText | None], Field(max_length=512)],
+) -> bool:
+    """Return True iff ``tokens`` invokes a shell (directly or via wrapper) with ``-c``/``/c``."""
+    idx = _advance_past_wrappers(tokens)
+    if idx < 0 or idx >= len(tokens):
+        return False
+    shell_tok = tokens[idx]
+    if shell_tok is None:
+        return False
+    shell_base = exec_token_basename(shell_tok)
+    if shell_base == "busybox":
+        nxt = tokens[idx + 1] if idx + 1 < len(tokens) else None
+        if nxt is None or exec_token_basename(nxt) not in SHELL_BASENAMES:
+            return False
+        idx += 1
+    elif shell_base not in SHELL_BASENAMES:
+        return False
+    return any(tok is not None and is_shell_exec_flag(tok) for tok in tokens[idx + 1 :])
 
 
 class CstComplexitySpec(BaseModel):
@@ -417,7 +503,7 @@ def is_sensitive_identifier(name: BoundedText) -> bool:
     """Return True iff ``name`` denotes a secret, credential, token, or private key."""
     cleaned = name.strip().lstrip("_")
     low = cleaned.lower()
-    if not low or low.startswith(_NON_SECRET_PREFIXES) or low.endswith(_NON_SECRET_SUFFIXES):
+    if not low or low.startswith(NON_SECRET_PREFIXES) or low.endswith(NON_SECRET_SUFFIXES):
         return False
     return _SENSITIVE_IDENT_RE.search(cleaned) is not None
 
@@ -425,14 +511,14 @@ def is_sensitive_identifier(name: BoundedText) -> bool:
 @jezz_callable
 def contains_credential_literal(value: BoundedText) -> bool:
     """Return True iff ``value`` matches a PEM private key or high-confidence API token prefix."""
-    return _CREDENTIAL_LITERAL_RE.search(value) is not None
+    return CREDENTIAL_LITERAL_RE.search(value) is not None
 
 
 @jezz_callable
 def is_hardcoded_host_path(value: BoundedText) -> bool:
     """Return True iff ``value`` is a hardcoded OS/host filesystem path literal (JBC-SEC-006)."""
     return (
-        "\n" not in value and "://" not in value and _HARDCODED_FS_PATH_RE.search(value) is not None
+        "\n" not in value and "://" not in value and HARDCODED_FS_PATH_RE.search(value) is not None
     )
 
 

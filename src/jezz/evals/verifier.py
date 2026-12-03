@@ -227,19 +227,18 @@ def _provision_polyglot_layout(
         }
         _write_ws_file(ws_root, "package.json", json.dumps(pkg_payload, indent=2) + "\n")
         _write_ws_file(ws_root, "tsconfig.json", json.dumps(tsconfig_payload, indent=2) + "\n")
-        ContainedPath.from_parts(ws_root, "src").resolved_path.mkdir(parents=True, exist_ok=True)
-        ContainedPath.from_parts(ws_root, "tests").resolved_path.mkdir(parents=True, exist_ok=True)
+        for sub in ("src", "tests"):
+            ContainedPath.from_parts(ws_root, sub).resolved_path.mkdir(parents=True, exist_ok=True)
         if sync_deps and jezz_root is not None:
             _link_repo_ts_node_modules(ws_root, jezz_root.resolve())
         return
     if language == SupportedLanguage.RUST:
         cargo_toml = f'[package]\nname = "{package_name}"\nversion = "0.1.0"\nedition = "2024"\n'
         _write_ws_file(ws_root, "Cargo.toml", cargo_toml)
-        ContainedPath.from_parts(ws_root, "src").resolved_path.mkdir(parents=True, exist_ok=True)
-        ContainedPath.from_parts(ws_root, "tests").resolved_path.mkdir(parents=True, exist_ok=True)
+        for sub in ("src", "tests"):
+            ContainedPath.from_parts(ws_root, sub).resolved_path.mkdir(parents=True, exist_ok=True)
         return
-    go_mod = f"module example.com/{package_name}\n\ngo 1.24\n"
-    _write_ws_file(ws_root, "go.mod", go_mod)
+    _write_ws_file(ws_root, "go.mod", f"module example.com/{package_name}\n\ngo 1.24\n")
     ContainedPath.from_parts(ws_root, package_name).resolved_path.mkdir(parents=True, exist_ok=True)
 
 
@@ -269,7 +268,6 @@ def provision_scratch_workspace(
             sync_deps=sync_venv,
         )
         return ws_target
-
     _write_ws_file(
         ws_target.resolved_path,
         "pyproject.toml",
@@ -280,11 +278,7 @@ def provision_scratch_workspace(
         f"src/{package_name}/__init__.py",
         f'"""{package_name} domain package."""\n',
     )
-    _write_ws_file(
-        ws_target.resolved_path,
-        "tests/__init__.py",
-        '"""Workspace test suite."""\n',
-    )
+    _write_ws_file(ws_target.resolved_path, "tests/__init__.py", '"""Workspace test suite."""\n')
     if sync_venv:
         _sync_workspace_uv(ws_target.resolved_path)
     return ws_target
@@ -422,6 +416,20 @@ def _parse_go_counts(output: str, returncode: int) -> tuple[int, int]:
     return passed, failed
 
 
+def _ts_src_clean(static_rc: int, static_out: str) -> bool:
+    if static_rc == 0:
+        return True
+    err_lines = [ln.lstrip() for ln in static_out.splitlines() if ": error TS" in ln]
+    return bool(err_lines) and not any(ln.startswith("src/") for ln in err_lines)
+
+
+def _go_src_clean(static_rc: int, static_out: str) -> bool:
+    if static_rc == 0:
+        return True
+    go_lines = [ln for ln in static_out.splitlines() if ".go:" in ln]
+    return bool(go_lines) and all("_test.go:" in ln for ln in go_lines)
+
+
 def _resolve_ts_static_check(
     resolved_ws: Path,
     run_cmd: Callable[[Path, tuple[str, ...]], tuple[int, str]],
@@ -476,6 +484,7 @@ class UvWorkspaceVerifier:
 
     def _verify_python_uv(self, resolved_ws: Path, task: BenchmarkTaskSpec) -> OracleSuiteVerdict:
         mypy_rc, mypy_out = self._run_uv(resolved_ws, ("mypy", "."))
+        src_ok = True if mypy_rc == 0 else (self._run_uv(resolved_ws, ("mypy", "src"))[0] == 0)
         self_rc, _ = self._run_uv(resolved_ws, ("pytest", "-q", "tests"))
         oracle_dir = ContainedPath.from_parts(resolved_ws, "_heldout_oracle")
         oracle_file = _write_ws_file(
@@ -500,14 +509,13 @@ class UvWorkspaceVerifier:
             tests_passed=passed_n,
             tests_failed=failed_n,
             mypy_strict_passed=(mypy_rc == 0),
+            src_typecheck_passed=src_ok,
             self_tests_passed=(self_rc == 0),
             summary=summary[:2000],
         )
 
     def _verify_typescript_ws(
-        self,
-        resolved_ws: Path,
-        task: BenchmarkTaskSpec,
+        self, resolved_ws: Path, task: BenchmarkTaskSpec
     ) -> OracleSuiteVerdict:
         static_rc, static_out = _resolve_ts_static_check(resolved_ws, self._run_cmd)
         tests_dir = ContainedPath.from_parts(resolved_ws, "tests").resolved_path
@@ -525,9 +533,7 @@ class UvWorkspaceVerifier:
         )
         try:
             oracle_rc, oracle_out = self._run_cmd(
-                resolved_ws,
-                ("node", "--test", oracle_file.relative_posix),
-                seed=task.seed,
+                resolved_ws, ("node", "--test", oracle_file.relative_posix), seed=task.seed
             )
         finally:
             if oracle_dir.resolved_path.exists():
@@ -541,14 +547,19 @@ class UvWorkspaceVerifier:
             tests_passed=passed_n,
             tests_failed=failed_n,
             mypy_strict_passed=(static_rc == 0),
+            src_typecheck_passed=_ts_src_clean(static_rc, static_out),
             self_tests_passed=(self_rc == 0),
             summary=summary[:2000],
         )
 
     def _verify_rust_ws(self, resolved_ws: Path, task: BenchmarkTaskSpec) -> OracleSuiteVerdict:
         static_rc, static_out = self._run_cmd(
-            resolved_ws,
-            ("cargo", "check", "--all-targets", "--quiet"),
+            resolved_ws, ("cargo", "check", "--all-targets", "--quiet")
+        )
+        src_ok = (
+            True
+            if static_rc == 0
+            else (self._run_cmd(resolved_ws, ("cargo", "check", "--lib", "--quiet"))[0] == 0)
         )
         self_rc, _ = self._run_cmd(resolved_ws, ("cargo", "test", "--quiet"))
         oracle_file = _write_ws_file(
@@ -556,9 +567,7 @@ class UvWorkspaceVerifier:
         )
         try:
             oracle_rc, oracle_out = self._run_cmd(
-                resolved_ws,
-                ("cargo", "test", "--test", "_heldout_oracle_suite"),
-                seed=task.seed,
+                resolved_ws, ("cargo", "test", "--test", "_heldout_oracle_suite"), seed=task.seed
             )
         finally:
             if oracle_file.resolved_path.exists():
@@ -572,6 +581,7 @@ class UvWorkspaceVerifier:
             tests_passed=passed_n,
             tests_failed=failed_n,
             mypy_strict_passed=(static_rc == 0),
+            src_typecheck_passed=src_ok,
             self_tests_passed=(self_rc == 0),
             summary=summary[:2000],
         )
@@ -599,6 +609,7 @@ class UvWorkspaceVerifier:
             tests_passed=passed_n,
             tests_failed=failed_n,
             mypy_strict_passed=(static_rc == 0),
+            src_typecheck_passed=_go_src_clean(static_rc, static_out),
             self_tests_passed=(self_rc == 0),
             summary=summary[:2000],
         )
@@ -737,6 +748,7 @@ def _verify_polyglot_inprocess(
             tests_passed=0,
             tests_failed=1,
             mypy_strict_passed=False,
+            src_typecheck_passed=False,
             self_tests_passed=False,
             summary=f"Polyglot CST parse failed: {exc}"[:2000],
         )
@@ -747,6 +759,7 @@ def _verify_polyglot_inprocess(
             tests_passed=0,
             tests_failed=1,
             mypy_strict_passed=False,
+            src_typecheck_passed=False,
             self_tests_passed=False,
             summary="Zero polyglot source units discovered.",
         )
@@ -792,6 +805,7 @@ def _verify_polyglot_inprocess(
         tests_passed=passed_n,
         tests_failed=failed_n,
         mypy_strict_passed=assume_mypy_clean,
+        src_typecheck_passed=assume_mypy_clean,
         self_tests_passed=self_ok,
         summary=summary[:2000],
     )
@@ -863,6 +877,7 @@ class InProcessWorkspaceVerifier:
             tests_passed=passed_n,
             tests_failed=failed_n,
             mypy_strict_passed=self._assume_mypy_clean,
+            src_typecheck_passed=self._assume_mypy_clean,
             self_tests_passed=self_ok,
             summary=summary[:2000],
         )
@@ -935,13 +950,11 @@ def grade_workspace_artifacts(
     structural = compute_structural_health(units)
     code_lines = sum(len(u.source.splitlines()) for u in units)
 
-    cited_ids: tuple[str, ...]
     if not units:
         is_occ, ls_v, st_v, mn_v, tot_v = False, 1, 1, 0, 2
-        cited_ids = ("JBC-VRF-005", "JBC-VRF-006")
-        completed = False
+        cited_ids: tuple[str, ...] = ("JBC-VRF-005", "JBC-VRF-006")
+        completed, code_lines = False, 0
         note = metrics.failure_note or "Zero source units emitted."
-        code_lines = 0
     else:
         report = _inspect_workspace_full_jbc(resolved_ws, task, units, oracle)
         unwaived = report.unwaived_violations()

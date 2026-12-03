@@ -60,7 +60,7 @@
       "expected_ruling": "red_tag",
       "recorded_units": 316,
       "recorded_loc": 86167,
-      "recorded_life_safety": 200
+      "recorded_life_safety": 201
     },
     {
       "id": "colinhacks_zod",
@@ -72,7 +72,7 @@
       "expected_ruling": "red_tag",
       "recorded_units": 503,
       "recorded_loc": 102898,
-      "recorded_life_safety": 350
+      "recorded_life_safety": 361
     },
     {
       "id": "github_spec_kit",
@@ -144,7 +144,7 @@
       "expected_ruling": "red_tag",
       "recorded_units": 14852,
       "recorded_loc": 7369730,
-      "recorded_life_safety": 14163
+      "recorded_life_safety": 14166
     }
   ]
 }

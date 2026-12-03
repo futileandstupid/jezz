@@ -654,6 +654,7 @@ def _execute_cli_benchmark(ns: argparse.Namespace, work_dir: Path) -> AbBenchmar
         trials_per_case=int(getattr(ns, "trials", 1)),
         base_seed=int(getattr(ns, "seed", 0)),
         sdd_enable_verify_tool=not bool(getattr(ns, "no_sdd_verify_tool", False)),
+        sdd_require_verify_tool=bool(getattr(ns, "sdd_require_verify", False)),
     )
     deps = default_harness_deps(
         work_dir,
@@ -696,6 +697,7 @@ def _execute_cli_matrix_benchmark(
         trials_per_case=int(getattr(ns, "trials", 1)),
         base_seed=int(getattr(ns, "seed", 0)),
         sdd_enable_verify_tool=not bool(getattr(ns, "no_sdd_verify_tool", False)),
+        sdd_require_verify_tool=bool(getattr(ns, "sdd_require_verify", False)),
         artifacts_rel_dir=str(art_dir) if art_dir is not None else "",
     )
     ds = _select_benchmark_dataset(ns.case_ids, getattr(ns, "benchmark_language", None))

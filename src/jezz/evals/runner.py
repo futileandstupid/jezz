@@ -619,9 +619,24 @@ def _metric_row(label: str, ctrl_val: str, treat_val: str) -> str:
     return f"| {label} | {ctrl_val} | {treat_val} |"
 
 
-def _build_neutral_summary_lines(c: ArmAggregateSummary, t: ArmAggregateSummary) -> list[str]:
+def _build_neutral_summary_lines(
+    c: ArmAggregateSummary,
+    t: ArmAggregateSummary,
+    c_outs: Sequence[ArmRunOutcome] = (),
+    t_outs: Sequence[ArmRunOutcome] = (),
+) -> list[str]:
     c_orc = f"`{c.cases_oracle_passed}/{c.cases_total}` (`{c.mean_oracle_survival_rate:.1%}`)"
     t_orc = f"`{t.cases_oracle_passed}/{t.cases_total}` (`{t.mean_oracle_survival_rate:.1%}`)"
+    c_src = (
+        sum(1 for o in c_outs if o.oracle_verdict.src_typecheck_passed)
+        if c_outs
+        else c.cases_mypy_strict_passed
+    )
+    t_src = (
+        sum(1 for o in t_outs if o.oracle_verdict.src_typecheck_passed)
+        if t_outs
+        else t.cases_mypy_strict_passed
+    )
     c_tok = f"`{c.total_input_tokens:,}` / `{c.total_output_tokens:,}`"
     t_tok = f"`{t.total_input_tokens:,}` / `{t.total_output_tokens:,}`"
     c_cache = (
@@ -639,7 +654,12 @@ def _build_neutral_summary_lines(c: ArmAggregateSummary, t: ArmAggregateSummary)
         "| :--- | :---: | :---: |",
         _metric_row("Held-Out Property Oracle Pass Rate", c_orc, t_orc),
         _metric_row(
-            "Static Typecheck / Compiler Pass Rate",
+            "Static Typecheck (`src/` only)",
+            f"`{c_src}/{c.cases_total}`",
+            f"`{t_src}/{t.cases_total}`",
+        ),
+        _metric_row(
+            "Static Typecheck (`src/` + `tests/`)",
             f"`{c.cases_mypy_strict_passed}/{c.cases_total}`",
             f"`{t.cases_mypy_strict_passed}/{t.cases_total}`",
         ),
@@ -702,7 +722,9 @@ def format_ab_benchmark_markdown(comparison: AbBenchmarkComparison) -> BoundedTe
         "",
         "## Aggregate Comparison (`Control: Prose SDD` vs. `Treatment: Jezz PCE`)",
         "",
-        *_build_neutral_summary_lines(c, t),
+        *_build_neutral_summary_lines(
+            c, t, comparison.control_outcomes, comparison.treatment_outcomes
+        ),
         "",
         *_build_statutory_summary_lines(c, t),
         "",

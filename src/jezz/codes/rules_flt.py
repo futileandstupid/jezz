@@ -11,8 +11,6 @@ from jezz.codes.ast_utils import (
     RawDiscrepancy,
     SourceSpan,
     SourceUnit,
-    build_python_symbol_aliases,
-    collect_python_const_bindings,
     dotted_expr_name,
     is_abstract_or_overload,
     is_node_visitor_class,
@@ -317,13 +315,15 @@ def check_flt_003(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
     """Inspect ``unit`` for JBC-FLT-003 (managed handles, sync timeouts, & bounded retries)."""
     discrepancies: list[RawDiscrepancy] = []
     managed_ids = _managed_call_ids(unit.all_nodes)
-    sym_aliases = build_python_symbol_aliases(unit.all_nodes)
-    _str_vars, dict_vars = collect_python_const_bindings(unit.all_nodes)
+    sym_aliases = unit.bindings.sym_aliases
+    dict_vars = unit.bindings.dict_vars
+    call_callees = unit.bindings.call_callees
     for ctx in unit.callables:
-        discrepancies.extend(_check_retry_decorators(unit, ctx, sym_aliases, dict_vars))
+        if ctx.node.decorator_list:
+            discrepancies.extend(_check_retry_decorators(unit, ctx, sym_aliases, dict_vars))
 
     for node in unit.calls:
-        callee = resolve_aliased_dotted_name(node.func, sym_aliases)
+        callee = call_callees.get(id(node), "")
         if callee in _MANAGED_RESOURCE_CALLS and id(node) not in managed_ids:
             discrepancies.append(
                 RawDiscrepancy(

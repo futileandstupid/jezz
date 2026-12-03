@@ -16,7 +16,7 @@ Complete operational reference for `jezz` `v0.7.1`.
 | `jezz init [repo]` | Install Antigravity plugin bundle, `.git/hooks/pre-commit`, `jezz.toml` / `pyproject.toml` stanza, or materialize a starter (`--scaffold python\|typescript\|rust\|go`). | `0` = initialized |
 | `jezz run <repo>` | Execute greenfield 5-phase `PCE` synthesis (`pydantic-graph` EFSM over $F_8 = 21$ behaviors) from `--prompt`, `--mandate`, or `--resume-elicitation`. | `0` = `OCCUPANCY_CERTIFIED` / `PLAN_READY`; `1` = `ELICITATION_REQUIRED` / `FAILED_CLOSED` |
 | `jezz renovate <repo>` | Brownfield refactoring (`BHV-17 REFACTOR`) to `JBC` v1.3 occupancy across full repository or touched slice (`--ratchet`). | `0` = `OCCUPANCY_CERTIFIED`; `1` = `FAILED_CLOSED` |
-| `jezz benchmark <dir>` | Controlled `pydantic-evals` A/B trial (`Control: Prose SDD` vs. `Treatment: Jezz PCE`) across `python`, `typescript`, `rust`, `go`, or `all`. | `0` = completed |
+| `jezz benchmark <dir>` | Controlled `pydantic-evals` A/B trial (`Control: Prose SDD` vs. `Treatment: Jezz PCE`) across `python`, `typescript`, `rust`, `go`, or `all` (`--trials`, `--seed`, `--sdd-require-verify`, `--write-artifacts-dir`). | `0` = completed |
 | `jezz mcp` | Launch read-only `stdio` MCP gate server (`14` tools) jailed inside `--root` with hot-reload supervision. | `0` = clean shutdown |
 | `jezz hook stop` | Antigravity `Stop` lifecycle hook blocking agent turn completion when modified files introduce unwaived `RED_TAG` findings. | `0` (`stdout` JSON decision) |
 

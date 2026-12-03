@@ -3,7 +3,6 @@
 import re
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from pathlib import PurePosixPath
 from types import MappingProxyType
 from typing import Annotated, Final
 
@@ -12,6 +11,7 @@ from pydantic import Field
 
 from jezz.codes.ast_utils import RawDiscrepancy, SourceSpan
 from jezz.codes.polyglot_cst import (
+    has_shell_exec_vector,
     is_sensitive_identifier,
     iter_cst_nodes,
     iter_local_cst_nodes,
@@ -27,10 +27,14 @@ RS_SCOPE_BOUNDARIES: Final[frozenset[str]] = frozenset(
 )
 
 _RS_SUPPRESSION_RE: Final[str] = r"#!?\[\s*allow\s*\("
-_RS_SHELL_BASENAMES: Final[frozenset[str]] = frozenset(
-    {"sh", "bash", "zsh", "dash", "ksh", "cmd", "cmd.exe", "powershell", "pwsh"}
+_RS_COMMAND_CTORS: Final[frozenset[str]] = frozenset(
+    {
+        "Command::new",
+        "process::Command::new",
+        "std::process::Command::new",
+        "tokio::process::Command::new",
+    }
 )
-_RS_SHELL_EXEC_FLAGS: Final[frozenset[str]] = frozenset({"-c", "-lc", "/c", "/C", "-Command"})
 _RS_USE_ALIAS_RULES: Final[tuple[tuple[str, re.Pattern[str], str], ...]] = (
     (
         "process",
@@ -155,22 +159,6 @@ def _collect_rs_exec_aliases(root: ts.Node) -> tuple[Mapping[str, str], Mapping[
             _record_rs_binding_entry(node, str_consts, rebinds)
     _propagate_rs_rebinds(rebinds, aliases, str_consts)
     return MappingProxyType(aliases), MappingProxyType(str_consts)
-
-
-def _rs_command_chain_node(call: ts.Node) -> ts.Node:
-    curr = call
-    budget = LoopBudget(max_steps=32)
-    while curr.parent is not None:
-        budget.tick()
-        parent = curr.parent
-        if parent.type == "field_expression" and parent.child_by_field_name("value") == curr:
-            curr = parent
-            continue
-        if parent.type == "call_expression" and parent.child_by_field_name("function") == curr:
-            curr = parent
-            continue
-        break
-    return curr
 
 
 def _identifiers_in_rs_node(node: ts.Node | None) -> set[str]:
@@ -399,28 +387,108 @@ def _rs_arg_is_formatted_sql_alias(call: ts.Node, args_txt: str) -> bool:
 
 
 def _resolve_rs_str_node(node: ts.Node, str_consts: Mapping[str, str]) -> str | None:
-    if node.type in {"string_literal", "raw_string_literal"}:
-        return unquote_cst_string(node_text(node))
-    if node.type == "identifier":
-        return str_consts.get(node_text(node).strip())
+    target = (
+        node.named_children[-1]
+        if node.type == "reference_expression" and node.named_children
+        else node
+    )
+    if target.type in {"string_literal", "raw_string_literal"}:
+        return unquote_cst_string(node_text(target))[:256]
+    if target.type == "identifier":
+        return str_consts.get(node_text(target).strip())
     return None
+
+
+def _extract_rs_arg_call_tokens(
+    method_name: str,
+    arg_node: ts.Node,
+    str_consts: Mapping[str, str],
+) -> list[str | None]:
+    if method_name == "arg":
+        return [_resolve_rs_str_node(arg_node, str_consts)]
+    target = (
+        arg_node.named_children[-1]
+        if arg_node.type == "reference_expression" and arg_node.named_children
+        else arg_node
+    )
+    if target.type == "array_expression":
+        return [_resolve_rs_str_node(c, str_consts) for c in target.named_children[:64]]
+    return [None]
+
+
+def _next_rs_chained_call(curr: ts.Node) -> tuple[ts.Node, str] | None:
+    parent = curr.parent
+    if (
+        parent is None
+        or parent.type != "field_expression"
+        or parent.child_by_field_name("value") != curr
+    ):
+        return None
+    gparent = parent.parent
+    if (
+        gparent is None
+        or gparent.type != "call_expression"
+        or gparent.child_by_field_name("function") != parent
+    ):
+        return None
+    fld_n = parent.child_by_field_name("field")
+    return gparent, (node_text(fld_n).strip() if fld_n is not None else "")
+
+
+def _append_rs_chain_arg_tokens(
+    root_expr: ts.Node,
+    str_consts: Mapping[str, str],
+    tokens: list[str | None],
+) -> ts.Node:
+    curr = root_expr
+    budget = LoopBudget(max_steps=32)
+    while curr.parent is not None:
+        budget.tick()
+        nxt = _next_rs_chained_call(curr)
+        if nxt is None:
+            break
+        m_call, m_name = nxt
+        m_args = m_call.child_by_field_name("arguments")
+        if m_name in {"arg", "args"} and m_args and m_args.named_children:
+            tokens.extend(_extract_rs_arg_call_tokens(m_name, m_args.named_children[0], str_consts))
+        curr = m_call
+    return curr
+
+
+def _is_rs_receiver_after(sub: ts.Node, ident: str, min_byte: int) -> bool:
+    if sub.type != "identifier" or sub.start_byte <= min_byte or node_text(sub).strip() != ident:
+        return False
+    p = sub.parent
+    return p is not None and p.type == "field_expression" and p.child_by_field_name("value") == sub
+
+
+def _collect_rs_split_cmd_tokens(
+    chain_top: ts.Node,
+    call: ts.Node,
+    str_consts: Mapping[str, str],
+    tokens: list[str | None],
+) -> None:
+    let_node = chain_top.parent
+    if let_node is None or let_node.type != "let_declaration":
+        return
+    pat = let_node.child_by_field_name("pattern")
+    ident = node_text(pat).replace("mut ", "").strip() if pat is not None else ""
+    body = _enclosing_rs_fn_body(call)
+    if not ident or not ident.isidentifier() or body is None:
+        return
+    for sub in iter_local_cst_nodes(body, RS_SCOPE_BOUNDARIES):
+        if _is_rs_receiver_after(sub, ident, let_node.end_byte):
+            _append_rs_chain_arg_tokens(sub, str_consts, tokens)
 
 
 def _is_rs_command_shell_hazard(call: ts.Node, str_consts: Mapping[str, str]) -> bool:
     args_node = call.child_by_field_name("arguments")
     if args_node is None or not args_node.named_children:
         return False
-    bin_val = _resolve_rs_str_node(args_node.named_children[0], str_consts)
-    if bin_val is None or PurePosixPath(bin_val).name not in _RS_SHELL_BASENAMES:
-        return False
-    chain_root = _rs_command_chain_node(call)
-    for sub in iter_cst_nodes(chain_root):
-        if sub.id == args_node.named_children[0].id:
-            continue
-        resolved = _resolve_rs_str_node(sub, str_consts)
-        if resolved in _RS_SHELL_EXEC_FLAGS:
-            return True
-    return False
+    tokens: list[str | None] = [_resolve_rs_str_node(args_node.named_children[0], str_consts)]
+    chain_top = _append_rs_chain_arg_tokens(call, str_consts, tokens)
+    _collect_rs_split_cmd_tokens(chain_top, call, str_consts, tokens)
+    return has_shell_exec_vector(tokens)
 
 
 def _check_rs_call_injection(
@@ -449,11 +517,7 @@ def _check_rs_call_injection(
                 remediation="Use parameterized SQL placeholders and bound parameters.",
             )
         )
-    if callee in {
-        "Command::new",
-        "std::process::Command::new",
-        "tokio::process::Command::new",
-    } and _is_rs_command_shell_hazard(call, str_consts):
+    if callee.lstrip(":") in _RS_COMMAND_CTORS and _is_rs_command_shell_hazard(call, str_consts):
         out.append(
             RawDiscrepancy(
                 code_id="JBC-SEC-001",

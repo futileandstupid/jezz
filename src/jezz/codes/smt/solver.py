@@ -2,14 +2,21 @@
 
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Annotated, Final
+from typing import Final
 
 import icontract
 import z3
-from pydantic import Field
 
+from jezz.codes.polyglot_ir import (
+    SupportedLanguage,
+    UnicodeAlphabetMap,
+    build_unicode_alphabet_map,
+    decode_z3_smtlib_str,
+    encode_unicode_for_z3,
+    read_regex_escaped_char,
+)
 from jezz.codes.smt.ir import (
     BoundedSolverTimeoutMs,
     ContractObligation,
@@ -28,7 +35,6 @@ from jezz.codes.smt.ir import (
     SmtExpr,
     SmtIte,
     SmtLen,
-    SmtProofReport,
     SmtRegexMatch,
     SmtReturn,
     SmtRound,
@@ -40,7 +46,10 @@ from jezz.codes.smt.ir import (
     SmtUnaryOp,
     SmtVar,
     SymbolicVar,
-    compute_smt_proof_digest,
+    smt_and,
+    smt_implies,
+    smt_not,
+    subst_smt_expr_with_safety,
 )
 from jezz.guards import (
     BoundedInt,
@@ -56,10 +65,6 @@ _MAX_SYMBOLIC_DEPTH: Final[int] = 96
 _MAX_STMT_BUDGET: Final[int] = 4_096
 _MAX_REGEX_LEN: Final[int] = 512
 _ROUND_LANDMARKS: Final[tuple[int, ...]] = (-2, -1, 0, 1, 2)
-_SIMPLE_ESCAPES: Final[Mapping[str, str]] = MappingProxyType(
-    {"n": "\n", "r": "\r", "t": "\t", "v": "\x0b", "f": "\x0c"}
-    | {ch: ch for ch in r"\-[].+*?^$/~_"}
-)
 _UNSUPPORTED_META: Final[frozenset[str]] = frozenset(
     {".", "|", "(", ")", "[", "]", "{", "}", "*", "+", "?"}
 )
@@ -76,8 +81,7 @@ _WS_SINGLES: Final[tuple[str, ...]] = ("\x85", "\xa0", "\u1680", "\u202f", "\u20
 @jezz_callable
 def clamp_solver_timeout_ms(requested_ms: BoundedInt) -> BoundedSolverTimeoutMs:
     """Clamp ``requested_ms`` into the statutory ``[10, 30_000]`` ms Z3 solver budget."""
-    low = max(requested_ms, 10)
-    return min(low, 30_000)
+    return min(max(requested_ms, 10), 30_000)
 
 
 @dataclass(frozen=True)
@@ -98,112 +102,26 @@ class _BlockState:
 
 @dataclass
 class _Z3LowerEnv:
-    z3_vars: Mapping[str, z3.ExprRef]
+    z3_vars: dict[str, z3.ExprRef]
     ctx: z3.Context
+    ucar: UnicodeAlphabetMap
+    language: SupportedLanguage = SupportedLanguage.PYTHON
+    is_schema_check: bool = False
     side_constraints: list[z3.BoolRef] = field(default_factory=list)
     round_cache: dict[tuple[str, int], z3.ExprRef] = field(default_factory=dict)
     strip_cache: dict[str, z3.SeqRef] = field(default_factory=dict)
+    len_cache: dict[str, tuple[z3.SeqRef, z3.ArithRef]] = field(default_factory=dict)
 
 
 def _is_const_bool(expr: SmtExpr, expected: bool) -> bool:
     return isinstance(expr, SmtConstBool) and expr.value is expected
 
 
-def _and_expr(left: SmtExpr, right: SmtExpr) -> SmtExpr:
-    if _is_const_bool(left, True):
-        return right
-    if _is_const_bool(right, True):
-        return left
-    if _is_const_bool(left, False) or _is_const_bool(right, False):
-        return SmtConstBool(value=False)
-    return SmtBinary(op=SmtBinaryOp.AND, left=left, right=right)
-
-
-def _not_expr(expr: SmtExpr) -> SmtExpr:
-    if isinstance(expr, SmtConstBool):
-        return SmtConstBool(value=not expr.value)
-    return SmtUnary(op=SmtUnaryOp.NOT, operand=expr)
-
-
-def _implies_expr(premise: SmtExpr, conclusion: SmtExpr) -> SmtExpr:
-    if _is_const_bool(conclusion, True):
-        return SmtConstBool(value=True)
-    if isinstance(premise, SmtConstBool):
-        return conclusion if premise.value else SmtConstBool(value=True)
-    return SmtBinary(op=SmtBinaryOp.IMPLIES, left=premise, right=conclusion)
-
-
-def _nonzero_guard(divisor: SmtExpr) -> SmtExpr:
-    is_real = isinstance(divisor, SmtConstReal | SmtRound) or (
-        isinstance(divisor, SmtVar) and divisor.sort == SmtSort.REAL
-    )
-    zero: SmtExpr = SmtConstReal(value=0.0) if is_real else SmtConstInt(value=0)
-    return SmtBinary(op=SmtBinaryOp.NE, left=divisor, right=zero)
-
-
-def _subst_binary(
-    expr: SmtBinary, env: Mapping[str, SmtExpr], budget: RecursionBudget
-) -> tuple[SmtExpr, SmtExpr]:
-    lhs, l_safe = _subst_expr(expr.left, env, budget)
-    rhs, r_safe = _subst_expr(expr.right, env, budget)
-    rebuilt = SmtBinary(op=expr.op, left=lhs, right=rhs)
-    if expr.op == SmtBinaryOp.AND:
-        return rebuilt, _and_expr(l_safe, _implies_expr(lhs, r_safe))
-    if expr.op == SmtBinaryOp.OR:
-        return rebuilt, _and_expr(l_safe, _implies_expr(_not_expr(lhs), r_safe))
-    if expr.op in {SmtBinaryOp.FLOORDIV, SmtBinaryOp.TRUEDIV, SmtBinaryOp.MOD}:
-        return rebuilt, _and_expr(_and_expr(l_safe, r_safe), _nonzero_guard(rhs))
-    return rebuilt, _and_expr(l_safe, r_safe)
-
-
-def _subst_unary_like(
-    expr: SmtLen | SmtStrStrip | SmtRegexMatch | SmtRound | SmtUnary,
-    env: Mapping[str, SmtExpr],
-    budget: RecursionBudget,
-) -> tuple[SmtExpr, SmtExpr]:
-    sub_op, safe = _subst_expr(expr.operand, env, budget)
-    if isinstance(expr, SmtLen):
-        return SmtLen(operand=sub_op), safe
-    if isinstance(expr, SmtStrStrip):
-        return SmtStrStrip(operand=sub_op), safe
-    if isinstance(expr, SmtRegexMatch):
-        return SmtRegexMatch(operand=sub_op, pattern=expr.pattern, fullmatch=expr.fullmatch), safe
-    if isinstance(expr, SmtRound):
-        return SmtRound(operand=sub_op, ndigits=expr.ndigits), safe
-    return SmtUnary(op=expr.op, operand=sub_op), safe
-
-
-def _subst_str_slice(
-    expr: SmtStrSlice, env: Mapping[str, SmtExpr], budget: RecursionBudget
-) -> tuple[SmtExpr, SmtExpr]:
-    op_sub, op_safe = _subst_expr(expr.operand, env, budget)
-    st_sub, st_safe = _subst_expr(expr.start, env, budget)
-    return SmtStrSlice(operand=op_sub, start=st_sub), _and_expr(op_safe, st_safe)
-
-
 def _subst_expr(
     expr: SmtExpr, env: Mapping[str, SmtExpr], budget: RecursionBudget
 ) -> tuple[SmtExpr, SmtExpr]:
     with budget:
-        t_true = SmtConstBool(value=True)
-        if isinstance(expr, SmtConstInt | SmtConstReal | SmtConstBool | SmtConstStr):
-            return expr, t_true
-        if isinstance(expr, SmtVar):
-            return env.get(expr.name, expr), t_true
-        if isinstance(expr, SmtLen | SmtStrStrip | SmtRegexMatch | SmtRound | SmtUnary):
-            return _subst_unary_like(expr, env, budget)
-        if isinstance(expr, SmtStrSlice):
-            return _subst_str_slice(expr, env, budget)
-        if isinstance(expr, SmtBinary):
-            return _subst_binary(expr, env, budget)
-        cond_e, c_safe = _subst_expr(expr.cond, env, budget)
-        then_e, t_safe = _subst_expr(expr.then_expr, env, budget)
-        else_e, e_safe = _subst_expr(expr.else_expr, env, budget)
-        ite_safe = _and_expr(
-            c_safe,
-            _and_expr(_implies_expr(cond_e, t_safe), _implies_expr(_not_expr(cond_e), e_safe)),
-        )
-        return SmtIte(cond=cond_e, then_expr=then_e, else_expr=else_e), ite_safe
+        return subst_smt_expr_with_safety(expr, env, remaining_depth=_MAX_SYMBOLIC_DEPTH)
 
 
 def _merge_single_var(
@@ -232,19 +150,19 @@ def _step_assign(stmt: SmtAssign, cur: _BlockState, rec: RecursionBudget) -> _Bl
     val, v_safe = _subst_expr(stmt.value, cur.env, rec)
     prior = cur.env.get(stmt.target)
     bound = val if prior is None else SmtIte(cond=cur.active_guard, then_expr=val, else_expr=prior)
-    safe = _and_expr(cur.safety_cond, _implies_expr(cur.active_guard, v_safe))
+    safe = smt_and(cur.safety_cond, smt_implies(cur.active_guard, v_safe))
     return _BlockState({**cur.env, stmt.target: bound}, cur.active_guard, safe, cur.returns)
 
 
 def _step_assume(stmt: SmtAssume, cur: _BlockState, rec: RecursionBudget) -> _BlockState:
     cond_v, c_safe = _subst_expr(stmt.cond, cur.env, rec)
-    safe = _and_expr(cur.safety_cond, _implies_expr(cur.active_guard, c_safe))
-    return _BlockState(cur.env, _and_expr(cur.active_guard, cond_v), safe, cur.returns)
+    safe = smt_and(cur.safety_cond, smt_implies(cur.active_guard, c_safe))
+    return _BlockState(cur.env, smt_and(cur.active_guard, cond_v), safe, cur.returns)
 
 
 def _step_assert(stmt: SmtAssert, cur: _BlockState, rec: RecursionBudget) -> _BlockState:
     cond_v, c_safe = _subst_expr(stmt.cond, cur.env, rec)
-    safe = _and_expr(cur.safety_cond, _implies_expr(cur.active_guard, _and_expr(c_safe, cond_v)))
+    safe = smt_and(cur.safety_cond, smt_implies(cur.active_guard, smt_and(c_safe, cond_v)))
     return _BlockState(cur.env, cur.active_guard, safe, cur.returns)
 
 
@@ -254,8 +172,8 @@ def _step_return(stmt: SmtReturn, cur: _BlockState, rec: RecursionBudget) -> _Bl
     for fname, fexpr in stmt.fields.items():
         fv, fs = _subst_expr(fexpr, cur.env, rec)
         sub_fields[fname] = fv
-        all_safe = _and_expr(all_safe, fs)
-    br = _ReturnBranch(cur.active_guard, ret_v, _and_expr(cur.safety_cond, all_safe), sub_fields)
+        all_safe = smt_and(all_safe, fs)
+    br = _ReturnBranch(cur.active_guard, ret_v, smt_and(cur.safety_cond, all_safe), sub_fields)
     return _BlockState(cur.env, SmtConstBool(value=False), cur.safety_cond, (*cur.returns, br))
 
 
@@ -270,9 +188,9 @@ def _exec_branch_stmt(
     if remaining_depth <= 0:
         raise BudgetExceededError("Symbolic branch nesting exceeded depth budget.")
     cond_val, cond_safe = _subst_expr(stmt.cond, cur.env, rec)
-    base_safe = _and_expr(cur.safety_cond, _implies_expr(cur.active_guard, cond_safe))
-    t_init = _BlockState(cur.env, _and_expr(cur.active_guard, cond_val), base_safe, ())
-    e_init = _BlockState(cur.env, _and_expr(cur.active_guard, _not_expr(cond_val)), base_safe, ())
+    base_safe = smt_and(cur.safety_cond, smt_implies(cur.active_guard, cond_safe))
+    t_init = _BlockState(cur.env, smt_and(cur.active_guard, cond_val), base_safe, ())
+    e_init = _BlockState(cur.env, smt_and(cur.active_guard, smt_not(cond_val)), base_safe, ())
     t_st = _exec_stmts(stmt.then_body, t_init, rec, loop, remaining_depth=remaining_depth - 1)
     e_st = _exec_stmts(stmt.else_body, e_init, rec, loop, remaining_depth=remaining_depth - 1)
     closed = _is_const_bool(t_st.active_guard, False) and _is_const_bool(e_st.active_guard, False)
@@ -284,7 +202,7 @@ def _exec_branch_stmt(
     return _BlockState(
         _merge_branch_envs(cond_val, t_st, e_st),
         next_g,
-        _and_expr(t_st.safety_cond, e_st.safety_cond),
+        smt_and(t_st.safety_cond, e_st.safety_cond),
         (*cur.returns, *t_st.returns, *e_st.returns),
     )
 
@@ -324,14 +242,19 @@ def _exec_stmts(
     return cur
 
 
-def _mk_z3_var(var: SymbolicVar, ctx: z3.Context) -> z3.ExprRef:
+def _register_z3_var(var: SymbolicVar, env: _Z3LowerEnv) -> z3.ExprRef:
+    existing = env.z3_vars.get(var.name)
+    if existing is not None:
+        return existing
     builders: dict[SmtSort, Callable[[str, z3.Context], z3.ExprRef]] = {
         SmtSort.INT: z3.Int,
         SmtSort.REAL: z3.Real,
         SmtSort.BOOL: z3.Bool,
         SmtSort.STRING: z3.String,
     }
-    return builders[var.sort](var.name, ctx)
+    created = builders[var.sort](var.name, env.ctx)
+    env.z3_vars[var.name] = created
+    return created
 
 
 def _as_bool(term: z3.ExprRef) -> z3.BoolRef:
@@ -371,21 +294,6 @@ _ARITH_BIN_OPS: Final[Mapping[SmtBinaryOp, Callable[[z3.ArithRef, z3.ArithRef], 
         }
     )
 )
-
-
-def _lower_py_int_divmod_z3(
-    op: SmtBinaryOp, lhs: z3.ExprRef, rhs: z3.ExprRef, ctx: z3.Context
-) -> z3.ExprRef:
-    if not (isinstance(lhs, z3.ArithRef) and isinstance(rhs, z3.ArithRef)):
-        raise ValueError("Expected numeric operands for '//' or '%'.")
-    if lhs.is_real() or rhs.is_real():
-        raise ValueError("Floating-point '//' or '%' is outside decidable SMT fragment.")
-    zero = z3.IntVal(0, ctx)
-    if op == SmtBinaryOp.FLOORDIV:
-        return z3.If(rhs >= zero, lhs / rhs, (-lhs) / (-rhs), ctx)
-    return z3.If(rhs >= zero, lhs % rhs, -((-lhs) % (-rhs)), ctx)
-
-
 _ORDER_BIN_OPS: Final[Mapping[SmtBinaryOp, Callable[[z3.ArithRef, z3.ArithRef], z3.BoolRef]]] = (
     MappingProxyType(
         {
@@ -406,6 +314,19 @@ _STR_BIN_OPS: Final[Mapping[SmtBinaryOp, Callable[[z3.SeqRef, z3.SeqRef], z3.Exp
         }
     )
 )
+
+
+def _lower_py_int_divmod_z3(
+    op: SmtBinaryOp, lhs: z3.ExprRef, rhs: z3.ExprRef, ctx: z3.Context
+) -> z3.ExprRef:
+    if not (isinstance(lhs, z3.ArithRef) and isinstance(rhs, z3.ArithRef)):
+        raise ValueError("Expected numeric operands for '//' or '%'.")
+    if lhs.is_real() or rhs.is_real():
+        raise ValueError("Floating-point '//' or '%' is outside decidable SMT fragment.")
+    zero = z3.IntVal(0, ctx)
+    if op == SmtBinaryOp.FLOORDIV:
+        return z3.If(rhs >= zero, lhs / rhs, (-lhs) / (-rhs), ctx)
+    return z3.If(rhs >= zero, lhs % rhs, -((-lhs) % (-rhs)), ctx)
 
 
 def _lower_binary_z3(
@@ -452,23 +373,17 @@ def _lower_unary_z3(op: SmtUnaryOp, val: z3.ExprRef, ctx: z3.Context) -> z3.Expr
 
 def _lower_atom_z3(
     expr: SmtConstInt | SmtConstReal | SmtConstBool | SmtConstStr | SmtVar,
-    z3_vars: Mapping[str, z3.ExprRef],
-    ctx: z3.Context,
+    env: _Z3LowerEnv,
 ) -> z3.ExprRef:
     if isinstance(expr, SmtConstInt):
-        return z3.IntVal(expr.value, ctx)
+        return z3.IntVal(expr.value, env.ctx)
     if isinstance(expr, SmtConstReal):
-        return z3.RealVal(repr(expr.value), ctx)
+        return z3.RealVal(repr(expr.value), env.ctx)
     if isinstance(expr, SmtConstBool):
-        return z3.BoolVal(expr.value, ctx)
+        return z3.BoolVal(expr.value, env.ctx)
     if isinstance(expr, SmtConstStr):
-        if any(ord(ch) > 0x2FFFF for ch in expr.value):
-            raise ValueError("String literal exceeds Z3 0x2FFFF Unicode alphabet.")
-        return z3.StringVal(expr.value, ctx)
-    existing = z3_vars.get(expr.name)
-    if existing is not None:
-        return existing
-    return _mk_z3_var(SymbolicVar(name=expr.name, sort=expr.sort), ctx)
+        return z3.StringVal(encode_unicode_for_z3(expr.value, env.ucar), env.ctx)
+    return _register_z3_var(SymbolicVar(name=expr.name, sort=expr.sort), env)
 
 
 @dataclass(frozen=True)
@@ -480,30 +395,79 @@ class _QuantifiedAtom:
     next_pos: int
 
 
-def _read_regex_char(body: str, pos: int) -> tuple[str, int]:
-    ch = body[pos]
-    if ch != "\\":
-        return ch, pos + 1
-    if pos + 1 >= len(body):
-        raise ValueError("Trailing backslash in regex pattern.")
-    esc = body[pos + 1]
-    if esc == "x" and pos + 4 <= len(body):
-        return chr(int(body[pos + 2 : pos + 4], 16)), pos + 4
-    mapped = _SIMPLE_ESCAPES.get(esc)
-    if mapped is None:
-        raise ValueError(f"Unsupported regex escape '\\{esc}'.")
-    return mapped, pos + 2
+def _expr_children_for_scan(cur: SmtExpr, lits: list[str], pats: list[str]) -> Sequence[SmtExpr]:
+    if isinstance(cur, SmtConstStr):
+        lits.append(cur.value)
+        return ()
+    if isinstance(cur, SmtRegexMatch):
+        pats.append(cur.pattern)
+        return (cur.operand,)
+    if isinstance(cur, SmtLen | SmtStrStrip | SmtRound | SmtUnary):
+        return (cur.operand,)
+    if isinstance(cur, SmtStrSlice):
+        return (cur.operand, cur.start)
+    if isinstance(cur, SmtBinary):
+        return (cur.left, cur.right)
+    if isinstance(cur, SmtIte):
+        return (cur.cond, cur.then_expr, cur.else_expr)
+    return ()
 
 
-def _step_re_char_range(body: str, idx: int, ctx: z3.Context) -> tuple[z3.ReRef, int]:
-    lo_ch, next_idx = _read_regex_char(body, idx)
+def _scan_expr_str_and_re(
+    root: SmtExpr, lits: list[str], pats: list[str], loop: LoopBudget
+) -> None:
+    stack: list[SmtExpr] = [root]
+    while stack:
+        loop.tick()
+        stack.extend(_expr_children_for_scan(stack.pop(), lits, pats))
+
+
+def _scan_stmt_for_ucar(
+    st: SmtStmt, st_stack: list[SmtStmt], lits: list[str], pats: list[str], loop: LoopBudget
+) -> None:
+    if isinstance(st, SmtAssign):
+        _scan_expr_str_and_re(st.value, lits, pats, loop)
+        return
+    if isinstance(st, SmtAssume | SmtAssert):
+        _scan_expr_str_and_re(st.cond, lits, pats, loop)
+        return
+    if isinstance(st, SmtReturn):
+        _scan_expr_str_and_re(st.value, lits, pats, loop)
+        for fe in st.fields.values():
+            _scan_expr_str_and_re(fe, lits, pats, loop)
+        return
+    if isinstance(st, SmtBranch):
+        _scan_expr_str_and_re(st.cond, lits, pats, loop)
+        st_stack.extend((*st.then_body, *st.else_body))
+
+
+def _build_obligation_ucar(ob: ContractObligation) -> UnicodeAlphabetMap:
+    lits: list[str] = []
+    pats: list[str] = []
+    loop = LoopBudget(max_steps=32_768)
+    for expr in (*ob.preconditions, *ob.postconditions):
+        _scan_expr_str_and_re(expr, lits, pats, loop)
+    st_stack: list[SmtStmt] = list(ob.body_stmts or ())
+    while st_stack:
+        loop.tick()
+        _scan_stmt_for_ucar(st_stack.pop(), st_stack, lits, pats, loop)
+    return build_unicode_alphabet_map(lits, pats)
+
+
+def _step_re_char_range(
+    body: str, idx: int, ucar: UnicodeAlphabetMap, ctx: z3.Context
+) -> tuple[z3.ReRef, int]:
+    lo_ch, next_idx = read_regex_escaped_char(body, idx)
+    lo_z3 = z3.StringVal(encode_unicode_for_z3(lo_ch, ucar), ctx)
     if next_idx + 1 < len(body) and body[next_idx] == "-" and body[next_idx + 1] != "]":
-        hi_ch, after_hi = _read_regex_char(body, next_idx + 1)
-        return z3.Range(z3.StringVal(lo_ch, ctx), z3.StringVal(hi_ch, ctx), ctx), after_hi
-    return z3.Re(z3.StringVal(lo_ch, ctx), ctx), next_idx
+        hi_ch, after_hi = read_regex_escaped_char(body, next_idx + 1)
+        return z3.Range(lo_z3, z3.StringVal(encode_unicode_for_z3(hi_ch, ucar), ctx), ctx), after_hi
+    return z3.Re(lo_z3, ctx), next_idx
 
 
-def _parse_re_char_class(body: str, pos: int, ctx: z3.Context) -> tuple[z3.ReRef, int]:
+def _parse_re_char_class(
+    body: str, pos: int, ucar: UnicodeAlphabetMap, ctx: z3.Context
+) -> tuple[z3.ReRef, int]:
     re_sort = z3.ReSort(z3.StringSort(ctx))
     if body.startswith(r"[\s\S]", pos):
         return z3.AllChar(re_sort), pos + 6
@@ -513,7 +477,7 @@ def _parse_re_char_class(body: str, pos: int, ctx: z3.Context) -> tuple[z3.ReRef
     loop = LoopBudget(max_steps=_MAX_REGEX_LEN)
     while idx < len(body) and body[idx] != "]":
         loop.tick()
-        part, idx = _step_re_char_range(body, idx, ctx)
+        part, idx = _step_re_char_range(body, idx, ucar, ctx)
         parts.append(part)
     if idx >= len(body) or body[idx] != "]" or not parts:
         raise ValueError("Empty or unterminated character class in regex.")
@@ -553,14 +517,16 @@ def _apply_re_quantifier(atom: z3.ReRef, body: str, pos: int) -> _QuantifiedAtom
     )
 
 
-def _parse_re_atom(body: str, pos: int, ctx: z3.Context) -> tuple[z3.ReRef, int]:
+def _parse_re_atom(
+    body: str, pos: int, ucar: UnicodeAlphabetMap, ctx: z3.Context
+) -> tuple[z3.ReRef, int]:
     ch = body[pos]
     if ch == "[":
-        return _parse_re_char_class(body, pos, ctx)
+        return _parse_re_char_class(body, pos, ucar, ctx)
     if ch in _UNSUPPORTED_META or ch in {"^", "$"}:
         raise ValueError(f"Unsupported regex metacharacter '{ch}'.")
-    lit, next_pos = _read_regex_char(body, pos)
-    return z3.Re(z3.StringVal(lit, ctx), ctx), next_pos
+    lit, next_pos = read_regex_escaped_char(body, pos)
+    return z3.Re(z3.StringVal(encode_unicode_for_z3(lit, ucar), ctx), ctx), next_pos
 
 
 def _strip_regex_anchors(pattern: str, *, fullmatch: bool) -> tuple[str, str]:
@@ -599,15 +565,16 @@ def _strict_re_body_z3(
 
 
 def _lower_regex_match_z3(
-    seq: z3.SeqRef, pattern: str, ctx: z3.Context, *, fullmatch: bool = False
+    seq: z3.SeqRef, pattern: str, env: _Z3LowerEnv, *, fullmatch: bool = False
 ) -> z3.BoolRef:
+    ctx = env.ctx
     body, end_mode = _strip_regex_anchors(pattern, fullmatch=fullmatch)
     items: list[_QuantifiedAtom] = []
     pos = 0
     loop = LoopBudget(max_steps=_MAX_REGEX_LEN)
     while pos < len(body):
         loop.tick()
-        atom, next_pos = _parse_re_atom(body, pos, ctx)
+        atom, next_pos = _parse_re_atom(body, pos, env.ucar, ctx)
         q_item = _apply_re_quantifier(atom, body, next_pos)
         items.append(q_item)
         pos = q_item.next_pos
@@ -653,6 +620,46 @@ def _lower_str_strip_z3(expr: SmtStrStrip, env: _Z3LowerEnv, budget: RecursionBu
     no_edge = z3.Not(z3.InRe(res, _edge_unicode_ws_re(env.ctx)), env.ctx)
     env.side_constraints.extend((eq_cat, z3.InRe(lead, ws_star), z3.InRe(trail, ws_star), no_edge))
     return res
+
+
+def _lower_str_len_z3(expr: SmtLen, env: _Z3LowerEnv, budget: RecursionBudget) -> z3.ArithRef:
+    if env.language == SupportedLanguage.PYTHON or env.is_schema_check:
+        return z3.Length(_as_seq(_lower_z3_expr(expr.operand, env, budget)))
+    if isinstance(expr.operand, SmtConstStr):
+        s_val = expr.operand.value
+        u_len = (
+            len(s_val.encode("utf-16-le")) // 2
+            if env.language == SupportedLanguage.TYPESCRIPT
+            else len(s_val.encode("utf-8"))
+        )
+        return z3.IntVal(u_len, env.ctx)
+    seq = _as_seq(_lower_z3_expr(expr.operand, env, budget))
+    key = seq.sexpr()
+    if key in env.len_cache:
+        return env.len_cache[key][1]
+    ctx = env.ctx
+    l_var = z3.Int(f"__jezz_ulen_{len(env.len_cache)}", ctx)
+    env.len_cache[key] = (seq, l_var)
+    cp_len = z3.Length(seq)
+    is_ts = env.language == SupportedLanguage.TYPESCRIPT
+    mult = z3.IntVal(2 if is_ts else 4, ctx)
+    hi_1 = "\uffff" if is_ts else "\x7f"
+    one_star = z3.Star(z3.Range(z3.StringVal("\x00", ctx), z3.StringVal(hi_1, ctx), ctx))
+    ast_star = z3.Star(
+        z3.Range(z3.StringVal("\U00010000", ctx), z3.StringVal("\U0002ffff", ctx), ctx)
+    )
+    env.side_constraints.extend(
+        (
+            l_var >= cp_len,
+            l_var <= mult * cp_len,
+            z3.Implies(z3.InRe(seq, one_star), l_var <= cp_len, ctx),
+            z3.Implies(z3.InRe(seq, ast_star), l_var >= mult * cp_len, ctx),
+            z3.Implies(
+                z3.Not(z3.InRe(seq, one_star), ctx), l_var >= cp_len + z3.IntVal(1, ctx), ctx
+            ),
+        )
+    )
+    return l_var
 
 
 def _lower_str_slice_z3(expr: SmtStrSlice, env: _Z3LowerEnv, budget: RecursionBudget) -> z3.ExprRef:
@@ -735,21 +742,21 @@ def _lower_seq_or_num_op_z3(
     budget: RecursionBudget,
 ) -> z3.ExprRef:
     if isinstance(expr, SmtLen):
-        return z3.Length(_as_seq(_lower_z3_expr(expr.operand, env, budget)))
+        return _lower_str_len_z3(expr, env, budget)
     if isinstance(expr, SmtStrSlice):
         return _lower_str_slice_z3(expr, env, budget)
     if isinstance(expr, SmtStrStrip):
         return _lower_str_strip_z3(expr, env, budget)
     if isinstance(expr, SmtRegexMatch):
         seq = _as_seq(_lower_z3_expr(expr.operand, env, budget))
-        return _lower_regex_match_z3(seq, expr.pattern, env.ctx, fullmatch=expr.fullmatch)
+        return _lower_regex_match_z3(seq, expr.pattern, env, fullmatch=expr.fullmatch)
     return _lower_round_z3(expr, env, budget)
 
 
 def _lower_z3_expr(expr: SmtExpr, env: _Z3LowerEnv, budget: RecursionBudget) -> z3.ExprRef:
     with budget:
         if isinstance(expr, SmtConstInt | SmtConstReal | SmtConstBool | SmtConstStr | SmtVar):
-            return _lower_atom_z3(expr, env.z3_vars, env.ctx)
+            return _lower_atom_z3(expr, env)
         if isinstance(expr, SmtLen | SmtStrSlice | SmtStrStrip | SmtRegexMatch | SmtRound):
             return _lower_seq_or_num_op_z3(expr, env, budget)
         if isinstance(expr, SmtUnary):
@@ -771,17 +778,41 @@ def _disjunction_z3(terms: Sequence[z3.BoolRef], ctx: z3.Context) -> z3.BoolRef:
     return terms[0] if len(terms) == 1 else z3.Or(*terms, ctx)
 
 
+def _decode_z3_seq_val(ev: z3.ExprRef, ucar: UnicodeAlphabetMap) -> str | None:
+    if not isinstance(ev, z3.SeqRef) or not ev.is_string_value():
+        return None
+    return decode_z3_smtlib_str(ev.as_string(), ucar)
+
+
 def _extract_witness(
-    model: z3.ModelRef, variables: Sequence[SymbolicVar], z3_vars: Mapping[str, z3.ExprRef]
+    model: z3.ModelRef, variables: Sequence[SymbolicVar], env: _Z3LowerEnv
 ) -> dict[IdentifierStr, BoundedText]:
     witness: dict[str, str] = {}
     for var in variables:
         if var.name == "result" or var.name.startswith("result__"):
             continue
-        ref = z3_vars.get(var.name)
+        ref = env.z3_vars.get(var.name)
         if ref is not None:
-            witness[var.name] = str(model.eval(ref, model_completion=True))[:1024]
+            ev = model.eval(ref, model_completion=True)
+            decoded = _decode_z3_seq_val(ev, env.ucar) if var.sort == SmtSort.STRING else None
+            witness[var.name] = (repr(decoded) if decoded is not None else str(ev))[:1024]
     return witness
+
+
+def _model_len_pairs_consistent(model: z3.ModelRef, env: _Z3LowerEnv) -> bool:
+    for seq_ref, l_var in env.len_cache.values():
+        s_val = _decode_z3_seq_val(model.eval(seq_ref, model_completion=True), env.ucar)
+        l_ev = model.eval(l_var, model_completion=True)
+        if s_val is None or not isinstance(l_ev, z3.IntNumRef):
+            return False
+        true_len = (
+            len(s_val.encode("utf-16-le")) // 2
+            if env.language == SupportedLanguage.TYPESCRIPT
+            else len(s_val.encode("utf-8"))
+        )
+        if l_ev.as_long() != true_len:
+            return False
+    return True
 
 
 def _build_result(
@@ -826,7 +857,7 @@ def _compile_branch_obligations(
         sub_env = {**init_env, "result": br.value, **field_bindings}
         for q_expr in ob.postconditions:
             q_sub, q_safe = _subst_expr(q_expr, sub_env, rec)
-            post_terms.append(_as_bool(_lower_z3_expr(_and_expr(q_safe, q_sub), env, rec)))
+            post_terms.append(_as_bool(_lower_z3_expr(smt_and(q_safe, q_sub), env, rec)))
         violation_disjuncts.append(
             z3.And(g_z3, z3.Not(_conjunction_z3(post_terms, env.ctx), env.ctx), env.ctx)
         )
@@ -869,11 +900,44 @@ def _verify_body_branches(
         msg = "Z3 proved P ∧ ¬WP(body, Q) is UNSAT across all inputs."
         return ContractProofStatus.PROVED_DEDUCTIVE, msg, {}
     if verdict == z3.sat:
-        witness = _extract_witness(vc_solver.model(), ob.variables, env.z3_vars)
+        mdl = vc_solver.model()
+        if env.len_cache and not _model_len_pairs_consistent(mdl, env):
+            return (
+                ContractProofStatus.UNPROVED_OPAQUE,
+                "Multi-unit UTF-16/UTF-8 string length over-approximated; callable unproved.",
+                {},
+            )
+        witness = _extract_witness(mdl, ob.variables, env)
         msg = "Z3 found concrete input violating postcondition or division safety."
         return ContractProofStatus.COUNTEREXAMPLE_FOUND, msg, witness
     msg = f"Z3 returned unknown ({vc_solver.reason_unknown()}); callable body unproved."
     return ContractProofStatus.UNPROVED_OPAQUE, msg, {}
+
+
+def _postconditions_contradict_pre(
+    ob: ContractObligation,
+    pre_z3: z3.BoolRef,
+    env: _Z3LowerEnv,
+    rec: RecursionBudget,
+    timeout_ms: int,
+) -> bool:
+    feas_env = replace(
+        env,
+        z3_vars=dict(env.z3_vars),
+        side_constraints=list(env.side_constraints),
+        round_cache=dict(env.round_cache),
+        strip_cache=dict(env.strip_cache),
+        len_cache=dict(env.len_cache),
+    )
+    post_terms = [_as_bool(_lower_z3_expr(q, feas_env, rec)) for q in ob.postconditions]
+    groups = [[t] for t in post_terms] if ob.body_stmts is not None else [post_terms]
+    for grp in groups:
+        sol = z3.Solver(ctx=env.ctx)
+        sol.set("timeout", timeout_ms)
+        sol.add(pre_z3, _conjunction_z3(grp, env.ctx), *feas_env.side_constraints)
+        if sol.check() == z3.unsat:
+            return True
+    return False
 
 
 def _check_contract_satisfiability(
@@ -886,35 +950,11 @@ def _check_contract_satisfiability(
     pre_solver.add(pre_z3, *env.side_constraints)
     pre_chk = pre_solver.check()
     if pre_chk == z3.unsat:
-        return (
-            pre_z3,
-            ContractProofStatus.VACUOUS_CONTRACT,
-            "Preconditions P are unsatisfiable (contradictory input domain).",
-        )
+        return pre_z3, ContractProofStatus.VACUOUS_CONTRACT, "Preconditions P are unsatisfiable."
     if pre_chk == z3.unknown:
-        return (
-            pre_z3,
-            ContractProofStatus.UNPROVED_OPAQUE,
-            "Precondition satisfiability returned unknown; callable body unproved.",
-        )
-    if ob.postconditions:
-        feas_env = _Z3LowerEnv(
-            z3_vars=env.z3_vars,
-            ctx=env.ctx,
-            side_constraints=list(env.side_constraints),
-            round_cache=dict(env.round_cache),
-            strip_cache=dict(env.strip_cache),
-        )
-        post_terms = [_as_bool(_lower_z3_expr(q, feas_env, rec)) for q in ob.postconditions]
-        feas_solver = z3.Solver(ctx=env.ctx)
-        feas_solver.set("timeout", timeout_ms)
-        feas_solver.add(pre_z3, _conjunction_z3(post_terms, env.ctx), *feas_env.side_constraints)
-        if feas_solver.check() == z3.unsat:
-            return (
-                pre_z3,
-                ContractProofStatus.VACUOUS_CONTRACT,
-                "Contract P ∧ Q is unsatisfiable (postconditions contradict preconditions).",
-            )
+        return pre_z3, ContractProofStatus.UNPROVED_OPAQUE, "Precondition check returned unknown."
+    if ob.postconditions and _postconditions_contradict_pre(ob, pre_z3, env, rec, timeout_ms):
+        return pre_z3, ContractProofStatus.VACUOUS_CONTRACT, "Contract P ∧ Q is unsatisfiable."
     return pre_z3, None, ""
 
 
@@ -926,66 +966,32 @@ def discharge_obligation(
     clock: Callable[[], float] = time.perf_counter,
 ) -> ObligationProofResult:
     """Discharge one ``ContractObligation`` in an isolated ``z3.Context``."""
-    started = clock()
-    ctx = z3.Context()
-    rec = RecursionBudget(max_depth=_MAX_SYMBOLIC_DEPTH)
+    started, ctx, rec = clock(), z3.Context(), RecursionBudget(max_depth=_MAX_SYMBOLIC_DEPTH)
     try:
-        z3_vars = {v.name: _mk_z3_var(v, ctx) for v in obligation.variables}
-        env = _Z3LowerEnv(z3_vars=z3_vars, ctx=ctx)
-        pre_z3, early_status, early_msg = _check_contract_satisfiability(
+        ucar = _build_obligation_ucar(obligation)
+        env = _Z3LowerEnv({}, ctx, ucar, obligation.language, obligation.is_schema_obligation)
+        for v in obligation.variables:
+            _register_z3_var(v, env)
+        pre_z3, early_st, early_msg = _check_contract_satisfiability(
             obligation, env, rec, timeout_ms
         )
-        if early_status is not None:
-            return _build_result(obligation, early_status, early_msg, started, clock)
+        if early_st is not None:
+            return _build_result(obligation, early_st, early_msg, started, clock)
         if obligation.is_schema_obligation:
-            reason = obligation.opaque_reason or "Schema domain bounds satisfiable (non-vacuous)."
+            msg = obligation.opaque_reason or "Schema domain bounds satisfiable (non-vacuous)."
             return _build_result(
-                obligation, ContractProofStatus.SCHEMA_NON_VACUOUS, reason, started, clock
+                obligation, ContractProofStatus.SCHEMA_NON_VACUOUS, msg, started, clock
             )
         has_goals = bool(obligation.postconditions) or obligation.assertion_count > 0
         if obligation.body_stmts is None or obligation.has_opaque_postcondition or not has_goals:
-            reason = (
-                obligation.opaque_reason
-                or "Contract satisfiable; callable body outside decidable SMT fragment."
+            msg = (
+                obligation.opaque_reason or "Contract satisfiable; body outside decidable fragment."
             )
             return _build_result(
-                obligation, ContractProofStatus.UNPROVED_OPAQUE, reason, started, clock
+                obligation, ContractProofStatus.UNPROVED_OPAQUE, msg, started, clock
             )
         status, detail, witness = _verify_body_branches(obligation, pre_z3, env, timeout_ms)
         return _build_result(obligation, status, detail, started, clock, witness)
     except (ValueError, BudgetExceededError, z3.Z3Exception) as exc:
-        return _build_result(
-            obligation,
-            ContractProofStatus.UNPROVED_OPAQUE,
-            f"Symbolic evaluation aborted ({exc}); callable body unproved.",
-            started,
-            clock,
-        )
-
-
-@jezz_callable
-def prove_obligations(
-    obligations: Annotated[Sequence[ContractObligation], Field(max_length=50_000)],
-    *,
-    timeout_ms: BoundedSolverTimeoutMs = 500,
-    clock: Callable[[], float] = time.perf_counter,
-) -> SmtProofReport:
-    """Discharge all ``obligations`` deterministically and seal an ``SmtProofReport``."""
-    ordered = sorted(obligations, key=lambda item: item.obligation_id)
-    results = tuple(discharge_obligation(ob, timeout_ms=timeout_ms, clock=clock) for ob in ordered)
-    proved = sum(1 for r in results if r.status == ContractProofStatus.PROVED_DEDUCTIVE)
-    schemas = sum(1 for r in results if r.status == ContractProofStatus.SCHEMA_NON_VACUOUS)
-    unproved = sum(1 for r in results if r.status == ContractProofStatus.UNPROVED_OPAQUE)
-    vacuous = sum(1 for r in results if r.status == ContractProofStatus.VACUOUS_CONTRACT)
-    cex = sum(1 for r in results if r.status == ContractProofStatus.COUNTEREXAMPLE_FOUND)
-    return SmtProofReport(
-        total_obligations=len(results),
-        proved_deductive_count=proved,
-        schema_non_vacuous_count=schemas,
-        unproved_opaque_count=unproved,
-        vacuous_count=vacuous,
-        counterexample_count=cex,
-        has_failures=(vacuous + cex) > 0,
-        proof_digest=compute_smt_proof_digest(results),
-        results=results,
-    )
+        msg = f"Symbolic evaluation aborted ({exc}); callable body unproved."
+        return _build_result(obligation, ContractProofStatus.UNPROVED_OPAQUE, msg, started, clock)

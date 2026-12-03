@@ -17,13 +17,13 @@ from jezz.codes.call_flow_extract import (
     extract_polyglot_unit_flows,
 )
 from jezz.codes.call_flow_py import extract_python_unit_flows
-from jezz.codes.dep_graph import match_known_module
 from jezz.codes.polyglot_ir import InspectedUnit, SupportedLanguage
 from jezz.guards import (
     STRICT_FROZEN_CONFIG,
     WIRE_FROZENSET_VALIDATOR,
     WIRE_TUPLE_VALIDATOR,
     IdentifierStr,
+    InstanceGuard,
     LoopBudget,
     NonNegativeInt,
     jezz_callable,
@@ -163,6 +163,19 @@ def _build_flow_index(nodes: Sequence[ExtractedCallableFlow]) -> _WorkspaceFlowI
     )
 
 
+def _match_prefix_fast(candidate: str, known_mods: frozenset[str]) -> str:
+    probe = candidate
+    for _ in range(32):
+        if not probe:
+            return ""
+        if probe in known_mods:
+            return probe
+        if "." not in probe:
+            return ""
+        probe = probe.rsplit(".", maxsplit=1)[0]
+    return ""
+
+
 def _match_module_hint(
     mod_hint: str,
     known_mods: frozenset[str],
@@ -170,7 +183,7 @@ def _match_module_hint(
 ) -> str:
     if not mod_hint or not known_mods:
         return ""
-    exact = match_known_module(mod_hint, known_mods)
+    exact = _match_prefix_fast(mod_hint, known_mods)
     if exact:
         return exact
     sfx_hit = suffix_map.get(mod_hint, "")
@@ -571,8 +584,8 @@ def build_workspace_call_flow(
 
 @jezz_callable
 def refine_discrepancies_with_call_flow(
-    all_units: Annotated[Sequence[InspectedUnit], Field(max_length=100_000)],
-    discrepancies: Annotated[Sequence[RawDiscrepancy], Field(max_length=5_000_000)],
+    all_units: Annotated[Sequence[InspectedUnit], InstanceGuard(Sequence)],
+    discrepancies: Annotated[Sequence[RawDiscrepancy], InstanceGuard(Sequence)],
     active_code_ids: Annotated[AbstractSet[IdentifierStr], WIRE_FROZENSET_VALIDATOR],
     *,
     target_paths: Annotated[AbstractSet[IdentifierStr], WIRE_FROZENSET_VALIDATOR] | None = None,

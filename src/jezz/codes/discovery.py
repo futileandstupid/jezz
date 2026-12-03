@@ -110,10 +110,23 @@ def _matches_language_filter(
     return lang is not None and lang in languages
 
 
+def _is_pruned_dir_name(name: str) -> bool:
+    return name.startswith(".") or name.endswith(".egg-info") or name in _PRUNED_DIR_NAMES
+
+
 def _iter_dir_candidates(target: Path) -> list[Path]:
     if target.is_file():
         return [target]
-    return sorted(p for p in target.rglob("*") if p.is_file())
+    collected: list[Path] = []
+    for root_p, dirnames, filenames in target.walk():
+        dirnames[:] = sorted(d for d in dirnames if not _is_pruned_dir_name(d))
+        for fname in sorted(filenames):
+            if fname.startswith("."):
+                continue
+            cand = root_p.joinpath(fname)
+            if cand.is_file():
+                collected.append(cand)
+    return collected
 
 
 def _collect_source_files(

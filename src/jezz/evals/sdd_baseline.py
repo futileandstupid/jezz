@@ -181,6 +181,9 @@ def _is_valid_sdd_patch_path(raw_path: str, language: SupportedLanguage) -> bool
 
 def _make_sdd_bundle_validator(
     language: SupportedLanguage,
+    *,
+    require_verify: bool = False,
+    verify_counter: list[int] | None = None,
 ) -> object:
     lang_label = LANGUAGE_DISPLAY_NAMES[language]
 
@@ -191,6 +194,11 @@ def _make_sdd_bundle_validator(
                     f"Implementation file '{patch.file_path}' is not a valid relative "
                     f"{lang_label} source/test path."
                 )
+        if require_verify and verify_counter is not None and verify_counter[0] == 0:
+            raise ModelRetry(
+                "Call `verify_workspace_draft` on your candidate `patches` at least once "
+                "before returning the final `SddImplementationBundle`."
+            )
         return bundle
 
     return _validate
@@ -326,6 +334,7 @@ def build_sdd_implement_agent(
     language: SupportedLanguage = SupportedLanguage.PYTHON,
     ws_dir: Path | None = None,
     gate_runner: Annotated[DynamicGatePort, InstanceGuard(DynamicGatePort)] | None = None,
+    require_verify: bool = False,
 ) -> GuardedSddAgent[SddImplementationBundle]:
     """Build Stage 4 SDD implementation agent with optional ecosystem verify tool."""
     lang_label = LANGUAGE_DISPLAY_NAMES[language]
@@ -355,6 +364,7 @@ def build_sdd_implement_agent(
             ),
         ),
     )
+    verify_counter = [0]
     if ws_dir is not None and gate_runner is not None:
         resolved_ws = ws_dir.resolve()
         draft_written: set[str] = set()
@@ -362,11 +372,16 @@ def build_sdd_implement_agent(
         @agent.tool_plain
         def verify_workspace_draft(patches: list[FilePatchArtifact]) -> str:
             """Write candidate patches and run ecosystem compiler/typecheck and unit tests."""
+            verify_counter[0] += 1
             return _run_sdd_draft_verification(
                 resolved_ws, language, gate_runner, draft_written, patches
             )
 
-    validator_fn = _make_sdd_bundle_validator(language)
+    validator_fn = _make_sdd_bundle_validator(
+        language,
+        require_verify=(require_verify and has_verify),
+        verify_counter=verify_counter,
+    )
     if callable(validator_fn):
         agent.output_validator(validator_fn)
     return agent
@@ -446,6 +461,7 @@ async def execute_sdd_prose_pipeline(
             language=lang,
             ws_dir=resolved_ws if active_gate is not None else None,
             gate_runner=active_gate,
+            require_verify=config.sdd_require_verify_tool,
         ),
         impl_prompt,
         config,

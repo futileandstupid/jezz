@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from jezz.codes import (
     CodeSeverity,
+    FindingDisposition,
     OccupancyRuling,
     SupportedLanguage,
     build_workspace_ast_graph,
@@ -201,7 +202,7 @@ def audit_pinned_checkout(entry: CorpusRepoEntry, repo_dir: Path) -> RepoReproOu
     elapsed_ms = round(max(0.0, (time.perf_counter() - t0) * 1000.0), 2)
 
     total_loc = sum(u.source.count("\n") + (1 if u.source else 0) for u in units)
-    unwaived = report.unwaived_violations()
+    unwaived = [f for f in report.findings if f.disposition == FindingDisposition.VIOLATION]
     life_safety = sum(1 for f in unwaived if f.severity == CodeSeverity.LIFE_SAFETY)
     ast_syms = len(ast_graph.symbols)
     return RepoReproOutcome(

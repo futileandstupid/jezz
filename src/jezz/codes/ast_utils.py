@@ -14,6 +14,7 @@ from pydantic import BaseModel, BeforeValidator, Field
 from jezz.guards import (
     STRICT_FROZEN_CONFIG,
     BoundedText,
+    BudgetExceededError,
     ColumnOffset,
     IdentifierStr,
     InstanceGuard,
@@ -35,8 +36,10 @@ _TRACKED_BARE_BUILTINS: Final[frozenset[str]] = frozenset(
 )
 _TRACKED_MODULE_ROOTS: Final[frozenset[str]] = frozenset(
     {
+        "_pickle",
         "asyncio",
         "builtins",
+        "code",
         "contextlib",
         "httpx",
         "icontract",
@@ -46,6 +49,7 @@ _TRACKED_MODULE_ROOTS: Final[frozenset[str]] = frozenset(
         "marshal",
         "os",
         "pickle",
+        "pty",
         "pydantic",
         "re",
         "requests",
@@ -61,10 +65,20 @@ _TRACKED_MODULE_ROOTS: Final[frozenset[str]] = frozenset(
 )
 
 
+def _is_utf8_scalar_str(val: str) -> bool:
+    if val.isascii():
+        return True
+    try:
+        val.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
 def _scrub_lone_surrogates(val: object) -> object:
-    if isinstance(val, str) and any(0xD800 <= ord(ch) <= 0xDFFF for ch in val):
-        return val.encode("utf-8", errors="backslashreplace").decode("utf-8")
-    return val
+    if not isinstance(val, str) or _is_utf8_scalar_str(val):
+        return val
+    return val.encode("utf-8", errors="backslashreplace").decode("utf-8")
 
 
 _SURROGATE_SAFE: Final[BeforeValidator] = BeforeValidator(_scrub_lone_surrogates)
@@ -114,6 +128,17 @@ class CallableContext:
 
 
 @dataclass(frozen=True)
+class PythonUnitBindings:
+    """Pre-indexed module symbol aliases, constant bindings, and resolved call targets."""
+
+    sym_aliases: Mapping[str, str] = MappingProxyType({})
+    str_vars: Mapping[str, str] = MappingProxyType({})
+    dict_vars: Mapping[str, Mapping[str, ast.expr]] = MappingProxyType({})
+    seq_vars: Mapping[str, tuple[ast.expr, ...]] = MappingProxyType({})
+    call_callees: Mapping[int, str] = MappingProxyType({})
+
+
+@dataclass(frozen=True)
 class SourceUnit:
     """Parsed Python source module ready for deterministic multi-rule inspection."""
 
@@ -127,6 +152,7 @@ class SourceUnit:
     classes: tuple[ast.ClassDef, ...]
     all_nodes: tuple[ast.AST, ...] = ()
     calls: tuple[ast.Call, ...] = ()
+    bindings: PythonUnitBindings = PythonUnitBindings()
 
 
 type GuardedSourceUnit = Annotated[SourceUnit, InstanceGuard(SourceUnit)]
@@ -246,23 +272,43 @@ def _resolve_expr_canonical(
     return ""
 
 
-def _record_import_from_aliases(node: ast.ImportFrom, aliases: dict[str, str]) -> None:
-    if node.level != 0 or not node.module:
+def _resolve_import_from_module(node: ast.ImportFrom, pkg_parts: Sequence[str]) -> str:
+    if node.level == 0:
+        return node.module or ""
+    up = node.level - 1
+    if up > len(pkg_parts):
+        return ""
+    anchor = pkg_parts[: len(pkg_parts) - up]
+    rel = node.module.split(".") if node.module else []
+    return ".".join([*anchor, *rel])
+
+
+def _record_import_from_aliases(
+    node: ast.ImportFrom,
+    aliases: dict[str, str],
+    pkg_parts: Sequence[str] = (),
+) -> None:
+    base_mod = _resolve_import_from_module(node, pkg_parts)
+    if not base_mod:
         return
     for item in node.names:
         target = item.asname or item.name
         if item.name != "*" and target.isidentifier():
-            aliases[target] = f"{node.module}.{item.name}"
+            aliases[target] = f"{base_mod}.{item.name}"
 
 
-def _record_import_aliases(node: ast.AST, aliases: dict[str, str]) -> None:
+def _record_import_aliases(
+    node: ast.AST,
+    aliases: dict[str, str],
+    pkg_parts: Sequence[str] = (),
+) -> None:
     if isinstance(node, ast.Import):
         for item in node.names:
             if item.asname and item.asname.isidentifier():
                 aliases[item.asname] = item.name
         return
     if isinstance(node, ast.ImportFrom):
-        _record_import_from_aliases(node, aliases)
+        _record_import_from_aliases(node, aliases, pkg_parts)
 
 
 def _extract_symbol_rebinds(node: ast.AST) -> list[tuple[str, ast.expr]]:
@@ -285,10 +331,6 @@ def _extract_symbol_rebinds(node: ast.AST) -> list[tuple[str, ast.expr]]:
     return []
 
 
-def _is_utf8_scalar_str(val: str) -> bool:
-    return not any(0xD800 <= ord(ch) <= 0xDFFF for ch in val)
-
-
 def _is_trackable_resolved_symbol(resolved: str) -> bool:
     if not _is_utf8_scalar_str(resolved):
         return False
@@ -309,15 +351,14 @@ def _propagate_rebinds(
                 aliases[lhs] = resolved[:65_536]
 
 
-@jezz_callable
-def build_python_symbol_aliases(
-    nodes: Annotated[Sequence[ast.AST], Field(max_length=2_000_000)],
-) -> Mapping[IdentifierStr, BoundedText]:
-    """Resolve module imports, dynamic imports, getattr, and local rebinds to canonical names."""
+def _build_symbol_aliases_raw(
+    nodes: Sequence[ast.AST],
+    pkg_parts: Sequence[str] = (),
+) -> Mapping[str, str]:
     aliases: dict[str, str] = {}
     rebinds: list[tuple[str, ast.expr]] = []
     for node in nodes:
-        _record_import_aliases(node, aliases)
+        _record_import_aliases(node, aliases, pkg_parts)
         rebinds.extend(_extract_symbol_rebinds(node))
     _propagate_rebinds(rebinds, aliases)
     return MappingProxyType(
@@ -326,13 +367,29 @@ def build_python_symbol_aliases(
 
 
 @jezz_callable
+def build_python_symbol_aliases(
+    nodes: Annotated[Sequence[ast.AST], Field(max_length=2_000_000)],
+) -> Mapping[IdentifierStr, BoundedText]:
+    """Resolve module imports, dynamic imports, getattr, and local rebinds to canonical names."""
+    return _build_symbol_aliases_raw(nodes)
+
+
+@jezz_callable
 def resolve_aliased_dotted_name(
     expr: ast.expr,
-    aliases: Annotated[Mapping[IdentifierStr, BoundedText], Field(max_length=50_000)],
+    aliases: Annotated[Mapping[IdentifierStr, BoundedText], InstanceGuard(Mapping)],
 ) -> BoundedText:
     """Resolve ``expr`` into a canonical dotted symbol name using ``aliases``."""
     res = _resolve_expr_canonical(expr, aliases, remaining_depth=32)[:65_536]
     return res if _is_utf8_scalar_str(res) else ""
+
+
+@dataclass
+class _ConstBindingAccum:
+    str_vars: dict[str, str]
+    dict_vars: dict[str, dict[str, ast.expr]]
+    seq_vars: dict[str, tuple[ast.expr, ...]]
+    ambiguous: set[str]
 
 
 def _extract_dict_expr_entries(rhs: ast.expr) -> dict[str, ast.expr] | None:
@@ -347,70 +404,82 @@ def _extract_dict_expr_entries(rhs: ast.expr) -> dict[str, ast.expr] | None:
                 return None
             out[k_node.value] = v_node
         return out
-    if isinstance(rhs, ast.Call) and dotted_expr_name(rhs.func) == "dict" and not rhs.args:
+    if (
+        isinstance(rhs, ast.Call)
+        and _dotted_expr_bounded(rhs.func, remaining_depth=32) == "dict"
+        and not rhs.args
+    ):
         if any(kw.arg is None or not _is_utf8_scalar_str(kw.arg) for kw in rhs.keywords):
             return None
         return {kw.arg: kw.value for kw in rhs.keywords if kw.arg is not None}
     return None
 
 
-def _store_or_invalidate_str(
-    lhs: str,
-    val: str,
-    str_vars: dict[str, str],
-    ambiguous: set[str],
-) -> None:
-    if not _is_utf8_scalar_str(val):
-        str_vars.pop(lhs, None)
-        ambiguous.add(lhs)
-        return
-    if lhs in str_vars and str_vars[lhs] != val:
-        str_vars.pop(lhs, None)
-        ambiguous.add(lhs)
-        return
-    str_vars[lhs] = val[:4096]
+def _invalidate_const_var(lhs: str, acc: _ConstBindingAccum) -> None:
+    acc.str_vars.pop(lhs, None)
+    acc.dict_vars.pop(lhs, None)
+    acc.seq_vars.pop(lhs, None)
+    acc.ambiguous.add(lhs)
 
 
-def _record_const_binding(
-    lhs: str,
-    rhs: ast.expr,
-    str_vars: dict[str, str],
-    dict_vars: dict[str, dict[str, ast.expr]],
-    ambiguous: set[str],
-) -> None:
-    if lhs in ambiguous or not (1 <= len(lhs) <= 256):
+def _store_or_invalidate_str(lhs: str, val: str, acc: _ConstBindingAccum) -> None:
+    if not _is_utf8_scalar_str(val) or (lhs in acc.str_vars and acc.str_vars[lhs] != val):
+        _invalidate_const_var(lhs, acc)
+        return
+    acc.str_vars[lhs] = val[:4096]
+
+
+def _record_const_binding(lhs: str, rhs: ast.expr, acc: _ConstBindingAccum) -> None:
+    if lhs in acc.ambiguous or not (1 <= len(lhs) <= 256):
         return
     if isinstance(rhs, ast.Constant) and isinstance(rhs.value, str):
-        _store_or_invalidate_str(lhs, rhs.value, str_vars, ambiguous)
+        _store_or_invalidate_str(lhs, rhs.value, acc)
+        return
+    if isinstance(rhs, ast.List | ast.Tuple) and not any(
+        isinstance(e, ast.Starred) for e in rhs.elts
+    ):
+        if lhs in acc.seq_vars:
+            _invalidate_const_var(lhs, acc)
+            return
+        acc.seq_vars[lhs] = tuple(rhs.elts[:64])
         return
     d_entries = _extract_dict_expr_entries(rhs)
     if d_entries is not None:
-        if lhs in dict_vars:
-            dict_vars.pop(lhs, None)
-            ambiguous.add(lhs)
+        if lhs in acc.dict_vars:
+            _invalidate_const_var(lhs, acc)
             return
-        dict_vars[lhs] = d_entries
+        acc.dict_vars[lhs] = d_entries
         return
-    if lhs in str_vars or lhs in dict_vars:
-        str_vars.pop(lhs, None)
-        dict_vars.pop(lhs, None)
-        ambiguous.add(lhs)
+    if lhs in acc.str_vars or lhs in acc.dict_vars or lhs in acc.seq_vars:
+        _invalidate_const_var(lhs, acc)
 
 
-def _step_const_rebind(
-    lhs: str,
-    src_name: str,
-    str_vars: dict[str, str],
-    dict_vars: dict[str, dict[str, ast.expr]],
-    ambiguous: set[str],
-) -> None:
-    if lhs in ambiguous or not (1 <= len(lhs) <= 256):
+def _step_const_rebind(lhs: str, src_name: str, acc: _ConstBindingAccum) -> None:
+    if lhs in acc.ambiguous or not (1 <= len(lhs) <= 256):
         return
-    if src_name in str_vars and lhs not in str_vars:
-        str_vars[lhs] = str_vars[src_name]
+    if src_name in acc.str_vars and lhs not in acc.str_vars:
+        acc.str_vars[lhs] = acc.str_vars[src_name]
         return
-    if src_name in dict_vars and lhs not in dict_vars:
-        dict_vars[lhs] = dict_vars[src_name]
+    if src_name in acc.dict_vars and lhs not in acc.dict_vars:
+        acc.dict_vars[lhs] = acc.dict_vars[src_name]
+        return
+    if src_name in acc.seq_vars and lhs not in acc.seq_vars:
+        acc.seq_vars[lhs] = acc.seq_vars[src_name]
+
+
+def _collect_const_bindings_raw(nodes: Sequence[ast.AST]) -> _ConstBindingAccum:
+    acc = _ConstBindingAccum(str_vars={}, dict_vars={}, seq_vars={}, ambiguous=set())
+    rebinds: list[tuple[str, str]] = []
+    for node in nodes:
+        for lhs, rhs in _extract_symbol_rebinds(node):
+            if isinstance(rhs, ast.Name):
+                rebinds.append((lhs, rhs.id))
+            else:
+                _record_const_binding(lhs, rhs, acc)
+    for _ in range(3):
+        for lhs, src_name in rebinds:
+            _step_const_rebind(lhs, src_name, acc)
+    return acc
 
 
 @jezz_callable
@@ -418,20 +487,8 @@ def collect_python_const_bindings(
     nodes: Annotated[Sequence[ast.AST], Field(max_length=2_000_000)],
 ) -> tuple[Mapping[IdentifierStr, BoundedText], Mapping[IdentifierStr, Mapping[str, ast.expr]]]:
     """Collect unambiguous local string-literal and dict-literal bindings across ``nodes``."""
-    str_vars: dict[str, str] = {}
-    dict_vars: dict[str, dict[str, ast.expr]] = {}
-    ambiguous: set[str] = set()
-    rebinds: list[tuple[str, str]] = []
-    for node in nodes:
-        for lhs, rhs in _extract_symbol_rebinds(node):
-            if isinstance(rhs, ast.Name):
-                rebinds.append((lhs, rhs.id))
-            else:
-                _record_const_binding(lhs, rhs, str_vars, dict_vars, ambiguous)
-    for _ in range(3):
-        for lhs, src_name in rebinds:
-            _step_const_rebind(lhs, src_name, str_vars, dict_vars, ambiguous)
-    return MappingProxyType(str_vars), MappingProxyType(dict_vars)
+    acc = _collect_const_bindings_raw(nodes)
+    return MappingProxyType(acc.str_vars), MappingProxyType(acc.dict_vars)
 
 
 @jezz_callable
@@ -439,7 +496,7 @@ def iter_effective_call_keywords(
     call: Annotated[ast.Call, InstanceGuard(ast.Call)],
     dict_vars: Annotated[
         Mapping[IdentifierStr, Mapping[str, ast.expr]],
-        Field(max_length=50_000),
+        InstanceGuard(Mapping),
     ] = MappingProxyType({}),
 ) -> tuple[tuple[str, ast.expr | None], ...]:
     """Expand explicit keywords and static ``**{...}`` / ``**opts`` unpacks on ``call``."""
@@ -578,14 +635,15 @@ def is_abstract_or_overload(ctx: CallableContext) -> bool:
 def _collect_local_scope_nodes(root: ast.AST) -> tuple[ast.AST, ...]:
     nodes: list[ast.AST] = []
     stack: list[ast.AST] = list(ast.iter_child_nodes(root))
-    budget = LoopBudget(max_steps=_MAX_SCOPE_WALK)
-    while stack:
-        budget.tick()
+    for _ in range(_MAX_SCOPE_WALK):
+        if not stack:
+            return tuple(nodes)
         current = stack.pop()
         nodes.append(current)
-        if isinstance(current, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
-            continue
-        stack.extend(ast.iter_child_nodes(current))
+        if not isinstance(current, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            stack.extend(ast.iter_child_nodes(current))
+    if stack:
+        raise BudgetExceededError(f"Scope walk exceeded {_MAX_SCOPE_WALK} steps.")
     return tuple(nodes)
 
 
@@ -603,21 +661,24 @@ def iter_local_scope_nodes(root: ast.AST) -> Iterator[ast.AST]:
         stack.extend(ast.iter_child_nodes(current))
 
 
+def _extract_comment_tokens_fast(source: str) -> tuple[CommentToken, ...]:
+    if "#" not in source:
+        return ()
+    return tuple(
+        CommentToken.model_construct(
+            line=max(1, min(1_000_000, tok.start[0])),
+            column=max(0, min(100_000, tok.start[1])),
+            text=str(_scrub_lone_surrogates(tok.string))[:65_536],
+        )
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline)
+        if tok.type == tokenize.COMMENT
+    )
+
+
 @jezz_callable
 def extract_comment_tokens(source: SourceCodeText) -> tuple[CommentToken, ...]:
     """Extract all Python ``COMMENT`` tokens via ``tokenize`` without matching string literals."""
-    comments: list[CommentToken] = []
-    reader = io.StringIO(source).readline
-    for tok in tokenize.generate_tokens(reader):
-        if tok.type == tokenize.COMMENT:
-            comments.append(
-                CommentToken(
-                    line=tok.start[0],
-                    column=tok.start[1],
-                    text=tok.string,
-                )
-            )
-    return tuple(comments)
+    return _extract_comment_tokens_fast(source)
 
 
 class _UnitCollector(ast.NodeVisitor):
@@ -631,7 +692,12 @@ class _UnitCollector(ast.NodeVisitor):
 
     def visit(self, node: ast.AST) -> None:
         with self._budget:
-            super().visit(node)
+            if isinstance(node, ast.If | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
+                super().visit(node)
+                return
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.stmt | ast.ExceptHandler | ast.match_case):
+                    self.visit(child)
 
     def visit_If(self, node: ast.If) -> None:
         is_tc = _dotted_expr_bounded(node.test, remaining_depth=32) in {
@@ -689,20 +755,19 @@ class _UnitCollector(ast.NodeVisitor):
 def infer_is_test_file(file_path: IdentifierStr) -> bool:
     """Infer whether ``file_path`` belongs to a verification/test suite."""
     posix = PurePosixPath(file_path.replace("\\", "/"))
-    name = posix.name
+    nm = posix.name
     return (
         bool({"tests", "test"} & set(posix.parts))
-        or name.startswith("test_")
-        or name.endswith("_test.py")
-        or name == "conftest.py"
+        or nm.startswith("test_")
+        or nm.endswith("_test.py")
+        or nm == "conftest.py"
     )
 
 
 @jezz_callable
 def infer_module_name(file_path: IdentifierStr) -> BoundedText:
     """Derive a dotted Python module name from ``file_path`` (stripping member/``src/``)."""
-    posix = PurePosixPath(file_path.replace("\\", "/"))
-    parts = list(posix.parts)
+    parts = list(PurePosixPath(file_path.replace("\\", "/")).parts)
     if len(parts) >= 3 and parts[0] in _MEMBER_CONTAINERS:
         parts = parts[2:]
     if parts and parts[0] == "src":
@@ -722,18 +787,16 @@ def collect_split_subscript_pairs(
     if not split_names or isinstance(stmt, ast.If):
         return ()
     tracked = set(split_names)
-    pairs: list[tuple[str, int]] = []
-    for sub in ast.walk(stmt):
-        if (
-            isinstance(sub, ast.Subscript)
-            and isinstance(sub.value, ast.Name)
-            and sub.value.id in tracked
-            and isinstance(sub.slice, ast.Constant)
-            and isinstance(sub.slice.value, int)
-            and not isinstance(sub.slice.value, bool)
-        ):
-            pairs.append((sub.value.id, sub.slice.value))
-    return tuple(pairs)
+    return tuple(
+        (sub.value.id, sub.slice.value)
+        for sub in ast.walk(stmt)
+        if isinstance(sub, ast.Subscript)
+        and isinstance(sub.value, ast.Name)
+        and sub.value.id in tracked
+        and isinstance(sub.slice, ast.Constant)
+        and isinstance(sub.slice.value, int)
+        and not isinstance(sub.slice.value, bool)
+    )
 
 
 @jezz_callable
@@ -755,7 +818,7 @@ def match_optional_model_or_pair(
         and not rhs.keywords
     ):
         return None
-    return lhs.id, dotted_expr_name(rhs.func).rsplit(".", maxsplit=1)[-1]
+    return lhs.id, _dotted_expr_bounded(rhs.func, remaining_depth=32).rsplit(".", maxsplit=1)[-1]
 
 
 @jezz_callable
@@ -763,9 +826,12 @@ def extract_strip_receiver(
     call: Annotated[ast.Call, InstanceGuard(ast.Call)],
 ) -> ast.expr | None:
     """Return receiver of ``s.strip()`` / ``s.strip(None)``, or ``None`` if custom chars."""
-    if not isinstance(call.func, ast.Attribute) or call.func.attr != "strip" or call.keywords:
-        return None
-    if len(call.args) > 1:
+    if (
+        not isinstance(call.func, ast.Attribute)
+        or call.func.attr != "strip"
+        or call.keywords
+        or len(call.args) > 1
+    ):
         return None
     if len(call.args) == 1 and not (
         isinstance(call.args[0], ast.Constant) and call.args[0].value is None
@@ -782,32 +848,12 @@ def extract_re_literal_call(
     """Match ``re.match('pat', s)`` or ``re.fullmatch('pat', s)``."""
     if resolved_fn not in {"re.match", "re.fullmatch"} or call.keywords or len(call.args) != 2:
         return None
-    pat_arg = call.args[0]
-    if not (isinstance(pat_arg, ast.Constant) and isinstance(pat_arg.value, str)):
-        return None
-    return pat_arg.value, call.args[1], (resolved_fn == "re.fullmatch")
-
-
-@jezz_callable
-def iter_icontract_decorator_specs(
-    fn_node: Annotated[
-        ast.FunctionDef | ast.AsyncFunctionDef,
-        InstanceGuard((ast.FunctionDef, ast.AsyncFunctionDef)),
-    ],
-    sym_aliases: Annotated[Mapping[IdentifierStr, BoundedText], Field(max_length=50_000)],
-    dict_vars: Annotated[Mapping[IdentifierStr, Mapping[str, ast.expr]], Field(max_length=50_000)],
-) -> tuple[tuple[str, ast.Lambda | None], ...]:
-    """Yield ``('require'|'ensure'|'opaque', lambda_or_none)`` for icontract decorators."""
-    specs: list[tuple[str, ast.Lambda | None]] = []
-    for dec in fn_node.decorator_list:
-        target = dec.func if isinstance(dec, ast.Call) else dec
-        dname = resolve_aliased_dotted_name(target, sym_aliases)
-        if dname in {"icontract.snapshot", "snapshot", "icontract.invariant", "invariant"}:
-            specs.append(("opaque", None))
-        elif dname in {"icontract.require", "require", "icontract.ensure", "ensure"}:
-            kind = "require" if dname.endswith("require") else "ensure"
-            specs.append((kind, extract_icontract_cond_lambda(dec, dict_vars)))
-    return tuple(specs)
+    pat = call.args[0]
+    return (
+        (pat.value, call.args[1], resolved_fn == "re.fullmatch")
+        if (isinstance(pat, ast.Constant) and isinstance(pat.value, str))
+        else None
+    )
 
 
 @jezz_callable
@@ -891,6 +937,34 @@ def extract_open_suffix_slice(
     return None
 
 
+def _build_unit_bindings(
+    all_nodes: Sequence[ast.AST],
+    calls: Sequence[ast.Call],
+    mod_name: str,
+    file_path: str,
+) -> PythonUnitBindings:
+    is_init = file_path.replace("\\", "/").endswith("/__init__.py") or file_path == "__init__.py"
+    mod_parts = mod_name.split(".") if mod_name else []
+    pkg_parts = mod_parts if is_init else mod_parts[:-1]
+    sym_aliases = _build_symbol_aliases_raw(all_nodes, pkg_parts)
+    acc = _collect_const_bindings_raw(all_nodes)
+    call_callees = {
+        id(call): resolved
+        for call in calls
+        if (
+            resolved := _resolve_expr_canonical(call.func, sym_aliases, remaining_depth=32)[:65_536]
+        )
+        and _is_utf8_scalar_str(resolved)
+    }
+    return PythonUnitBindings(
+        sym_aliases=sym_aliases,
+        str_vars=MappingProxyType(acc.str_vars),
+        dict_vars=MappingProxyType(acc.dict_vars),
+        seq_vars=MappingProxyType(acc.seq_vars),
+        call_callees=MappingProxyType(call_callees),
+    )
+
+
 @jezz_callable
 def parse_source_unit(
     file_path: IdentifierStr,
@@ -904,15 +978,18 @@ def parse_source_unit(
     collector = _UnitCollector()
     collector.visit(tree)
     all_nodes = tuple(ast.walk(tree))
+    calls = tuple(n for n in all_nodes if isinstance(n, ast.Call))
+    eff_mod = module_name or infer_module_name(file_path)
     return SourceUnit(
         file_path=file_path,
-        module_name=module_name or infer_module_name(file_path),
+        module_name=eff_mod,
         source=source,
         tree=tree,
-        comments=extract_comment_tokens(source),
+        comments=_extract_comment_tokens_fast(source),
         is_test_file=infer_is_test_file(file_path) if is_test_file is None else is_test_file,
         callables=tuple(collector.callables),
         classes=tuple(collector.classes),
         all_nodes=all_nodes,
-        calls=tuple(n for n in all_nodes if isinstance(n, ast.Call)),
+        calls=calls,
+        bindings=_build_unit_bindings(all_nodes, calls, eff_mod, file_path),
     )

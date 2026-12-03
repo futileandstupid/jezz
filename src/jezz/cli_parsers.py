@@ -173,6 +173,13 @@ def _register_benchmark_subparser(
         help="Disable symmetric compiler/test verify tool in Stage 4 SDD Control arm.",
     )
     p_bmk.add_argument(
+        "--sdd-require-verify",
+        dest="sdd_require_verify",
+        action="store_true",
+        default=False,
+        help="Require Stage 4 SDD Control arm to call verify_workspace_draft at least once.",
+    )
+    p_bmk.add_argument(
         "--write-artifacts-dir",
         dest="write_artifacts_dir",
         default=None,

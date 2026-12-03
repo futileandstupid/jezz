@@ -167,18 +167,13 @@ def _iter_absolute_import_roots(nodes: Sequence[ast.AST]) -> list[tuple[str, int
     return roots
 
 
-@jezz_callable
-def check_vrf_003(
-    unit: GuardedSourceUnit,
-    *,
-    runtime_roots: AbstractSet[IdentifierStr],
-    dev_roots: AbstractSet[IdentifierStr],
-    workspace_roots: AbstractSet[IdentifierStr],
+def _scan_unit_vrf_003(
+    unit: SourceUnit,
+    prod_allowed: AbstractSet[str],
+    test_allowed: AbstractSet[str],
+    dev_roots: AbstractSet[str],
 ) -> list[RawDiscrepancy]:
-    """Inspect ``unit`` for JBC-VRF-003 (epistemic import & declared dependency grounding)."""
-    base_allowed = sys.stdlib_module_names | set(workspace_roots) | set(runtime_roots)
-    allowed = base_allowed | set(dev_roots) if unit.is_test_file else base_allowed
-
+    allowed = test_allowed if unit.is_test_file else prod_allowed
     discrepancies: list[RawDiscrepancy] = []
     for root_pkg, line, col in _iter_absolute_import_roots(unit.all_nodes):
         if root_pkg in allowed:
@@ -205,6 +200,38 @@ def check_vrf_003(
             )
         )
     return discrepancies
+
+
+@jezz_callable
+def check_vrf_003(
+    unit: GuardedSourceUnit,
+    *,
+    runtime_roots: AbstractSet[IdentifierStr],
+    dev_roots: AbstractSet[IdentifierStr],
+    workspace_roots: AbstractSet[IdentifierStr],
+) -> list[RawDiscrepancy]:
+    """Inspect ``unit`` for JBC-VRF-003 (epistemic import & declared dependency grounding)."""
+    prod_allowed = sys.stdlib_module_names | set(workspace_roots) | set(runtime_roots)
+    test_allowed = prod_allowed | set(dev_roots)
+    return _scan_unit_vrf_003(unit, prod_allowed, test_allowed, dev_roots)
+
+
+@jezz_callable
+def check_vrf_003_batch(
+    units: Sequence[GuardedSourceUnit],
+    *,
+    runtime_roots: AbstractSet[IdentifierStr],
+    dev_roots: AbstractSet[IdentifierStr],
+    workspace_roots: AbstractSet[IdentifierStr],
+) -> list[RawDiscrepancy]:
+    """Inspect a batch of Python ``units`` for JBC-VRF-003 with precomputed root sets."""
+    prod_allowed = sys.stdlib_module_names | set(workspace_roots) | set(runtime_roots)
+    test_allowed = prod_allowed | set(dev_roots)
+    return [
+        item
+        for unit in units
+        for item in _scan_unit_vrf_003(unit, prod_allowed, test_allowed, dev_roots)
+    ]
 
 
 @jezz_callable

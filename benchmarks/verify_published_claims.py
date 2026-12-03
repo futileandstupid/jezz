@@ -36,6 +36,8 @@ _DEFAULT_METRICS_FILE: Final[Path] = ContainedPath.from_parts(
 _RESULTS_DIR_NAME: Final[str] = "results"
 _PYTHON_DATASET_PREFIX: Final[str] = "jezz_track4_sdd_vs_pce"
 _WAVE_21C_STEM_PREFIX: Final[str] = "wave_21c_"
+_WAVE_21D_STEM_PREFIX: Final[str] = "wave_21d_"
+_WAVE_21E_STEM_PREFIX: Final[str] = "wave_21e_"
 _TRANSCRIPT_FILE_NAME: Final[str] = "transcript.json"
 _WORKSPACE_SUBDIR_NAME: Final[str] = "workspace"
 _SHA256_HEX_LEN: Final[int] = 64
@@ -122,6 +124,18 @@ class PublishedMetricsBundle(BaseModel):
         Field(max_length=16),
     ] = ()
     wave_21c_artifacts_dir: BoundedText = ""
+    wave_21d_raw_files: Annotated[
+        tuple[IdentifierStr, ...],
+        WIRE_TUPLE_VALIDATOR,
+        Field(max_length=16),
+    ] = ()
+    wave_21d_artifacts_dir: BoundedText = ""
+    wave_21e_raw_files: Annotated[
+        tuple[IdentifierStr, ...],
+        WIRE_TUPLE_VALIDATOR,
+        Field(max_length=16),
+    ] = ()
+    wave_21e_artifacts_dir: BoundedText = ""
     wave_21a_polyglot_ab: Annotated[
         tuple[PolyglotWaveCell, ...],
         WIRE_TUPLE_VALIDATOR,
@@ -135,7 +149,7 @@ class PublishedMetricsBundle(BaseModel):
     ]
     headline_claims: Annotated[
         dict[IdentifierStr, FiniteFloat],
-        Field(min_length=1, max_length=256),
+        Field(min_length=1, max_length=512),
     ]
 
 
@@ -159,12 +173,16 @@ class ClaimVerificationReport(BaseModel):
     verdicts: Annotated[
         tuple[ClaimCheckVerdict, ...],
         WIRE_TUPLE_VALIDATOR,
-        Field(max_length=256),
+        Field(max_length=512),
     ]
     billed_accounting_consistent: bool
     raw_wave_21b_consistent: bool = True
     raw_wave_21c_consistent: bool = True
+    raw_wave_21d_consistent: bool = True
+    raw_wave_21e_consistent: bool = True
     wave_21c_transcripts_verified: NonNegativeInt = 0
+    wave_21d_transcripts_verified: NonNegativeInt = 0
+    wave_21e_transcripts_verified: NonNegativeInt = 0
     audit_errata: BoundedText = ""
 
     @property
@@ -174,6 +192,8 @@ class ClaimVerificationReport(BaseModel):
             self.billed_accounting_consistent
             and self.raw_wave_21b_consistent
             and self.raw_wave_21c_consistent
+            and self.raw_wave_21d_consistent
+            and self.raw_wave_21e_consistent
             and all(v.passed for v in self.verdicts)
         )
 
@@ -187,6 +207,10 @@ class ClaimVerificationReport(BaseModel):
             f"- **Raw Wave 21B Outcome/Summary Integrity:** `{self.raw_wave_21b_consistent}`",
             f"- **Raw Wave 21C Outcome & SHA-256 Transcript Integrity:** "
             f"`{self.raw_wave_21c_consistent}` (`{self.wave_21c_transcripts_verified}` bundles)",
+            f"- **Raw Wave 21D Outcome & SHA-256 Transcript Integrity:** "
+            f"`{self.raw_wave_21d_consistent}` (`{self.wave_21d_transcripts_verified}` bundles)",
+            f"- **Raw Wave 21E Outcome & SHA-256 Transcript Integrity:** "
+            f"`{self.raw_wave_21e_consistent}` (`{self.wave_21e_transcripts_verified}` bundles)",
         ]
         if self.audit_errata:
             lines.append(f"- **Audit Qualification:** {self.audit_errata}")
@@ -311,10 +335,11 @@ def _verify_single_outcome_bundle(lang_art_root: Path, outcome: ArmRunOutcome) -
     return digest == outcome.transcript_sha256
 
 
-def _audit_wave_21c_bundles(
+def _audit_wave_bundles(
     rel_files: Sequence[str],
     artifacts_rel_dir: str,
     anchor_dir: Path,
+    stem_prefix: str,
 ) -> tuple[int, bool]:
     if not rel_files or not artifacts_rel_dir.strip():
         return 0, True
@@ -322,7 +347,7 @@ def _audit_wave_21c_bundles(
     verified = 0
     budget = LoopBudget(max_steps=1024)
     for rel in rel_files:
-        lang_slug = Path(rel).stem.removeprefix(_WAVE_21C_STEM_PREFIX)
+        lang_slug = Path(rel).stem.removeprefix(stem_prefix)
         lang_root = ContainedPath.from_parts(art_base, lang_slug).resolved_path
         matrix = ProviderMatrixComparison.model_validate_json(
             read_bounded_text(ContainedPath.from_parts(anchor_dir, rel))
@@ -408,8 +433,20 @@ def _compute_comparison_slice_claims(
             sum(1 for o in ctrl_outs if o.oracle_verdict.mypy_strict_passed) / n_all
         )
         * _PERCENT_SCALE,
+        f"{prefix}_sdd_src_typecheck_pass_pct": (
+            sum(1 for o in ctrl_outs if o.oracle_verdict.src_typecheck_passed) / n_all
+        )
+        * _PERCENT_SCALE,
         f"{prefix}_pce_mypy_pass_pct": (
             sum(1 for o in treat_outs if o.oracle_verdict.mypy_strict_passed) / n_all
+        )
+        * _PERCENT_SCALE,
+        f"{prefix}_pce_src_typecheck_pass_pct": (
+            sum(1 for o in treat_outs if o.oracle_verdict.src_typecheck_passed) / n_all
+        )
+        * _PERCENT_SCALE,
+        f"{prefix}_sdd_verify_tool_invoked_pct": (
+            sum(1 for o in ctrl_outs if o.tool_calls > 0) / n_all
         )
         * _PERCENT_SCALE,
         f"{prefix}_sdd_self_tests_pass_pct": (
@@ -513,13 +550,36 @@ def verify_published_bundle(
     w21c_comps, raw_21c_ok = _load_and_audit_raw_comparisons(
         bundle.wave_21c_raw_files, raw_anchor_dir
     )
-    verified_bundles, bundles_ok = _audit_wave_21c_bundles(
-        bundle.wave_21c_raw_files, bundle.wave_21c_artifacts_dir, raw_anchor_dir
+    w21d_comps, raw_21d_ok = _load_and_audit_raw_comparisons(
+        bundle.wave_21d_raw_files, raw_anchor_dir
+    )
+    w21e_comps, raw_21e_ok = _load_and_audit_raw_comparisons(
+        bundle.wave_21e_raw_files, raw_anchor_dir
+    )
+    verified_21c, bundles_21c_ok = _audit_wave_bundles(
+        bundle.wave_21c_raw_files,
+        bundle.wave_21c_artifacts_dir,
+        raw_anchor_dir,
+        _WAVE_21C_STEM_PREFIX,
+    )
+    verified_21d, bundles_21d_ok = _audit_wave_bundles(
+        bundle.wave_21d_raw_files,
+        bundle.wave_21d_artifacts_dir,
+        raw_anchor_dir,
+        _WAVE_21D_STEM_PREFIX,
+    )
+    verified_21e, bundles_21e_ok = _audit_wave_bundles(
+        bundle.wave_21e_raw_files,
+        bundle.wave_21e_artifacts_dir,
+        raw_anchor_dir,
+        _WAVE_21E_STEM_PREFIX,
     )
     recomputed = {
         **_compute_polyglot_claims(bundle.wave_21a_polyglot_ab),
         **_compute_wave_raw_claims("wave_21b", w21b_comps),
         **_compute_wave_raw_claims("wave_21c", w21c_comps),
+        **_compute_wave_raw_claims("wave_21d", w21d_comps),
+        **_compute_wave_raw_claims("wave_21e", w21e_comps),
         "wave_4d_sdd_violation_delta_pct": _pct_delta(
             w4.wave_4d_sdd_violations, w4.wave_4b_sdd_violations
         ),
@@ -540,8 +600,12 @@ def verify_published_bundle(
         verdicts=verdicts,
         billed_accounting_consistent=_verify_billed_input_formula(bundle.wave_21a_polyglot_ab),
         raw_wave_21b_consistent=(raw_21b_ok and keys_ok),
-        raw_wave_21c_consistent=(raw_21c_ok and bundles_ok and keys_ok),
-        wave_21c_transcripts_verified=verified_bundles,
+        raw_wave_21c_consistent=(raw_21c_ok and bundles_21c_ok and keys_ok),
+        raw_wave_21d_consistent=(raw_21d_ok and bundles_21d_ok and keys_ok),
+        raw_wave_21e_consistent=(raw_21e_ok and bundles_21e_ok and keys_ok),
+        wave_21c_transcripts_verified=verified_21c,
+        wave_21d_transcripts_verified=verified_21d,
+        wave_21e_transcripts_verified=verified_21e,
         audit_errata=bundle.audit_errata,
     )
 

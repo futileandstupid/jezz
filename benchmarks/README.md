@@ -9,8 +9,9 @@ Every empirical table reported in [`docs/whitepaper.md`](../docs/whitepaper.md) 
 Requires zero API keys and zero network calls once dependencies are synced:
 
 ```bash
-# 1. Verify all 146 published claims (favorable & unfavorable cost deltas across Waves 21B & 21C)
-#    plus all 144 Wave 21C workspace & transcript.json SHA-256 digests:
+# 1. Verify all 229 published claims (favorable & unfavorable cost deltas, split src/ vs. src/+tests/
+#    typecheck rates, and SDD tool-invocation attribution across Waves 21B, 21C, & 21D)
+#    plus all 288 Wave 21C + Wave 21D workspace & transcript.json SHA-256 digests:
 uv run python benchmarks/verify_published_claims.py
 
 # 2. Verify jezz's own repository against all 30 static JBC Edition 1.3 provisions (or add --final for all 32)
@@ -25,32 +26,33 @@ uv run jezz prove templates/rust --require-deductive
 uv run jezz prove templates/go --require-deductive
 uv run jezz prove . --symbol extract_secret_scheme --symbol compute_cache_hit_ratio --require-deductive
 
-# 4. Verify polyglot starter templates, reproducibility suite, and post-v0.7.0 audit regressions
-uv run pytest tests/test_track28_polyglot_templates.py tests/test_track29_repro_and_examples.py tests/test_post_v070_audit_findings.py
+# 4. Verify polyglot starter templates, reproducibility suite, and external audit regressions
+uv run pytest tests/test_track28_polyglot_templates.py tests/test_track29_repro_and_examples.py tests/test_post_v070_audit_findings.py tests/test_third_review_remediation.py
 ```
 
-### Committed Machine-Emitted `Wave 21C` (`N = 144`) & `Wave 21B` (`N = 48`) Artifacts
-- **`Wave 21C` Multi-Trial Tool-Parity Artifacts (`144` Builds = `3` Trials $\times$ `12` Cases $\times$ `2` Gemini 4 Suites $\times$ `2` Arms, `--seed 20261202`):** [`results/wave_21c_{python,typescript,rust,go}.json`](results/) and [`results/wave_21c_artifacts/{python,typescript,rust,go}/`](results/wave_21c_artifacts/) contain every per-trial `ArmRunOutcome`, generated `workspace/` snapshot, and host-scrubbed multi-turn LLM `transcript.json` (`144` bundles verified by SHA-256 in [`verify_published_claims.py`](verify_published_claims.py)). Stage 4 `SDD` Control was equipped with `verify_workspace_draft(patches)` (compiler/strict typecheck + self-test runner, `0` `JBC` rules).
-- **`Wave 21B` Invariant-Parity Artifacts (`48` Claude 5.5 Builds):** [`results/wave_21b_{python,typescript,rust,go}.json`](results/) contain the `48` single-trial records across `claude_sonnet` and `claude_tiered`.
-- **Complete Cost & Neutral-vs-Statutory Accounting:** [`verify_published_claims.py`](verify_published_claims.py) audits **all** cost metrics side-by-side (`Wave 21B`: `+81.0%` gross input, **`+29.5%` overall billed input**, **`+100.9%` `claude_sonnet` billed input**, **`-9.3%` `claude_tiered` billed input**, `-41.1%`/`-57.7%` output tokens, `-49.6%`/`-61.7%` latency; `Wave 21C`: `+58.5%` gross input, **`+52.0%` overall billed input**, **`+68.2%` `gemini_hydrogen` billed input**, **`+32.9%` `gemini_tiered` billed input**, `-13.2%`/`-19.2%` output tokens, `-29.8%`/`-36.6%` latency) while reporting methodology-neutral correctness separately from `JBC` v1.3 conformance.
+### Committed Machine-Emitted `Wave 21D` (`N = 144`), `Wave 21C` (`N = 144`), & Archived `Wave 21B` (`N = 48`) Artifacts
+- **`Wave 21D` Multi-Trial Forced-Verification Artifacts (`144` Builds = `3` Trials $\times$ `12` Cases $\times$ `2` Gemini 4 Suites $\times$ `2` Arms, `--seed 20261202 --sdd-require-verify`):** [`results/wave_21d_{python,typescript,rust,go}.json`](results/) and [`results/wave_21d_artifacts/{python,typescript,rust,go}/`](results/wave_21d_artifacts/) contain every per-trial `ArmRunOutcome`, generated `workspace/` snapshot, and host-scrubbed multi-turn LLM `transcript.json` (`144` bundles verified by SHA-256 in [`verify_published_claims.py`](verify_published_claims.py)). Requiring Stage 4 `SDD` Control to call `verify_workspace_draft` inverted Gemini 4 costs in favor of `PCE` across all four axes (**`-19.1%` gross input**, **`-24.6%` overall / `-36.6%` tiered / `-12.5%` uniform billed input**, **`-49.0%` output tokens**, **`-44.7%` / `-50.3%` latency**), while `jezz` `PCE` certified **`72/72` (`100.0% ± 0.0%`)** across all 4 languages and both suites vs. `18/72` (`25.0%`, `466` violations / `40` `LIFE_SAFETY`) for `SDD`.
+- **`Wave 21C` Multi-Trial Optional-Verification Artifacts (`144` Builds, `--seed 20261202`):** [`results/wave_21c_{python,typescript,rust,go}.json`](results/) and [`results/wave_21c_artifacts/{python,typescript,rust,go}/`](results/wave_21c_artifacts/) (`144` SHA-256 bundles). Stage 4 `SDD` Control was equipped with optional `verify_workspace_draft(patches)` (invoked voluntarily on `31/72` = `43.1%` of 4-lang runs and `10/36` = `27.8%` of Python runs). SDD passed `src/`-only typechecking on `72/72` (`100.0%`) and held-out oracles on `71/72` (`98.6%`), incurred `7` Python `tests/` `mypy --strict` errors on skipped runs, and achieved `18/72` (`25.0%`, `470` violations / `16` `LIFE_SAFETY`) `JBC` occupancy vs. `71/72` (`98.6%`) for `PCE` (`+52.0%` overall / `+32.9%` tiered `PCE` billed input when `56.9%` of SDD runs skipped verification).
+- **Archived `Wave 21B` Single-Trial Open-Loop Artifacts (`48` Claude 5.5 Builds):** [`results/wave_21b_{python,typescript,rust,go}.json`](results/) contain `48` single-trial summary records across `claude_sonnet` and `claude_tiered` (`1` run/cell, open-loop Stage 4 SDD without `verify_workspace_draft`, no persisted transcripts).
+- **Complete Cost & Neutral-vs-Statutory Accounting:** [`verify_published_claims.py`](verify_published_claims.py) audits **all `229` claims** and **`288` SHA-256 transcript bundles** side-by-side (`Wave 21D` forced-verify: `-24.6%` overall / `-36.6%` tiered billed input; `Wave 21C` optional-verify: `+52.0%` overall / `+32.9%` tiered billed input; `Wave 21B`: `+29.5%` overall / `-9.3%` tiered / `+100.9%` uniform billed input) while reporting methodology-neutral endpoints (`src/` vs. `src/+tests/` typecheck, self-tests, held-out oracles) separately from `JBC` v1.3 occupancy.
 
 ---
 
 ## Level 1 — External Open-Source Brownfield Corpus Reproduction (`$0` LLM Cost / Git Network Only)
 
-[`brownfield_corpus.lock.json`](brownfield_corpus.lock.json) pins exact Git repository URLs and immutable 40-character commit SHAs for **all `12` external open-source repositories** audited across Tracks 2, 8, and 11 (`20,040` units / **`8,266,391` LOC** / `16,190` `LIFE_SAFETY` findings under `JBC` v1.3, cleanly separating the `11` non-monorepo repositories totaling **`896,661` LOC** in `--tier full` from the `7,369,730`-LOC `kirodotdev/KiroCrew` monorepo in `--tier monorepo`):
+[`brownfield_corpus.lock.json`](brownfield_corpus.lock.json) pins exact Git repository URLs and immutable 40-character commit SHAs for **all `12` external open-source repositories** audited across Tracks 2, 8, and 11 (`20,040` units / **`8,266,391` LOC** / `16,205` `LIFE_SAFETY` findings under `JBC` v1.3, cleanly separating the `11` non-monorepo repositories totaling **`896,661` LOC** in `--tier full` from the `7,369,730`-LOC `kirodotdev/KiroCrew` monorepo in `--tier monorepo`):
 
 ```bash
-# 1. Smoke tier (~3s, 2 Go repos): go-chi/chi + spf13/cobra (126 units / 30,104 LOC)
+# 1. Smoke tier (~2s, 2 Go repos): go-chi/chi + spf13/cobra (126 units / 30,104 LOC)
 uv run python benchmarks/reproduce_brownfield.py --tier smoke --strict-metrics
 
-# 2. Core polyglot tier (~35s, 6 Go/Rust/TS repos): 1,110 units / 301,177 LOC
+# 2. Core polyglot tier (~12s, 6 Go/Rust/TS repos): 1,110 units / 301,177 LOC
 uv run python benchmarks/reproduce_brownfield.py --tier core --strict-metrics
 
-# 3. Full non-monorepo tier (~90s, 11 repos across all 4 languages): 5,188 units / 896,661 LOC
+# 3. Full non-monorepo tier (~45s post-clone, 11 repos across all 4 languages): 5,188 units / 896,661 LOC
 uv run python benchmarks/reproduce_brownfield.py --tier full --strict-metrics
 
-# 4. Monorepo tier (~9 min, all 12 repos including kirodotdev/KiroCrew @ 09927e1324): 20,040 units / 8,266,391 LOC
+# 4. Monorepo tier (~7 min post-clone, all 12 repos including kirodotdev/KiroCrew @ 09927e1324 in ~382s): 20,040 units / 8,266,391 LOC
 uv run python benchmarks/reproduce_brownfield.py --tier monorepo --strict-metrics
 ```
 
