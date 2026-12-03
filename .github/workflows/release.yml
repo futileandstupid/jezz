@@ -59,10 +59,24 @@ jobs:
         run: |
           uv run jezz inspect . --final --gate-timeout 300
           uv run jezz prove .
-          uv run jezz prove . --symbol clamp_solver_timeout_ms --require-deductive
-          uv run jezz prove . --symbol compute_cache_hit_ratio --require-deductive
-          uv run jezz prove . --symbol compute_effective_billed_input_tokens --require-deductive
-          uv run jezz prove . --symbol compute_input_cost_savings_ratio --require-deductive
+          uv run jezz prove . --require-deductive \
+            --symbol normalize_agy_usage \
+            --symbol parse_antigravity_model_id \
+            --symbol compute_cache_hit_ratio \
+            --symbol compute_effective_billed_input_tokens \
+            --symbol compute_input_cost_savings_ratio \
+            --symbol resolve_gate_timeout_sec \
+            --symbol PceRuntimeBudget.request_limit_for \
+            --symbol explain_transition \
+            --symbol resolve_compartment_limits \
+            --symbol resolve_complexity_limits \
+            --symbol validate_git_ref \
+            --symbol clamp_solver_timeout_ms \
+            --symbol extract_secret_scheme \
+            --symbol parse_env_uri \
+            --symbol parse_keychain_uri \
+            --symbol parse_op_uri \
+            --symbol parse_pass_uri
           for tpl in python typescript rust go; do
             uv run jezz prove "templates/$tpl" --require-deductive
           done

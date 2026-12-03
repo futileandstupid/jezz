@@ -3,6 +3,8 @@
 import ast
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Final
 
 from jezz.codes.ast_utils import (
@@ -12,12 +14,27 @@ from jezz.codes.ast_utils import (
     SourceSpan,
     SourceUnit,
     build_python_symbol_aliases,
+    collect_python_const_bindings,
     dotted_expr_name,
     is_enum_class,
     is_pydantic_model_class,
+    iter_effective_call_keywords,
     resolve_aliased_dotted_name,
 )
+from jezz.codes.rules_vrf import check_obs_001, check_obs_002, check_obs_003
 from jezz.guards import jezz_callable
+
+__all__ = [
+    "check_obs_001",
+    "check_obs_002",
+    "check_obs_003",
+    "check_sec_001",
+    "check_sec_002",
+    "check_sec_003",
+    "check_sec_004",
+    "check_sec_005",
+    "check_sec_006",
+]
 
 _BANNED_EXEC_CALLS: Final[frozenset[str]] = frozenset(
     {
@@ -35,9 +52,10 @@ _SQL_SINK_METHODS: Final[frozenset[str]] = frozenset(
     {"execute", "executemany", "executescript", "raw"}
 )
 _SAFE_YAML_LOADERS: Final[frozenset[str]] = frozenset({"SafeLoader", "CSafeLoader"})
-_SHELL_BINARIES: Final[frozenset[str]] = frozenset(
-    {"sh", "/bin/sh", "bash", "/bin/bash", "zsh", "/bin/zsh", "dash", "/bin/dash"}
+_SHELL_BASENAMES: Final[frozenset[str]] = frozenset(
+    {"sh", "bash", "zsh", "dash", "ksh", "cmd", "cmd.exe", "powershell", "pwsh"}
 )
+_SHELL_EXEC_FLAGS: Final[frozenset[str]] = frozenset({"-c", "-lc", "/c", "/C", "-Command"})
 _SAFE_ANCHOR_TYPES: Final[frozenset[str]] = frozenset(
     {"Path", "PurePath", "PurePosixPath", "ContainedPath", "HttpUrl", "AnyHttpUrl"}
 )
@@ -86,25 +104,6 @@ _HARDCODED_FS_PATH_RE: Final[re.Pattern[str]] = re.compile(
     r"~/|"
     r"[A-Za-z]:[\\/]"
     r")"
-)
-_DEBUG_TRAP_CALLS: Final[frozenset[str]] = frozenset(
-    {"breakpoint", "pdb.set_trace", "ipdb.set_trace", "bdb.set_trace"}
-)
-_MUTABLE_DEFAULT_CALLS: Final[frozenset[str]] = frozenset(
-    {"list", "dict", "set", "bytearray", "deque", "collections.deque"}
-)
-_GLOBAL_PRNG_CALLS: Final[frozenset[str]] = frozenset(
-    {
-        "random.random",
-        "random.randint",
-        "random.randrange",
-        "random.choice",
-        "random.choices",
-        "random.shuffle",
-        "random.sample",
-        "random.uniform",
-        "random.gauss",
-    }
 )
 
 
@@ -157,63 +156,89 @@ def _extract_assign_pair(stmt: ast.AST) -> tuple[str, ast.expr | None]:
     return "", None
 
 
-def _step_sec_001_pair(
-    lhs: str,
-    rhs: ast.expr,
-    sql_vars: set[str],
-    true_vars: set[str],
-) -> None:
-    if _is_dynamic_sql_query(rhs) or (isinstance(rhs, ast.Name) and rhs.id in sql_vars):
-        sql_vars.add(lhs)
-    if (isinstance(rhs, ast.Constant) and rhs.value is True) or (
-        isinstance(rhs, ast.Name) and rhs.id in true_vars
-    ):
-        true_vars.add(lhs)
+@dataclass(frozen=True)
+class _Sec001Context:
+    sql_vars: frozenset[str]
+    falsy_vars: frozenset[str]
+    sym_aliases: Mapping[str, str]
+    str_vars: Mapping[str, str]
+    dict_vars: Mapping[str, Mapping[str, ast.expr]]
 
 
-def _collect_sec_001_aliases(nodes: Sequence[ast.AST]) -> tuple[frozenset[str], frozenset[str]]:
+def _collect_falsy_vars(pairs: Sequence[tuple[str, ast.expr]]) -> frozenset[str]:
+    falsy_vars: set[str] = set()
+    non_falsy: set[str] = set()
+    for lhs, rhs in pairs:
+        if (
+            isinstance(rhs, ast.Constant)
+            and rhs.value in (False, 0, "", None)
+            and rhs.value is not True
+            and lhs not in non_falsy
+        ):
+            falsy_vars.add(lhs)
+            continue
+        falsy_vars.discard(lhs)
+        non_falsy.add(lhs)
+    return frozenset(falsy_vars)
+
+
+def _collect_sql_vars(pairs: Sequence[tuple[str, ast.expr]]) -> frozenset[str]:
     sql_vars: set[str] = set()
-    true_vars: set[str] = set()
+    for _ in range(4):
+        for lhs, rhs in pairs:
+            if _is_dynamic_sql_query(rhs) or (isinstance(rhs, ast.Name) and rhs.id in sql_vars):
+                sql_vars.add(lhs)
+    return frozenset(sql_vars)
+
+
+def _collect_sql_and_falsy_vars(nodes: Sequence[ast.AST]) -> tuple[frozenset[str], frozenset[str]]:
     pairs = [
         (lhs, rhs)
         for n in nodes
         if (rhs := (p := _extract_assign_pair(n))[1]) is not None and (lhs := p[0])
     ]
-    for _ in range(4):
-        for lhs, rhs in pairs:
-            _step_sec_001_pair(lhs, rhs, sql_vars, true_vars)
-    return frozenset(sql_vars), frozenset(true_vars)
+    return _collect_sql_vars(pairs), _collect_falsy_vars(pairs)
+
+
+def _resolve_py_str_elt(node: ast.expr, str_vars: Mapping[str, str]) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return str_vars.get(node.id) if isinstance(node, ast.Name) else None
+
+
+def _is_falsy_shell_expr(expr: ast.expr, falsy_vars: frozenset[str]) -> bool:
+    if isinstance(expr, ast.Constant):
+        return expr.value in (False, 0, "", None) and expr.value is not True
+    return isinstance(expr, ast.Name) and expr.id in falsy_vars
 
 
 def _is_subprocess_shell_hazard(
     call: ast.Call,
-    true_vars: frozenset[str],
+    ctx: _Sec001Context,
     is_test: bool,
 ) -> bool:
-    for kw in call.keywords:
-        if kw.arg == "shell" and (
-            (isinstance(kw.value, ast.Constant) and kw.value.value is True)
-            or (isinstance(kw.value, ast.Name) and kw.value.id in true_vars)
-        ):
+    for k, v in iter_effective_call_keywords(call, ctx.dict_vars):
+        if k == "**" and not is_test:
+            return True
+        if k == "shell" and v is not None and not _is_falsy_shell_expr(v, ctx.falsy_vars):
             return True
     if is_test or not call.args or not isinstance(call.args[0], ast.List | ast.Tuple):
         return False
     elts = call.args[0].elts
     if len(elts) < 3:
         return False
-    bin_ok = isinstance(elts[0], ast.Constant) and elts[0].value in _SHELL_BINARIES
-    flag_ok = isinstance(elts[1], ast.Constant) and elts[1].value == "-c"
-    return bin_ok and flag_ok and not isinstance(elts[2], ast.Constant)
+    bin_s = _resolve_py_str_elt(elts[0], ctx.str_vars)
+    flag_s = _resolve_py_str_elt(elts[1], ctx.str_vars)
+    bin_ok = bin_s is not None and PurePosixPath(bin_s).name in _SHELL_BASENAMES
+    return bin_ok and (flag_s in _SHELL_EXEC_FLAGS) and not isinstance(elts[2], ast.Constant)
 
 
 def _inspect_sec_001_call(
     unit: SourceUnit,
     call: ast.Call,
-    sql_vars: frozenset[str],
-    true_vars: frozenset[str],
-    sym_aliases: Mapping[str, str],
+    ctx: _Sec001Context,
 ) -> RawDiscrepancy | None:
-    callee = resolve_aliased_dotted_name(call.func, sym_aliases)
+    callee = resolve_aliased_dotted_name(call.func, ctx.sym_aliases)
     if callee in _BANNED_EXEC_CALLS:
         return _node_hit(
             "JBC-SEC-001",
@@ -223,11 +248,14 @@ def _inspect_sec_001_call(
             "Use safe typed parsers (tomllib/Pydantic) or arg-list subprocesses.",
         )
     if callee == "yaml.load":
-        has_safe = any(
-            kw.arg == "Loader"
-            and resolve_aliased_dotted_name(kw.value, sym_aliases).rsplit(".", maxsplit=1)[-1]
+        eff_kws = iter_effective_call_keywords(call, ctx.dict_vars)
+        has_opaque = any(k == "**" for k, _ in eff_kws)
+        has_safe = not has_opaque and any(
+            k == "Loader"
+            and v is not None
+            and resolve_aliased_dotted_name(v, ctx.sym_aliases).rsplit(".", maxsplit=1)[-1]
             in _SAFE_YAML_LOADERS
-            for kw in call.keywords
+            for k, v in eff_kws
         )
         if not has_safe:
             return _node_hit(
@@ -238,7 +266,7 @@ def _inspect_sec_001_call(
                 "Use yaml.safe_load() or pass Loader=yaml.SafeLoader.",
             )
     if callee.startswith("subprocess.") and _is_subprocess_shell_hazard(
-        call, true_vars, unit.is_test_file
+        call, ctx, unit.is_test_file
     ):
         return _node_hit(
             "JBC-SEC-001",
@@ -253,7 +281,7 @@ def _inspect_sec_001_call(
         and call.args
         and (
             _is_dynamic_sql_query(call.args[0])
-            or (isinstance(call.args[0], ast.Name) and call.args[0].id in sql_vars)
+            or (isinstance(call.args[0], ast.Name) and call.args[0].id in ctx.sql_vars)
         )
     ):
         return _node_hit(
@@ -269,11 +297,18 @@ def _inspect_sec_001_call(
 @jezz_callable
 def check_sec_001(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
     """Inspect ``unit`` for JBC-SEC-001 (injection immunity & eval/deserialization ban)."""
-    sql_vars, true_vars = _collect_sec_001_aliases(unit.all_nodes)
-    sym_aliases = build_python_symbol_aliases(unit.all_nodes)
+    sql_vars, falsy_vars = _collect_sql_and_falsy_vars(unit.all_nodes)
+    str_vars, dict_vars = collect_python_const_bindings(unit.all_nodes)
+    ctx = _Sec001Context(
+        sql_vars=sql_vars,
+        falsy_vars=falsy_vars,
+        sym_aliases=build_python_symbol_aliases(unit.all_nodes),
+        str_vars=str_vars,
+        dict_vars=dict_vars,
+    )
     discrepancies: list[RawDiscrepancy] = []
     for node in unit.calls:
-        finding = _inspect_sec_001_call(unit, node, sql_vars, true_vars, sym_aliases)
+        finding = _inspect_sec_001_call(unit, node, ctx)
         if finding is not None:
             discrepancies.append(finding)
     return discrepancies
@@ -870,122 +905,6 @@ def check_sec_006(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
                         "Calculate paths dynamically from Path(__file__).resolve(), "
                         "importlib.resources, tmp_path/tempfile, or ContainedPath.from_parts()."
                     ),
-                )
-            )
-    return discrepancies
-
-
-@jezz_callable
-def check_obs_001(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
-    """Inspect ``unit`` for JBC-OBS-001 (structured telemetry & debug trap ban)."""
-    discrepancies: list[RawDiscrepancy] = []
-    for node in unit.calls:
-        callee = _dotted_expr(node.func)
-        if callee in _DEBUG_TRAP_CALLS:
-            discrepancies.append(
-                _node_hit(
-                    "JBC-OBS-001",
-                    unit,
-                    node,
-                    f"Interactive debugger trap '{callee}()' left in source.",
-                    "Remove debugger trap before certification.",
-                )
-            )
-        if not unit.is_test_file and callee == "print":
-            discrepancies.append(
-                _node_hit(
-                    "JBC-OBS-001",
-                    unit,
-                    node,
-                    "Unstructured print() call in production module.",
-                    "Emit structured log records via logging or typed return models.",
-                )
-            )
-    return discrepancies
-
-
-def _is_mutable_default_expr(expr: ast.expr | None) -> bool:
-    if expr is None:
-        return False
-    if isinstance(expr, ast.List | ast.Dict | ast.Set):
-        return True
-    return isinstance(expr, ast.Call) and _dotted_expr(expr.func) in _MUTABLE_DEFAULT_CALLS
-
-
-@jezz_callable
-def check_obs_002(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
-    """Inspect ``unit`` for JBC-OBS-002 (no mutable default args & no global statement)."""
-    discrepancies: list[RawDiscrepancy] = []
-    for ctx in unit.callables:
-        defaults: list[ast.expr | None] = [
-            *ctx.node.args.defaults,
-            *ctx.node.args.kw_defaults,
-        ]
-        for default_expr in defaults:
-            if default_expr is not None and _is_mutable_default_expr(default_expr):
-                discrepancies.append(
-                    _node_hit(
-                        "JBC-OBS-002",
-                        unit,
-                        default_expr,
-                        f"Callable '{ctx.qualname}' uses a mutable default argument.",
-                        "Default to None or an immutable tuple/frozenset.",
-                        symbol=ctx.qualname,
-                    )
-                )
-    for node in unit.all_nodes:
-        if isinstance(node, ast.Global):
-            names_preview = ", ".join(node.names[:8])
-            discrepancies.append(
-                _node_hit(
-                    "JBC-OBS-002",
-                    unit,
-                    node,
-                    f"'global {names_preview}' mutates module-level state.",
-                    "Thread explicit state parameters or return immutable values.",
-                )
-            )
-    return discrepancies
-
-
-def _is_os_environ_mutation(node: ast.AST) -> bool:
-    if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store | ast.Del):
-        return _dotted_expr(node.value) in {"os.environ", "environ"}
-    if isinstance(node, ast.Call):
-        callee = _dotted_expr(node.func)
-        if callee == "os.putenv":
-            return True
-        if callee.startswith(("os.environ.", "environ.")):
-            method = callee.rsplit(".", maxsplit=1)[-1]
-            return method in {"pop", "popitem", "clear", "update", "setdefault"}
-    return False
-
-
-@jezz_callable
-def check_obs_003(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
-    """Inspect ``unit`` for JBC-OBS-003 (controlled nondeterminism & env isolation)."""
-    discrepancies: list[RawDiscrepancy] = []
-    for node in unit.all_nodes:
-        if isinstance(node, ast.Call):
-            callee = _dotted_expr(node.func)
-            if callee in _GLOBAL_PRNG_CALLS:
-                discrepancies.append(
-                    _node_hit(
-                        "JBC-OBS-003",
-                        unit,
-                        node,
-                        f"Unseeded global PRNG call '{callee}()' compromises determinism.",
-                        "Inject an explicit random.Random(seed) instance or use secrets.",
-                    )
-                )
-        if not unit.is_test_file and _is_os_environ_mutation(node):
-            discrepancies.append(
-                _node_hit(
-                    "JBC-OBS-003",
-                    unit,
-                    node,
-                    "Direct mutation of process-global os.environ in production code.",
-                    "Pass explicit configuration objects instead of mutating os.environ.",
                 )
             )
     return discrepancies

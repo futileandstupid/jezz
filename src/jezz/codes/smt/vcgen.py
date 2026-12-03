@@ -53,7 +53,7 @@ from jezz.codes.smt.vcgen_py import (
     parse_contract_directive_expr,
 )
 from jezz.codes.smt.vcgen_py_ext import extract_comment_directives
-from jezz.guards import IdentifierStr, LoopBudget, jezz_callable
+from jezz.guards import BoundedText, LoopBudget, jezz_callable
 
 _MAX_CST_DEPTH: Final[int] = 64
 _MAX_STMT_BUDGET: Final[int] = 512
@@ -655,6 +655,15 @@ def _select_poly_body_lowering(
     return _lower_cst_block(body_node, dict(param_sorts), ctx, remaining_depth=_MAX_CST_DEPTH)
 
 
+_RAW_ASSERT_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:^|[^A-Za-z0-9_.])(?:debug_assert!|assert!|console\.assert|assert)\s*\("
+)
+
+
+def _body_has_raw_assert(body_node: ts.Node | None) -> bool:
+    return body_node is not None and _RAW_ASSERT_RE.search(node_text(body_node)) is not None
+
+
 def _build_poly_callable_obligation(
     unit: PolyglotUnit,
     fn: PolyglotCallable,
@@ -673,8 +682,11 @@ def _build_poly_callable_obligation(
     body_stmts, assert_cnt, opaque_reason = _select_poly_body_lowering(
         unit.language, body_node, param_only, unmodeled, op_pre
     )
+    has_raw_assert = _body_has_raw_assert(body_node)
+    if has_raw_assert and body_stmts is None:
+        op_post = True
     has_ret_bound = ret_spec is not None and ret_spec.has_explicit_bound
-    if not (has_dirs or assert_cnt > 0 or has_ret_bound):
+    if not (has_dirs or assert_cnt > 0 or has_raw_assert or has_ret_bound):
         return None
 
     ret_posts = list(build_bound_exprs("result", ret_spec)) if ret_spec is not None else []
@@ -804,13 +816,18 @@ def extract_unit_obligations(unit: InspectedUnit) -> tuple[ContractObligation, .
 def extract_workspace_obligations(
     units: Annotated[Sequence[InspectedUnit], Field(max_length=100_000)],
     *,
-    symbol_filter: IdentifierStr | None = None,
+    symbol_filter: BoundedText | None = None,
 ) -> tuple[ContractObligation, ...]:
     """Extract sorted ``ContractObligation`` items across all production ``units``."""
+    wanted = (
+        {part.strip() for part in symbol_filter.split(",") if part.strip()}
+        if symbol_filter is not None
+        else None
+    )
     collected: list[ContractObligation] = []
     for unit in sorted(units, key=lambda item: item.file_path):
         for ob in extract_unit_obligations(unit):
-            if symbol_filter is not None and symbol_filter not in {ob.symbol, ob.obligation_id}:
+            if wanted is not None and not (wanted & {ob.symbol, ob.obligation_id}):
                 continue
             collected.append(ob)
     collected.sort(key=lambda item: item.obligation_id)
@@ -821,7 +838,7 @@ def extract_workspace_obligations(
 def prove_workspace_contracts(
     units: Annotated[Sequence[InspectedUnit], Field(max_length=100_000)],
     *,
-    symbol_filter: IdentifierStr | None = None,
+    symbol_filter: BoundedText | None = None,
     timeout_ms: BoundedSolverTimeoutMs = 500,
     clock: Callable[[], float] = time.perf_counter,
 ) -> SmtProofReport:

@@ -3,7 +3,7 @@
 import ast
 import dataclasses
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Annotated, Final
 
@@ -14,11 +14,27 @@ from jezz.codes.ast_utils import (
     CommentToken,
     GuardedSourceUnit,
     SourceUnit,
+    build_python_symbol_aliases,
+    collect_python_const_bindings,
+    collect_split_subscript_pairs,
     dotted_expr_name,
+    extract_isinstance_bool_var,
+    extract_open_suffix_slice,
+    extract_re_literal_call,
+    extract_round_call_args,
+    extract_simple_fstring_parts,
+    extract_strip_receiver,
+    extract_uf_call_arg_ids,
+    has_strict_call_breaker,
+    iter_icontract_decorator_specs,
+    match_optional_model_or_pair,
+    resolve_aliased_dotted_name,
 )
 from jezz.codes.polyglot_ir import SupportedLanguage
 from jezz.codes.smt.ir import (
     ContractObligation,
+    PureHelperSpec,
+    SmtAssert,
     SmtAssign,
     SmtAssume,
     SmtBinary,
@@ -37,17 +53,16 @@ from jezz.codes.smt.ir import (
     SmtSort,
     SmtStmt,
     SmtStrSlice,
+    SmtStrStrip,
     SmtUnary,
     SmtUnaryOp,
     SmtVar,
     SplitListBinding,
     SymbolicVar,
-    build_ascii_strip_eq_expr,
     build_bound_exprs,
     build_char_split_stmts,
     build_maxsplit1_stmts,
-    fold_guarded_helper_stmts,
-    fold_straight_line_stmts,
+    build_pure_helper_spec,
     infer_smt_expr_sort,
     subst_smt_vars,
     to_bool_smt_expr,
@@ -80,14 +95,7 @@ from jezz.guards import BoundedText, IdentifierStr, LoopBudget, jezz_callable
 _MAX_AST_DEPTH: Final[int] = 64
 _MAX_STMT_STEPS: Final[int] = 512
 
-
-@dataclass(frozen=True)
-class _PureHelperSpec:
-    params: tuple[str, ...]
-    defaults: Mapping[str, SmtExpr]
-    body_expr: SmtExpr
-    guard_expr: SmtExpr = field(default_factory=lambda: SmtConstBool(value=True))
-    is_total: bool = True
+type _PureHelperSpec = PureHelperSpec
 
 
 @dataclass(frozen=True)
@@ -103,7 +111,9 @@ class _PyExprEnv:
     split_lists: Mapping[str, SplitListBinding] = MappingProxyType({})
     models: Mapping[str, ModelClassSpec] = MappingProxyType({})
     total_fn_sorts: Mapping[str, SmtSort] = MappingProxyType({})
+    sym_aliases: Mapping[str, str] = MappingProxyType({})
     allow_uf_calls: bool = False
+    strict_int_guard: bool = False
     extra_vars: dict[str, SymbolicVar] | None = None
 
 
@@ -156,15 +166,12 @@ def _build_module_smt_context(unit: SourceUnit) -> ModuleSmtContext:
     return mod_ctx
 
 
-def _lower_isinstance_bool(call: ast.Call, var_sorts: Mapping[str, SmtSort]) -> SmtExpr | None:
-    if len(call.args) != 2 or not isinstance(call.args[0], ast.Name):
-        return None
-    if dotted_expr_name(call.args[1]) != "bool":
-        return None
-    sort = var_sorts.get(call.args[0].id)
-    return (
-        SmtConstBool(value=False) if sort in {SmtSort.INT, SmtSort.REAL, SmtSort.STRING} else None
-    )
+def _lower_isinstance_bool(call: ast.Call, env: _PyExprEnv) -> SmtExpr | None:
+    var_id = extract_isinstance_bool_var(call)
+    sort = env.var_sorts.get(var_id) if var_id else None
+    if sort in {SmtSort.REAL, SmtSort.STRING}:
+        return SmtConstBool(value=False)
+    return SmtConstBool(value=False) if (sort == SmtSort.INT and env.strict_int_guard) else None
 
 
 def _lower_minmax_call(
@@ -181,15 +188,11 @@ def _lower_minmax_call(
 
 
 def _lower_round_call(call: ast.Call, env: _PyExprEnv, max_depth: int) -> SmtExpr | None:
-    if call.keywords or len(call.args) not in {1, 2}:
+    hit = extract_round_call_args(call)
+    if hit is None:
         return None
-    ndigits: int | float | None = (
-        0 if len(call.args) == 1 else extract_numeric_literal(call.args[1])
-    )
-    if not (isinstance(ndigits, int) and 0 <= ndigits <= 12):
-        return None
-    operand = _lower_py_ast_expr(call.args[0], env, max_depth=max_depth - 1)
-    return SmtRound(operand=operand, ndigits=ndigits) if operand is not None else None
+    operand = _lower_py_ast_expr(hit[0], env, max_depth=max_depth - 1)
+    return SmtRound(operand=operand, ndigits=hit[1]) if operand is not None else None
 
 
 def _bind_helper_call_args(
@@ -224,51 +227,12 @@ def _lower_helper_call(
     return subst_smt_vars(spec.body_expr, bindings, remaining_depth=min(96, max_depth))
 
 
-def _lower_str_method_1arg(attr: str, recv: SmtExpr, arg: SmtExpr) -> SmtExpr | None:
-    if attr == "startswith":
-        return SmtBinary(op=SmtBinaryOp.STR_PREFIX, left=recv, right=arg)
-    if attr == "endswith":
-        return SmtBinary(op=SmtBinaryOp.STR_SUFFIX, left=recv, right=arg)
-    if attr == "removeprefix":
-        return SmtIte(
-            cond=SmtBinary(op=SmtBinaryOp.STR_PREFIX, left=recv, right=arg),
-            then_expr=SmtStrSlice(operand=recv, start=SmtLen(operand=arg)),
-            else_expr=recv,
-        )
-    return None
-
-
-def _lower_attr_method_call(call: ast.Call, env: _PyExprEnv, max_depth: int) -> SmtExpr | None:
-    if not isinstance(call.func, ast.Attribute) or call.keywords:
-        return None
-    recv_dotted = dotted_expr_name(call.func.value)
-    if call.func.attr == "match" and len(call.args) == 1 and recv_dotted in env.regex_constants:
-        op = _lower_py_ast_expr(call.args[0], env, max_depth=max_depth - 1)
-        return (
-            SmtRegexMatch(operand=op, pattern=env.regex_constants[recv_dotted])
-            if op is not None
-            else None
-        )
-    if call.func.attr == "get" and len(call.args) == 2 and recv_dotted in env.dict_lookups:
-        fb = _lower_py_ast_expr(call.args[1], env, max_depth=max_depth - 1)
-        has_e, val_e = env.dict_lookups[recv_dotted]
-        return SmtIte(cond=has_e, then_expr=val_e, else_expr=fb) if fb is not None else None
-    if len(call.args) != 1:
-        return None
-    recv = _lower_py_ast_expr(call.func.value, env, max_depth=max_depth - 1)
-    arg = _lower_py_ast_expr(call.args[0], env, max_depth=max_depth - 1)
-    return _lower_str_method_1arg(call.func.attr, recv, arg) if (recv and arg) else None
-
-
 def _lower_uf_congruence_call(fn_name: str, call: ast.Call, env: _PyExprEnv) -> SmtExpr | None:
     ret_sort = env.total_fn_sorts.get(fn_name)
-    if not env.allow_uf_calls or ret_sort is None or call.keywords or not call.args:
+    known = frozenset(env.var_sorts)
+    arg_ids = extract_uf_call_arg_ids(call, known) if env.allow_uf_calls else None
+    if ret_sort is None or arg_ids is None:
         return None
-    arg_ids: list[str] = []
-    for arg in call.args:
-        if not isinstance(arg, ast.Name) or arg.id not in env.var_sorts:
-            return None
-        arg_ids.append(arg.id)
     uf_name = f"__uf_{fn_name}__{'__'.join(arg_ids)}"[:200]
     if env.extra_vars is not None:
         env.extra_vars[uf_name] = SymbolicVar(name=uf_name, sort=ret_sort)
@@ -288,12 +252,115 @@ def _lower_unary_builtin(
     return SmtLen(operand=arg) if fn_name == "len" else SmtUnary(op=SmtUnaryOp.ABS, operand=arg)
 
 
+def _lower_prefix_suffix_arg(
+    op: SmtBinaryOp, recv: SmtExpr, arg_node: ast.expr, env: _PyExprEnv, max_depth: int
+) -> SmtExpr | None:
+    elts = arg_node.elts if (isinstance(arg_node, ast.Tuple) and arg_node.elts) else (arg_node,)
+    clauses: list[SmtExpr] = []
+    for elt in elts:
+        sub = _lower_py_ast_expr(elt, env, max_depth=max_depth - 1)
+        if sub is None or infer_smt_expr_sort(sub) != SmtSort.STRING:
+            return None
+        clauses.append(SmtBinary(op=op, left=recv, right=sub))
+    acc = clauses[0]
+    for nxt in clauses[1:]:
+        acc = SmtBinary(op=SmtBinaryOp.OR, left=acc, right=nxt)
+    return acc
+
+
+def _lower_str_method_1arg(
+    attr: str, recv: SmtExpr, arg_node: ast.expr, env: _PyExprEnv, max_depth: int
+) -> SmtExpr | None:
+    if attr in {"startswith", "endswith"}:
+        op = SmtBinaryOp.STR_PREFIX if attr == "startswith" else SmtBinaryOp.STR_SUFFIX
+        return _lower_prefix_suffix_arg(op, recv, arg_node, env, max_depth)
+    if attr == "removeprefix":
+        arg = _lower_py_ast_expr(arg_node, env, max_depth=max_depth - 1)
+        if arg is None or infer_smt_expr_sort(arg) != SmtSort.STRING:
+            return None
+        return SmtIte(
+            cond=SmtBinary(op=SmtBinaryOp.STR_PREFIX, left=recv, right=arg),
+            then_expr=SmtStrSlice(operand=recv, start=SmtLen(operand=arg)),
+            else_expr=recv,
+        )
+    return None
+
+
+def _lower_strip_method(call: ast.Call, env: _PyExprEnv, max_depth: int) -> SmtExpr | None:
+    recv_ast = extract_strip_receiver(call)
+    recv = _lower_py_ast_expr(recv_ast, env, max_depth=max_depth - 1) if recv_ast else None
+    return (
+        SmtStrStrip(operand=recv)
+        if (recv is not None and infer_smt_expr_sort(recv) == SmtSort.STRING)
+        else None
+    )
+
+
+def _lower_attr_method_call(call: ast.Call, env: _PyExprEnv, max_depth: int) -> SmtExpr | None:
+    if not isinstance(call.func, ast.Attribute) or call.keywords:
+        return None
+    attr = call.func.attr
+    if attr == "strip":
+        return _lower_strip_method(call, env, max_depth)
+    recv_dotted = dotted_expr_name(call.func.value)
+    if (
+        attr in {"match", "fullmatch"}
+        and len(call.args) == 1
+        and recv_dotted in env.regex_constants
+    ):
+        op = _lower_py_ast_expr(call.args[0], env, max_depth=max_depth - 1)
+        pat = env.regex_constants[recv_dotted]
+        return (
+            SmtRegexMatch(operand=op, pattern=pat, fullmatch=(attr == "fullmatch")) if op else None
+        )
+    if attr == "get" and len(call.args) == 2 and recv_dotted in env.dict_lookups:
+        fb = _lower_py_ast_expr(call.args[1], env, max_depth=max_depth - 1)
+        has_e, val_e = env.dict_lookups[recv_dotted]
+        return SmtIte(cond=has_e, then_expr=val_e, else_expr=fb) if fb is not None else None
+    if len(call.args) != 1:
+        return None
+    recv = _lower_py_ast_expr(call.func.value, env, max_depth=max_depth - 1)
+    if recv is None or infer_smt_expr_sort(recv) != SmtSort.STRING:
+        return None
+    return _lower_str_method_1arg(attr, recv, call.args[0], env, max_depth)
+
+
+def _lower_re_module_call(
+    resolved_fn: str, call: ast.Call, env: _PyExprEnv, max_depth: int
+) -> SmtExpr | None:
+    hit = extract_re_literal_call(resolved_fn, call)
+    if hit is None:
+        return None
+    pat, subj_ast, is_full = hit
+    op = _lower_py_ast_expr(subj_ast, env, max_depth=max_depth - 1)
+    return SmtRegexMatch(operand=op, pattern=pat, fullmatch=is_full) if op is not None else None
+
+
+def _collect_split_bounds_asserts(
+    stmt: ast.stmt, split_lists: Mapping[str, SplitListBinding]
+) -> tuple[SmtStmt, ...]:
+    return tuple(
+        SmtAssert(
+            cond=SmtBinary(
+                op=SmtBinaryOp.GT,
+                left=SmtVar(name=split_lists[var_id].len_var, sort=SmtSort.INT),
+                right=SmtConstInt(value=idx),
+            )
+        )
+        for var_id, idx in collect_split_subscript_pairs(stmt, tuple(split_lists))
+    )
+
+
 def _lower_builtin_call(call: ast.Call, env: _PyExprEnv, max_depth: int) -> SmtExpr | None:
     if max_depth <= 0:
         return None
     fn_name = dotted_expr_name(call.func)
-    if fn_name == "isinstance":
-        return _lower_isinstance_bool(call, env.var_sorts)
+    resolved_fn = resolve_aliased_dotted_name(call.func, env.sym_aliases)
+    if resolved_fn in {"isinstance", "builtins.isinstance"}:
+        return _lower_isinstance_bool(call, env)
+    re_res = _lower_re_module_call(resolved_fn, call, env, max_depth)
+    if re_res is not None:
+        return re_res
     if fn_name in {"len", "abs", "bool"} and len(call.args) == 1 and not call.keywords:
         return _lower_unary_builtin(fn_name, call.args[0], env, max_depth - 1)
     if fn_name == "any":
@@ -310,18 +377,6 @@ def _lower_builtin_call(call: ast.Call, env: _PyExprEnv, max_depth: int) -> SmtE
         return inlined
     attr_res = _lower_attr_method_call(call, env, max_depth - 1)
     return attr_res if attr_res is not None else _lower_uf_congruence_call(fn_name, call, env)
-
-
-def _is_strip_call_of(target: ast.expr, candidate: ast.expr) -> bool:
-    if not (
-        isinstance(candidate, ast.Call)
-        and not candidate.args
-        and not candidate.keywords
-        and isinstance(candidate.func, ast.Attribute)
-        and candidate.func.attr == "strip"
-    ):
-        return False
-    return ast.dump(target) == ast.dump(candidate.func.value)
 
 
 def _lower_in_compare(
@@ -362,13 +417,6 @@ def _lower_single_compare_step(
         if opt_e is None:
             return None
         return SmtUnary(op=SmtUnaryOp.NOT, operand=opt_e) if isinstance(op_node, ast.Is) else opt_e
-    if isinstance(op_node, ast.Eq | ast.NotEq) and _is_strip_call_of(left_ast, right_ast):
-        op_low = _lower_py_ast_expr(left_ast, env, max_depth=max_depth - 1)
-        return (
-            build_ascii_strip_eq_expr(op_low, negate=isinstance(op_node, ast.NotEq))
-            if op_low is not None
-            else None
-        )
     if isinstance(op_node, ast.In | ast.NotIn):
         return _lower_in_compare(
             left_ast, right_ast, isinstance(op_node, ast.NotIn), env, max_depth
@@ -467,23 +515,20 @@ def _lower_py_ifexp(node: ast.IfExp, env: _PyExprEnv, max_depth: int) -> SmtExpr
 
 
 def _lower_py_fstring(node: ast.JoinedStr, env: _PyExprEnv, max_depth: int) -> SmtExpr | None:
-    if not node.values:
+    raw_parts = extract_simple_fstring_parts(node)
+    if raw_parts is None:
+        return None
+    if not raw_parts:
         return SmtConstStr(value="")
     parts: list[SmtExpr] = []
-    for part in node.values:
-        if isinstance(part, ast.Constant) and isinstance(part.value, str):
-            parts.append(SmtConstStr(value=part.value[:65_536]))
+    for item in raw_parts:
+        if isinstance(item, str):
+            parts.append(SmtConstStr(value=item))
             continue
-        if (
-            isinstance(part, ast.FormattedValue)
-            and part.format_spec is None
-            and part.conversion < 0
-        ):
-            sub = _lower_py_ast_expr(part.value, env, max_depth=max_depth - 1)
-            if sub is not None and infer_smt_expr_sort(sub) == SmtSort.STRING:
-                parts.append(sub)
-                continue
-        return None
+        sub = _lower_py_ast_expr(item, env, max_depth=max_depth - 1)
+        if sub is None or infer_smt_expr_sort(sub) != SmtSort.STRING:
+            return None
+        parts.append(sub)
     acc = parts[0]
     for nxt in parts[1:]:
         acc = SmtBinary(op=SmtBinaryOp.STR_CONCAT, left=acc, right=nxt)
@@ -499,15 +544,11 @@ def _lower_py_subscript(node: ast.Subscript, env: _PyExprEnv, max_depth: int) ->
             if isinstance(idx, int) and 0 <= idx < len(items)
             else None
         )
-    if not (
-        isinstance(node.slice, ast.Slice)
-        and node.slice.lower is not None
-        and node.slice.upper is None
-        and node.slice.step is None
-    ):
+    slice_pair = extract_open_suffix_slice(node)
+    if slice_pair is None:
         return None
-    seq = _lower_py_ast_expr(node.value, env, max_depth=max_depth - 1)
-    low = _lower_py_ast_expr(node.slice.lower, env, max_depth=max_depth - 1)
+    seq = _lower_py_ast_expr(slice_pair[0], env, max_depth=max_depth - 1)
+    low = _lower_py_ast_expr(slice_pair[1], env, max_depth=max_depth - 1)
     if seq is None or low is None:
         return None
     if infer_smt_expr_sort(seq) != SmtSort.STRING or infer_smt_expr_sort(low) != SmtSort.INT:
@@ -577,15 +618,13 @@ def _env_for_block(base_env: _PyExprEnv, state: _PyBlockState) -> _PyExprEnv:
 
 
 def _clone_block_state(state: _PyBlockState) -> _PyBlockState:
-    return _PyBlockState(
+    return dataclasses.replace(
+        state,
         local_sorts=dict(state.local_sorts),
         field_exprs=dict(state.field_exprs),
         opt_exprs=dict(state.opt_exprs),
         split_lists=dict(state.split_lists),
         model_var_types=dict(state.model_var_types),
-        extra_vars=state.extra_vars,
-        loop=state.loop,
-        step_counter=state.step_counter,
     )
 
 
@@ -664,28 +703,17 @@ def _try_lower_split_assign(
 def _try_alias_optional_model_or(
     target_name: str, rhs_ast: ast.expr, state: _PyBlockState, models: Mapping[str, ModelClassSpec]
 ) -> bool:
-    if not (
-        isinstance(rhs_ast, ast.BoolOp)
-        and isinstance(rhs_ast.op, ast.Or)
-        and len(rhs_ast.values) == 2
-    ):
+    pair = match_optional_model_or_pair(rhs_ast)
+    if pair is None:
         return False
-    lhs, rhs = rhs_ast.values
-    if not (
-        isinstance(lhs, ast.Name)
-        and isinstance(rhs, ast.Call)
-        and not rhs.args
-        and not rhs.keywords
-    ):
-        return False
-    cls_name = dotted_expr_name(rhs.func).rsplit(".", maxsplit=1)[-1]
+    lhs_id, cls_name = pair
     mspec = models.get(cls_name)
-    if mspec is None or state.model_var_types.get(lhs.id) != cls_name:
+    if mspec is None or state.model_var_types.get(lhs_id) != cls_name:
         return False
     if not all(f.optional and f.default_expr is None for f in mspec.fields.values()):
         return False
     for fname in mspec.fields:
-        src_k, dst_k = f"{lhs.id}.{fname}", f"{target_name}.{fname}"
+        src_k, dst_k = f"{lhs_id}.{fname}", f"{target_name}.{fname}"
         if src_k in state.field_exprs:
             state.field_exprs[dst_k] = state.field_exprs[src_k]
         if src_k in state.opt_exprs:
@@ -747,9 +775,13 @@ def _lower_py_single_stmt(
         return split_stmts, ""
     assign_pair = extract_assign_name_val(stmt)
     if assign_pair is not None:
-        return _lower_py_assign_stmt(assign_pair[0], assign_pair[1], state, cur_env, max_depth)
+        guards = _collect_split_bounds_asserts(stmt, state.split_lists)
+        asg, err = _lower_py_assign_stmt(assign_pair[0], assign_pair[1], state, cur_env, max_depth)
+        return ((*guards, *asg), "") if asg is not None else (None, err)
     if isinstance(stmt, ast.Return):
-        return _lower_py_return_stmt(stmt, cur_env, max_depth)
+        guards = _collect_split_bounds_asserts(stmt, state.split_lists)
+        ret, err = _lower_py_return_stmt(stmt, cur_env, max_depth)
+        return ((*guards, *ret), "") if ret is not None else (None, err)
     if isinstance(stmt, ast.If):
         return _lower_py_if_stmt(stmt, state, base_env, max_depth - 1)
     return None, f"Statement '{type(stmt).__name__}' is outside decidable pure fragment."
@@ -791,23 +823,20 @@ def _record_contract_expr(acc: _ContractAcc, expr: SmtExpr | None, *, is_req: bo
 
 
 def _extract_icontract_decorators(
-    fn_node: ast.FunctionDef | ast.AsyncFunctionDef, pre_env: _PyExprEnv, post_env: _PyExprEnv
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    pre_env: _PyExprEnv,
+    post_env: _PyExprEnv,
+    sym_aliases: Mapping[str, str],
+    dict_vars: Mapping[str, Mapping[str, ast.expr]],
 ) -> _ContractAcc:
     acc = _ContractAcc(pres=[], posts=[])
-    for dec in fn_node.decorator_list:
-        if not isinstance(dec, ast.Call) or not dec.args:
-            continue
-        dname = dotted_expr_name(dec.func)
-        if dname not in {"icontract.require", "require", "icontract.ensure", "ensure"}:
-            continue
+    for kind, lam in iter_icontract_decorator_specs(fn_node, sym_aliases, dict_vars):
         acc.has_contract = True
-        is_req = dname.endswith("require")
-        first = dec.args[0]
-        expr = (
-            _lower_py_ast_expr(first.body, pre_env if is_req else post_env)
-            if isinstance(first, ast.Lambda)
-            else None
-        )
+        if kind == "opaque":
+            acc.opaque_post = True
+            continue
+        is_req = kind == "require"
+        expr = _lower_py_ast_expr(lam.body, pre_env if is_req else post_env) if lam else None
         _record_contract_expr(acc, expr, is_req=is_req)
     return acc
 
@@ -866,23 +895,13 @@ def _maybe_register_pure_helper(
         return
     def_env = dataclasses.replace(base_env, var_sorts={})
     defaults = extract_fn_defaults(ctx.node, lambda n: _lower_py_ast_expr(n, def_env))
-    if defaults is None:
-        return
-    folded = fold_straight_line_stmts(body_stmts)
-    if folded is not None:
-        helpers[ctx.node.name] = _PureHelperSpec(
-            params=tuple(params.var_sorts), defaults=defaults, body_expr=folded, is_total=True
-        )
-        return
-    guarded = fold_guarded_helper_stmts(body_stmts)
-    if guarded is not None:
-        helpers[ctx.node.name] = _PureHelperSpec(
-            params=tuple(params.var_sorts),
-            defaults=defaults,
-            body_expr=guarded[1],
-            guard_expr=guarded[0],
-            is_total=False,
-        )
+    spec = (
+        build_pure_helper_spec(tuple(params.var_sorts), defaults, body_stmts)
+        if defaults is not None
+        else None
+    )
+    if spec is not None:
+        helpers[ctx.node.name] = spec
 
 
 def _build_py_callable_obligation(
@@ -890,6 +909,8 @@ def _build_py_callable_obligation(
     ctx: CallableContext,
     mod_ctx: ModuleSmtContext,
     helpers: dict[str, _PureHelperSpec],
+    sym_aliases: Mapping[str, str],
+    dict_vars: Mapping[str, Mapping[str, ast.expr]],
 ) -> ContractObligation | None:
     fn = ctx.node
     params = collect_py_callable_params(ctx, mod_ctx)
@@ -905,7 +926,9 @@ def _build_py_callable_obligation(
         dict_lookups=dict(params.dict_lookups),
         models=mod_ctx.models,
         total_fn_sorts=mod_ctx.total_fn_sorts,
+        sym_aliases=sym_aliases,
         allow_uf_calls=True,
+        strict_int_guard=has_strict_call_breaker(fn, sym_aliases),
         extra_vars=extra_vars,
     )
     body_stmts, opaque_reason = _select_py_body_lowering(fn, base_env, params, extra_vars)
@@ -917,7 +940,7 @@ def _build_py_callable_obligation(
         base_env, var_sorts=params.var_sorts, field_exprs=params.field_exprs, allow_uf_calls=True
     )
     pre_env = dataclasses.replace(post_env, allow_uf_calls=False)
-    acc = _extract_icontract_decorators(fn, pre_env, post_env)
+    acc = _extract_icontract_decorators(fn, pre_env, post_env, sym_aliases, dict_vars)
     end_ln = getattr(fn, "end_lineno", fn.lineno) or fn.lineno
     _apply_comment_directives(acc, unit.comments, fn.lineno, end_ln, params.var_sorts)
     has_ret_bound = (
@@ -926,25 +949,20 @@ def _build_py_callable_obligation(
     if not (acc.has_contract or has_ret_bound):
         return None
     if acc.opaque_pre:
-        body_stmts = None
-        opaque_reason = "Precondition uses opaque helper predicate; callable body unproved."
-
+        body_stmts, opaque_reason = None, "Precondition uses opaque helper; callable unproved."
     ret_posts = list(build_bound_exprs("result", ret_spec)) if ret_spec is not None else []
     guard_pres = extract_leading_raise_preconditions(
         fn.body, lambda n: _lower_py_ast_expr(n, pre_env)
     )
-    existing_names = {v.name for v in params.variables}
-    merged_vars = [
-        *params.variables,
-        *(sv for name, sv in sorted(extra_vars.items()) if name not in existing_names),
-    ]
+    seen = {v.name for v in params.variables}
+    extra = [sv for name, sv in sorted(extra_vars.items()) if name not in seen]
     return ContractObligation(
         obligation_id=f"{unit.file_path}::{ctx.qualname}",
         file_path=unit.file_path,
         line=max(1, fn.lineno),
         language=SupportedLanguage.PYTHON,
         symbol=ctx.qualname,
-        variables=tuple(merged_vars),
+        variables=tuple([*params.variables, *extra]),
         preconditions=tuple([*params.type_pres, *guard_pres, *acc.pres]),
         postconditions=tuple([*ret_posts, *acc.posts]),
         body_stmts=body_stmts,
@@ -959,6 +977,8 @@ def extract_python_unit_obligations(unit: GuardedSourceUnit) -> tuple[ContractOb
     if unit.is_test_file:
         return ()
     mod_ctx = _build_module_smt_context(unit)
+    sym_aliases = build_python_symbol_aliases(unit.all_nodes)
+    _str_vars, dict_vars = collect_python_const_bindings(unit.all_nodes)
     helpers: dict[str, _PureHelperSpec] = {}
     obligations: list[ContractObligation] = []
     for cls_node in unit.classes:
@@ -969,7 +989,7 @@ def extract_python_unit_obligations(unit: GuardedSourceUnit) -> tuple[ContractOb
             obligations.append(schema_ob)
     for ctx in unit.callables:
         if not ctx.in_type_checking:
-            ob = _build_py_callable_obligation(unit, ctx, mod_ctx, helpers)
+            ob = _build_py_callable_obligation(unit, ctx, mod_ctx, helpers, sym_aliases, dict_vars)
             if ob is not None:
                 obligations.append(ob)
     return tuple(obligations)

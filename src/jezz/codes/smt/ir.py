@@ -2,7 +2,7 @@
 
 import hashlib
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, Self
@@ -26,7 +26,6 @@ from jezz.guards import (
 )
 
 SMT_SCHEMA_VERSION: Final[str] = "1.0"
-_ASCII_WS_CHARS: Final[tuple[str, ...]] = (" ", "\t", "\n", "\r", "\x0b", "\x0c")
 _MAX_SPLIT_SEGMENTS: Final[int] = 4
 
 type SymbolicIntLiteral = Annotated[StrictInt, Field(ge=-(10**18), le=10**18)]
@@ -199,14 +198,24 @@ class SmtStrSlice(BaseModel):
     start: SmtExpr
 
 
+class SmtStrStrip(BaseModel):
+    """Unicode whitespace trim ``operand.strip()`` returning ``STRING``."""
+
+    model_config = STRICT_FROZEN_CONFIG
+
+    kind: Literal["str_strip"] = "str_strip"
+    operand: SmtExpr
+
+
 class SmtRegexMatch(BaseModel):
-    """Regular-expression match ``bool(re.compile(pattern).match(operand))`` returning ``BOOL``."""
+    """Regular-expression match (``.match`` or ``.fullmatch``) returning ``BOOL``."""
 
     model_config = STRICT_FROZEN_CONFIG
 
     kind: Literal["regex_match"] = "regex_match"
     operand: SmtExpr
     pattern: BoundedText
+    fullmatch: bool = False
 
 
 class SmtRound(BaseModel):
@@ -259,6 +268,7 @@ type SmtExpr = Annotated[
     | SmtVar
     | SmtLen
     | SmtStrSlice
+    | SmtStrStrip
     | SmtRegexMatch
     | SmtRound
     | SmtUnary
@@ -496,7 +506,7 @@ def infer_smt_expr_sort(
         return SmtSort.BOOL
     if isinstance(expr, SmtConstReal | SmtRound):
         return SmtSort.REAL
-    if isinstance(expr, SmtConstStr | SmtStrSlice):
+    if isinstance(expr, SmtConstStr | SmtStrSlice | SmtStrStrip):
         return SmtSort.STRING
     if isinstance(expr, SmtVar):
         return expr.sort
@@ -517,20 +527,6 @@ def to_bool_smt_expr(expr: SmtExpr, expr_sort: SmtSort) -> SmtExpr:
     if expr_sort == SmtSort.INT:
         return SmtBinary(op=SmtBinaryOp.NE, left=expr, right=SmtConstInt(value=0))
     return expr
-
-
-@jezz_callable
-def build_ascii_strip_eq_expr(operand: SmtExpr, *, negate: bool) -> SmtExpr:
-    """Build exact ASCII ``operand == operand.strip()`` (or ``!=`` when ``negate=True``)."""
-    ws_checks: list[SmtExpr] = []
-    for ch in _ASCII_WS_CHARS:
-        lit = SmtConstStr(value=ch)
-        ws_checks.append(SmtBinary(op=SmtBinaryOp.STR_PREFIX, left=operand, right=lit))
-        ws_checks.append(SmtBinary(op=SmtBinaryOp.STR_SUFFIX, left=operand, right=lit))
-    has_edge_ws = ws_checks[0]
-    for nxt in ws_checks[1:]:
-        has_edge_ws = SmtBinary(op=SmtBinaryOp.OR, left=has_edge_ws, right=nxt)
-    return has_edge_ws if negate else SmtUnary(op=SmtUnaryOp.NOT, operand=has_edge_ws)
 
 
 def _concat_smt_strings(parts: Sequence[SmtExpr]) -> SmtExpr:
@@ -614,6 +610,7 @@ def build_maxsplit1_stmts(
         SymbolicVar(name=v1_name, sort=SmtSort.STRING),
     )
     assigns: tuple[SmtStmt, ...] = (
+        SmtAssert(cond=SmtBinary(op=SmtBinaryOp.STR_CONTAINS, left=src_expr, right=sep_lit)),
         SmtAssume(cond=SmtBinary(op=SmtBinaryOp.EQ, left=src_expr, right=joined)),
         SmtAssume(cond=first_occ),
         SmtAssign(target=lhs_a, value=v0),
@@ -623,14 +620,16 @@ def build_maxsplit1_stmts(
 
 
 def _rebuild_unary_smt(
-    expr: SmtLen | SmtRegexMatch | SmtRound | SmtUnary, sub: SmtExpr | None
+    expr: SmtLen | SmtStrStrip | SmtRegexMatch | SmtRound | SmtUnary, sub: SmtExpr | None
 ) -> SmtExpr | None:
     if sub is None:
         return None
     if isinstance(expr, SmtLen):
         return SmtLen(operand=sub)
+    if isinstance(expr, SmtStrStrip):
+        return SmtStrStrip(operand=sub)
     if isinstance(expr, SmtRegexMatch):
-        return SmtRegexMatch(operand=sub, pattern=expr.pattern)
+        return SmtRegexMatch(operand=sub, pattern=expr.pattern, fullmatch=expr.fullmatch)
     if isinstance(expr, SmtRound):
         return SmtRound(operand=sub, ndigits=expr.ndigits)
     return SmtUnary(op=expr.op, operand=sub)
@@ -674,7 +673,7 @@ def subst_smt_vars(
         return expr
     if isinstance(expr, SmtVar):
         return bindings.get(expr.name, expr)
-    if isinstance(expr, SmtLen | SmtRegexMatch | SmtRound | SmtUnary):
+    if isinstance(expr, SmtLen | SmtStrStrip | SmtRegexMatch | SmtRound | SmtUnary):
         sub = subst_smt_vars(expr.operand, bindings, remaining_depth=remaining_depth - 1)
         return _rebuild_unary_smt(expr, sub)
     if isinstance(expr, SmtStrSlice):
@@ -950,8 +949,42 @@ class SmtProofReport(BaseModel):
         return "\n".join(lines)
 
 
+@dataclass(frozen=True)
+class PureHelperSpec:
+    """Inlinable pure or raise-guarded helper signature and folded body expression."""
+
+    params: tuple[str, ...]
+    defaults: Mapping[str, SmtExpr]
+    body_expr: SmtExpr
+    guard_expr: SmtExpr = field(default_factory=lambda: SmtConstBool(value=True))
+    is_total: bool = True
+
+
+@jezz_callable
+def build_pure_helper_spec(
+    params: Annotated[Sequence[IdentifierStr], Field(max_length=128)],
+    defaults: Annotated[Mapping[IdentifierStr, SmtExpr], Field(max_length=128)],
+    body_stmts: Annotated[Sequence[SmtStmt], Field(max_length=4_096)],
+) -> PureHelperSpec | None:
+    """Fold ``body_stmts`` into a ``PureHelperSpec`` when straight-line or raise-guarded."""
+    folded = fold_straight_line_stmts(body_stmts)
+    if folded is not None:
+        return PureHelperSpec(params=tuple(params), defaults=defaults, body_expr=folded)
+    guarded = fold_guarded_helper_stmts(body_stmts)
+    if guarded is None:
+        return None
+    return PureHelperSpec(
+        params=tuple(params),
+        defaults=defaults,
+        body_expr=guarded[1],
+        guard_expr=guarded[0],
+        is_total=False,
+    )
+
+
 SmtLen.model_rebuild()
 SmtStrSlice.model_rebuild()
+SmtStrStrip.model_rebuild()
 SmtRegexMatch.model_rebuild()
 SmtRound.model_rebuild()
 SmtUnary.model_rebuild()

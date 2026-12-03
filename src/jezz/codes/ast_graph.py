@@ -34,6 +34,7 @@ from jezz.guards import (
 
 _MAX_SLICE_LINES: Final[int] = 240
 _MAX_CALLEES_PER_SYMBOL: Final[int] = 128
+_MAX_GRAPH_SYMBOLS: Final[int] = 2_000_000
 
 
 class SymbolNodeKind(StrEnum):
@@ -74,18 +75,18 @@ class ModuleGraphEntry(BaseModel):
     imports: Annotated[
         tuple[IdentifierStr, ...],
         WIRE_TUPLE_VALIDATOR,
-        Field(max_length=256),
+        Field(max_length=10_000),
     ] = ()
     imported_by: Annotated[
         tuple[IdentifierStr, ...],
         WIRE_TUPLE_VALIDATOR,
-        Field(max_length=256),
+        Field(max_length=50_000),
     ] = ()
     topological_layer: NonNegativeInt = 0
     public_symbols: Annotated[
         tuple[IdentifierStr, ...],
         WIRE_TUPLE_VALIDATOR,
-        Field(max_length=512),
+        Field(max_length=10_000),
     ] = ()
 
 
@@ -122,7 +123,7 @@ class WorkspaceAstGraph(BaseModel):
     symbols: Annotated[
         tuple[SymbolGraphEntry, ...],
         WIRE_TUPLE_VALIDATOR,
-        Field(max_length=200_000),
+        Field(max_length=2_000_000),
     ] = ()
     has_import_cycles: bool = False
 
@@ -521,7 +522,7 @@ def build_workspace_ast_graph(
 
     return WorkspaceAstGraph(
         modules=tuple(module_entries),
-        symbols=tuple(all_symbols[:200_000]),
+        symbols=tuple(all_symbols[:_MAX_GRAPH_SYMBOLS]),
         has_import_cycles=has_cycles,
     )
 

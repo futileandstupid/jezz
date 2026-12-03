@@ -161,6 +161,23 @@ def _register_benchmark_subparser(
         help="Target benchmark language ('python', 'typescript', 'rust', 'go', or 'all').",
     )
     p_bmk.add_argument("--case-id", dest="case_ids", action="append", default=None)
+    p_bmk.add_argument("--trials", type=int, default=1, help="Independent trials per case (1..16).")
+    p_bmk.add_argument(
+        "--seed", type=int, default=20261202, help="Base deterministic seed for property oracles."
+    )
+    p_bmk.add_argument(
+        "--no-sdd-verify-tool",
+        dest="no_sdd_verify_tool",
+        action="store_true",
+        default=False,
+        help="Disable symmetric compiler/test verify tool in Stage 4 SDD Control arm.",
+    )
+    p_bmk.add_argument(
+        "--write-artifacts-dir",
+        dest="write_artifacts_dir",
+        default=None,
+        help="Relative directory inside work_dir (or path) to persist workspaces and transcripts.",
+    )
     p_bmk.add_argument("--gate-runner", choices=("subprocess", "in-process"), default="subprocess")
     p_bmk.add_argument("--timeout-sec", type=float, default=3600.0)
     p_bmk.add_argument("--write-json", default=None, help="Relative path inside work_dir for JSON.")

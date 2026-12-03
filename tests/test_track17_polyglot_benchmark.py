@@ -742,8 +742,8 @@ def test_polyglot_subprocess_verifier_shims_and_live_go_oracle(
 
     ContainedPath.from_parts(bin_dir, "tsc").resolved_path.unlink()
     monkeypatch.setenv("PATH", str(bin_dir))
-    ts_fallback = verifier.verify_workspace(ts_ws, ts_task)
-    assert ts_fallback.passed and ts_fallback.mypy_strict_passed
+    ts_missing_tsc = verifier.verify_workspace(ts_ws, ts_task)
+    assert ts_missing_tsc.passed and not ts_missing_tsc.mypy_strict_passed
     missing_uv = verifier.verify_workspace(
         rs_ws,
         build_track4_benchmark_cases()[0][0],

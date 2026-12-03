@@ -747,9 +747,10 @@ def register_prove_parser(parser: GuardedArgParser) -> None:
     )
     parser.add_argument(
         "--symbol",
-        dest="symbol_filter",
+        dest="symbol_filters",
+        action="append",
         default=None,
-        help="Optional symbol or obligation_id filter.",
+        help="Optional symbol or obligation_id filter (repeatable or comma-separated).",
     )
     parser.add_argument(
         "--timeout-ms",
@@ -795,7 +796,11 @@ def handle_prove_command(
         raise FileNotFoundError(msg)
     target_dirs = tuple(ns.target_dirs) if ns.target_dirs else ()
     units = discover_workspace_units(resolved_repo, target_dirs=target_dirs)
-    sym_filter = str(ns.symbol_filter) if ns.symbol_filter else None
+    raw_syms: Sequence[str] = getattr(ns, "symbol_filters", None) or ()
+    wanted_syms = tuple(
+        part.strip() for entry in raw_syms for part in str(entry).split(",") if part.strip()
+    )
+    sym_filter = ",".join(wanted_syms) if wanted_syms else None
     report: SmtProofReport = prove_workspace_contracts(
         units,
         symbol_filter=sym_filter,
@@ -812,6 +817,9 @@ def handle_prove_command(
     )
     _write_out_line(streams.stdout, rendered)
     if report.has_failures:
+        return 1
+    matched_ids = {r.symbol for r in report.results} | {r.obligation_id for r in report.results}
+    if wanted_syms and any(sym not in matched_ids for sym in wanted_syms):
         return 1
     if bool(ns.require_deductive) and not report.all_callables_proved_deductively:
         return 1

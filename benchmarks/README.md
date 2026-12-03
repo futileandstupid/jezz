@@ -1,50 +1,57 @@
 # `jezz` Empirical Reproducibility Guide (`$0` Static Audits & Budgeted Live A/B Suites)
 
-Every empirical table reported in [`docs/whitepaper.md`](../docs/whitepaper.md) can be reproduced independently across three escalating cost tiers.
+Every empirical table reported in [`docs/whitepaper.md`](../docs/whitepaper.md) and [`README.md`](../README.md) can be reproduced independently across escalating cost and compute tiers.
 
 ---
 
-## Level 0 — Offline Telemetry, Self-Hosted `JBC` v1.3, & Z3 Proof Reproduction (`$0` / `< 15s`)
+## Level 0 — Offline Telemetry, Transcript Digest, Self-Hosted `JBC` v1.3, & Z3 Proof Reproduction (`$0` / `< 15s`)
 
 Requires zero API keys and zero network calls once dependencies are synced:
 
 ```bash
-# 1. Verify published claims against committed raw Wave 21B ProviderMatrixComparison JSONs + archived tables
+# 1. Verify all 146 published claims (favorable & unfavorable cost deltas across Waves 21B & 21C)
+#    plus all 144 Wave 21C workspace & transcript.json SHA-256 digests:
 uv run python benchmarks/verify_published_claims.py
 
 # 2. Verify jezz's own repository against all 30 static JBC Edition 1.3 provisions (or add --final for all 32)
 uv run jezz inspect .
 
-# 3. Verify Z3 contract non-vacuity across all 204 repo obligations (17 PROVED_DEDUCTIVE, 133 SCHEMA_NON_VACUOUS, 0 vacuous) + starter templates
+# 3. Verify Z3 contract non-vacuity across the repository (0 vacuous, 0 counterexamples)
+#    and strict --require-deductive proofs across all 4 starter templates & decidable pure callables:
 uv run jezz prove .
-uv run jezz prove . --symbol extract_secret_scheme --require-deductive
-uv run jezz prove . --symbol compute_cache_hit_ratio --require-deductive
 uv run jezz prove templates/python --require-deductive
+uv run jezz prove templates/typescript --require-deductive
+uv run jezz prove templates/rust --require-deductive
+uv run jezz prove templates/go --require-deductive
+uv run jezz prove . --symbol extract_secret_scheme --symbol compute_cache_hit_ratio --require-deductive
 
-# 4. Verify all four polyglot starter templates (Python, TypeScript, Rust, Go)
-uv run pytest tests/test_track28_polyglot_templates.py tests/test_track29_repro_and_examples.py
+# 4. Verify polyglot starter templates, reproducibility suite, and post-v0.7.0 audit regressions
+uv run pytest tests/test_track28_polyglot_templates.py tests/test_track29_repro_and_examples.py tests/test_post_v070_audit_findings.py
 ```
 
-### Raw Machine-Emitted `Wave 21B` Artifacts & Audit Errata (`Wave 21A -> Wave 21B`)
-- **Committed Machine-Emitted `ProviderMatrixComparison` JSONs (`Wave 21B`, `N = 48` Across All `4` Languages):** [`results/wave_21b_python.json`](results/wave_21b_python.json), [`results/wave_21b_typescript.json`](results/wave_21b_typescript.json), [`results/wave_21b_rust.json`](results/wave_21b_rust.json), and [`results/wave_21b_go.json`](results/wave_21b_go.json) contain the unedited `ProviderMatrixComparison` outputs (`ArmRunOutcome` per-case records, `OracleSuiteVerdict` logs, token/cache counters, and `pydantic_evals` diff tables) from **`48` live builds (`24` Python + `8` TypeScript + `8` Rust + `8` Go)** across `claude_sonnet` and `claude_tiered`. [`verify_published_claims.py`](verify_published_claims.py) deserializes all four raw JSON artifacts via `ProviderMatrixComparison.model_validate_json(...)`, recomputes `summarize_arm_outcomes(...)` over every raw case outcome to detect summary or denominator tampering, and audits all `62` published metrics in [`published_metrics.json`](published_metrics.json) (`$0` offline).
-- **Verified Effect of Prompt-Invariant Parity Across All 4 Languages (`Wave 21A` vs. `Wave 21B`):** Post-`v0.6.1` third-party code review identified that in `Wave 21A`, `case_rs_01_bps_split`, `case_rs_02_escrow_fsm`, and `case_go_01_bps_split` omitted explicit `+1` prefix remainder and duplicate `event_id -> Ok(ledger.clone())` replay rules from `task.prompt` (Control `SDD`) while including them in `task.mandate.invariants` (Treatment `PCE`). Enforcing full behavioral parity across `src/jezz/evals/tasks.py` and `src/jezz/evals/polyglot_tasks.py` and executing `48` live builds (`Wave 21B`) confirmed that diagnosis while isolating methodology-neutral differences: Control `SDD` held-out oracle pass reached `24/24` (`100%`), yet failed static typechecking on **`7/24` (`29.2%` overall; `7/12` = `58.3%` `mypy --strict` failure on Python)** and shipped `2/24` broken self-test suites (`4/24` = `16.7%` `JBC` v1.3 occupiable; `0/12` on Python with `188` violations / `12` `LIFE_SAFETY`). Meanwhile, `jezz` `PCE` certified **`23/24` (`95.8%`) overall**—including **`12/12` (`100%`) on Python** and **`12/12` (`100%`) on `claude_tiered` across all 4 languages** (`1` uniform `claude_sonnet` Go build failed closed via `4` `BHV-20 REVERT` rollbacks leaving `0` uncertified lines)—with **`-41.1%` overall (`-57.7%` tiered) fewer output tokens**, **`-9.3%` lower tiered billed input (`60.4%` cache hit ratio)**, **`-49.6%` overall (`-61.7%` tiered) lower latency**, and **`13.6x` (`17.0x` tiered) specification compression**.
-- **Neutral vs. Statutory Endpoints:** `jezz benchmark` reports **Methodology-Neutral Correctness & Cost** (compiler/strict typecheck pass rate, self-test pass rate, held-out property/fuzz oracle survival, token usage, and wall-clock latency) separately from **`JBC` v1.3 Statutory Conformance** (`jezz`'s own codebook rules such as `@jezz_callable`, `LoopBudget`, and `<= 1` `elif`).
+### Committed Machine-Emitted `Wave 21C` (`N = 144`) & `Wave 21B` (`N = 48`) Artifacts
+- **`Wave 21C` Multi-Trial Tool-Parity Artifacts (`144` Builds = `3` Trials $\times$ `12` Cases $\times$ `2` Gemini 4 Suites $\times$ `2` Arms, `--seed 20261202`):** [`results/wave_21c_{python,typescript,rust,go}.json`](results/) and [`results/wave_21c_artifacts/{python,typescript,rust,go}/`](results/wave_21c_artifacts/) contain every per-trial `ArmRunOutcome`, generated `workspace/` snapshot, and host-scrubbed multi-turn LLM `transcript.json` (`144` bundles verified by SHA-256 in [`verify_published_claims.py`](verify_published_claims.py)). Stage 4 `SDD` Control was equipped with `verify_workspace_draft(patches)` (compiler/strict typecheck + self-test runner, `0` `JBC` rules).
+- **`Wave 21B` Invariant-Parity Artifacts (`48` Claude 5.5 Builds):** [`results/wave_21b_{python,typescript,rust,go}.json`](results/) contain the `48` single-trial records across `claude_sonnet` and `claude_tiered`.
+- **Complete Cost & Neutral-vs-Statutory Accounting:** [`verify_published_claims.py`](verify_published_claims.py) audits **all** cost metrics side-by-side (`Wave 21B`: `+81.0%` gross input, **`+29.5%` overall billed input**, **`+100.9%` `claude_sonnet` billed input**, **`-9.3%` `claude_tiered` billed input**, `-41.1%`/`-57.7%` output tokens, `-49.6%`/`-61.7%` latency; `Wave 21C`: `+58.5%` gross input, **`+52.0%` overall billed input**, **`+68.2%` `gemini_hydrogen` billed input**, **`+32.9%` `gemini_tiered` billed input**, `-13.2%`/`-19.2%` output tokens, `-29.8%`/`-36.6%` latency) while reporting methodology-neutral correctness separately from `JBC` v1.3 conformance.
 
 ---
 
 ## Level 1 — External Open-Source Brownfield Corpus Reproduction (`$0` LLM Cost / Git Network Only)
 
-[`brownfield_corpus.lock.json`](brownfield_corpus.lock.json) pins exact Git repository URLs and immutable 40-character commit SHAs for all `8` external open-source repositories audited in Tracks 2, 8, and 11 (`1,820` units / `598,308` LOC / `1,205` `LIFE_SAFETY` findings under `JBC` v1.3). [`reproduce_brownfield.py`](reproduce_brownfield.py) shallow-clones each pinned commit into an ephemeral `tempfile` directory (`JBC-SEC-006`) and executes `BuildingInspector` + `WorkspaceAstGraph`:
+[`brownfield_corpus.lock.json`](brownfield_corpus.lock.json) pins exact Git repository URLs and immutable 40-character commit SHAs for **all `12` external open-source repositories** audited across Tracks 2, 8, and 11 (`20,040` units / **`8,266,391` LOC** / `16,190` `LIFE_SAFETY` findings under `JBC` v1.3, cleanly separating the `11` non-monorepo repositories totaling **`896,661` LOC** in `--tier full` from the `7,369,730`-LOC `kirodotdev/KiroCrew` monorepo in `--tier monorepo`):
 
 ```bash
-# Fast smoke tier (~8s): go-chi/chi @ c64ed7d663 + spf13/cobra @ adbc881390 (126 Go units)
-uv run python benchmarks/reproduce_brownfield.py --tier smoke
+# 1. Smoke tier (~3s, 2 Go repos): go-chi/chi + spf13/cobra (126 units / 30,104 LOC)
+uv run python benchmarks/reproduce_brownfield.py --tier smoke --strict-metrics
 
-# Core polyglot tier (~45s): 6 TypeScript, Rust, & Go repos (1,110 units / 301,177 LOC)
-uv run python benchmarks/reproduce_brownfield.py --tier core
+# 2. Core polyglot tier (~35s, 6 Go/Rust/TS repos): 1,110 units / 301,177 LOC
+uv run python benchmarks/reproduce_brownfield.py --tier core --strict-metrics
 
-# Full tier (~90s): adds github/spec-kit @ a55782f1f1 (700 Python units / 294,370 LOC) & AWS Kiro sample
-uv run python benchmarks/reproduce_brownfield.py --tier full
+# 3. Full non-monorepo tier (~90s, 11 repos across all 4 languages): 5,188 units / 896,661 LOC
+uv run python benchmarks/reproduce_brownfield.py --tier full --strict-metrics
+
+# 4. Monorepo tier (~9 min, all 12 repos including kirodotdev/KiroCrew @ 09927e1324): 20,040 units / 8,266,391 LOC
+uv run python benchmarks/reproduce_brownfield.py --tier monorepo --strict-metrics
 ```
 
 Air-gapped checkouts can also be supplied without network access via `--local-checkout <id>=<dir>`.
@@ -53,21 +60,21 @@ Air-gapped checkouts can also be supplied without network access via `--local-ch
 
 ## Level 2 — Live Controlled SDD-vs-`PCE` A/B Benchmark Suites (`jezz benchmark`)
 
-Live head-to-head trials pit **Control Arm (`Prose SDD` — `OpenSpec` / Kiro `spec.md -> design.md -> tasks.md`)** against **Treatment Arm (`jezz` `PCE` — 5-phase contract-first EFSM + `JBC` gates)** on identical tasks and held-out adversarial property/fuzz oracles (`Hypothesis`, SplitMix64, `testing/quick`):
+Live head-to-head trials pit **Control Arm (Tool-Enabled `Prose SDD` — `spec.md -> design.md -> tasks.md -> verify_workspace_draft`)** against **Treatment Arm (`jezz` `PCE` — 5-phase contract-first EFSM + `JBC` gates)** with deterministic `--seed` and `--trials` support:
 
-| Budget Tier | Languages / Cases | Builds (`SDD` + `PCE`) | Est. Gross Tokens | Est. API Cost (Sonnet-Class) | CLI Invocation |
-| :--- | :--- | :---: | ---: | ---: | :--- |
-| **`smoke`** (`1` lang) | Go (`2` cases) | `4` | `~0.9M` | `~$1.10` (`$0` via `antigravity:*`) | `uv run jezz benchmark /tmp/jezz-bench --language go --model anthropic:claude-sonnet-4-5` |
-| **`core`** (`3` polyglot) | TypeScript + Rust + Go (`6` cases) | `12` | `~1.8M` | `~$3.40` (`$0` via `antigravity:*`) | `uv run jezz benchmark /tmp/jezz-bench --language typescript --model antigravity:claude-sonnet-5-5-medium` (repeat for `rust`, `go`) |
-| **`full`** (`4` langs) | Python + TS + Rust + Go (`12` cases) | `24` | `~5.2M` | `~$9.80` | `uv run jezz benchmark /tmp/jezz-bench --language all --model google:gemini-3.8-flash` |
+| Budget Tier | Languages / Cases | Builds (`SDD` + `PCE`) | CLI Invocation |
+| :--- | :--- | :---: | :--- |
+| **`smoke`** (`1` lang, `1` trial) | Go (`2` cases) | `4` | `uv run jezz benchmark /tmp/jezz-bench --language go --model antigravity:gemini-4-hydrogen-medium --seed 20261202 --write-artifacts-dir /tmp/jezz-bench/artifacts` |
+| **`full`** (`4` langs, `1` trial) | Python + TS + Rust + Go (`12` cases) | `24` | `uv run jezz benchmark /tmp/jezz-bench --language all --model antigravity:gemini-4-hydrogen-medium --seed 20261202` |
+| **`wave_21c`** (`4` langs, `3` trials $\times$ `2` suites) | All `12` cases $\times$ `3` trials | `144` | See [`docs/track-21-polyglot-live-benchmark.md`](../docs/track-21-polyglot-live-benchmark.md#5-reproducible-multi-trial-4-language-cli-commands) (`--trials 3 --seed 20261202 --write-artifacts-dir`) |
 
 ---
 
 ## Containerized One-Command Reproduction (`Docker` / `Podman`)
 
-[`Containerfile`](Containerfile) packages Python 3.14, Node 22, Rust stable, Go 1.23, and locked `uv` / `npm` dependencies:
+[`Containerfile`](Containerfile) packages Python 3.14, Node 22 (`typescript` / `tsc`), Rust stable, Go 1.23, and locked `uv` / `npm` dependencies:
 
 ```bash
-docker build -f benchmarks/Containerfile -t jezz-repro:0.7.0 .
-docker run --rm jezz-repro:0.7.0
+docker build -f benchmarks/Containerfile -t jezz-repro:0.7.1 .
+docker run --rm jezz-repro:0.7.1
 ```

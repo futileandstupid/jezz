@@ -11,10 +11,14 @@ from jezz.codes.ast_utils import (
     RawDiscrepancy,
     SourceSpan,
     SourceUnit,
+    build_python_symbol_aliases,
+    collect_python_const_bindings,
     dotted_expr_name,
     is_abstract_or_overload,
     is_node_visitor_class,
+    iter_effective_call_keywords,
     iter_local_scope_nodes,
+    resolve_aliased_dotted_name,
 )
 from jezz.guards import LoopBudget, jezz_callable
 
@@ -23,7 +27,7 @@ _CONTROL_FLOW_EXITS: Final[frozenset[str]] = frozenset(
     {"SystemExit", "Exit", "Abort", "StopIteration", "StopAsyncIteration", "KeyboardInterrupt"}
 )
 _MANAGED_RESOURCE_CALLS: Final[frozenset[str]] = frozenset(
-    {"open", "socket.socket", "tempfile.NamedTemporaryFile"}
+    {"open", "io.open", "socket.socket", "tempfile.NamedTemporaryFile"}
 )
 _TIMEOUT_REQUIRED_CALLS: Final[frozenset[str]] = frozenset(
     {
@@ -36,9 +40,17 @@ _TIMEOUT_REQUIRED_CALLS: Final[frozenset[str]] = frozenset(
         "requests.post",
         "requests.put",
         "requests.delete",
+        "requests.head",
+        "requests.patch",
+        "requests.options",
         "requests.request",
         "httpx.get",
         "httpx.post",
+        "httpx.put",
+        "httpx.delete",
+        "httpx.head",
+        "httpx.patch",
+        "httpx.options",
         "httpx.request",
     }
 )
@@ -245,10 +257,16 @@ def _managed_call_ids(nodes: Sequence[ast.AST]) -> set[int]:
     return managed
 
 
-def _check_retry_decorators(unit: SourceUnit, ctx: CallableContext) -> list[RawDiscrepancy]:
+def _check_retry_decorators(
+    unit: SourceUnit,
+    ctx: CallableContext,
+    sym_aliases: Mapping[str, str],
+    dict_vars: Mapping[str, Mapping[str, ast.expr]],
+) -> list[RawDiscrepancy]:
     discrepancies: list[RawDiscrepancy] = []
     for dec in ctx.node.decorator_list:
-        tail = dotted_expr_name(dec).rsplit(".", maxsplit=1)[-1]
+        target = dec.func if isinstance(dec, ast.Call) else dec
+        tail = resolve_aliased_dotted_name(target, sym_aliases).rsplit(".", maxsplit=1)[-1]
         if tail != "retry":
             continue
         span = SourceSpan(
@@ -267,7 +285,7 @@ def _check_retry_decorators(unit: SourceUnit, ctx: CallableContext) -> list[RawD
                 )
             )
             continue
-        kw_names = {kw.arg for kw in dec.keywords if kw.arg is not None}
+        kw_names = {k for k, _ in iter_effective_call_keywords(dec, dict_vars)}
         has_stop = bool(kw_names & {"stop", "attempts", "max_attempts"})
         has_filter = bool(kw_names & {"retry", "on", "retry_on"})
         if not (has_stop and has_filter):
@@ -284,16 +302,28 @@ def _check_retry_decorators(unit: SourceUnit, ctx: CallableContext) -> list[RawD
     return discrepancies
 
 
+def _has_non_none_timeout_kwarg(
+    call: ast.Call,
+    dict_vars: Mapping[str, Mapping[str, ast.expr]],
+) -> bool:
+    return any(
+        k == "timeout" and v is not None and not (isinstance(v, ast.Constant) and v.value is None)
+        for k, v in iter_effective_call_keywords(call, dict_vars)
+    )
+
+
 @jezz_callable
 def check_flt_003(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
     """Inspect ``unit`` for JBC-FLT-003 (managed handles, sync timeouts, & bounded retries)."""
     discrepancies: list[RawDiscrepancy] = []
     managed_ids = _managed_call_ids(unit.all_nodes)
+    sym_aliases = build_python_symbol_aliases(unit.all_nodes)
+    _str_vars, dict_vars = collect_python_const_bindings(unit.all_nodes)
     for ctx in unit.callables:
-        discrepancies.extend(_check_retry_decorators(unit, ctx))
+        discrepancies.extend(_check_retry_decorators(unit, ctx, sym_aliases, dict_vars))
 
     for node in unit.calls:
-        callee = dotted_expr_name(node.func)
+        callee = resolve_aliased_dotted_name(node.func, sym_aliases)
         if callee in _MANAGED_RESOURCE_CALLS and id(node) not in managed_ids:
             discrepancies.append(
                 RawDiscrepancy(
@@ -305,9 +335,7 @@ def check_flt_003(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
                     remediation=f"Acquire '{callee}(...)' inside a 'with' statement.",
                 )
             )
-        if callee in _TIMEOUT_REQUIRED_CALLS and not any(
-            kw.arg == "timeout" for kw in node.keywords
-        ):
+        if callee in _TIMEOUT_REQUIRED_CALLS and not _has_non_none_timeout_kwarg(node, dict_vars):
             discrepancies.append(
                 RawDiscrepancy(
                     code_id="JBC-FLT-003",

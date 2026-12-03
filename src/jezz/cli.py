@@ -631,6 +631,16 @@ def _validate_benchmark_timeout(raw_timeout: float) -> float:
     return timeout_sec
 
 
+def _resolve_benchmark_artifacts_dir(ns: argparse.Namespace, work_dir: Path) -> Path | None:
+    raw_art: str | Path | None = getattr(ns, "write_artifacts_dir", None)
+    if raw_art is None or not str(raw_art).strip():
+        return None
+    cand = Path(raw_art)
+    if cand.is_absolute():
+        return cand.resolve()
+    return ContainedPath.from_parts(work_dir, str(raw_art).strip()).resolved_path
+
+
 def _execute_cli_benchmark(ns: argparse.Namespace, work_dir: Path) -> AbBenchmarkComparison:
     timeout_sec = _validate_benchmark_timeout(ns.timeout_sec)
     routing, creds_by_model = _resolve_cli_routing(ns, (work_dir, Path.cwd()))
@@ -641,6 +651,9 @@ def _execute_cli_benchmark(ns: argparse.Namespace, work_dir: Path) -> AbBenchmar
         prompt_cache_mode=routing.prompt_cache,
         agent_timeout_sec=min(600.0, timeout_sec),
         sync_workspace_venv=(ns.gate_runner == GateRunnerChoice.SUBPROCESS),
+        trials_per_case=int(getattr(ns, "trials", 1)),
+        base_seed=int(getattr(ns, "seed", 0)),
+        sdd_enable_verify_tool=not bool(getattr(ns, "no_sdd_verify_tool", False)),
     )
     deps = default_harness_deps(
         work_dir,
@@ -649,6 +662,7 @@ def _execute_cli_benchmark(ns: argparse.Namespace, work_dir: Path) -> AbBenchmar
         suite_factory=lambda: routing.build_suite(
             lambda m: _instantiate_cli_model(m, creds_by_model[m])
         ),
+        artifacts_dir=_resolve_benchmark_artifacts_dir(ns, work_dir),
     )
     ds = _select_benchmark_dataset(ns.case_ids, getattr(ns, "benchmark_language", None))
     coro = run_ab_benchmark(ctrl_model, deps, model_label=routing.summary_label(), dataset=ds)
@@ -673,11 +687,16 @@ def _execute_cli_matrix_benchmark(
         dict.fromkeys(m for suite in suites for m in suite.routing.unique_model_names())
     )
     creds_by_model = _resolve_credentials_for_models(all_models, ns, (work_dir, Path.cwd()))
+    art_dir = _resolve_benchmark_artifacts_dir(ns, work_dir)
     cfg = BenchmarkRunConfig(
         max_concurrency=int(ns.max_concurrency),
         prompt_cache_mode=default_cache,
         agent_timeout_sec=min(600.0, timeout_sec),
         sync_workspace_venv=(ns.gate_runner == GateRunnerChoice.SUBPROCESS),
+        trials_per_case=int(getattr(ns, "trials", 1)),
+        base_seed=int(getattr(ns, "seed", 0)),
+        sdd_enable_verify_tool=not bool(getattr(ns, "no_sdd_verify_tool", False)),
+        artifacts_rel_dir=str(art_dir) if art_dir is not None else "",
     )
     ds = _select_benchmark_dataset(ns.case_ids, getattr(ns, "benchmark_language", None))
     coro = run_provider_matrix_benchmark(

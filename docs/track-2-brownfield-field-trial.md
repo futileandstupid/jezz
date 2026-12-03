@@ -2,6 +2,9 @@
 
 This document records the empirical results of running `jezz inspect` (`JBC` Edition 1.1 Rough-In static/AST/cohesion/security inspection across 28 machine-checkable provisions) against **17,609 Python source files totaling 7,414,726 lines of code (7.41M LOC)** across six real-world repositories at **zero LLM token cost**.
 
+> [!IMPORTANT]
+> **Deterministic 12-Repo 40-SHA Lockfile & Tiered Reproducibility (`benchmarks/brownfield_corpus.lock.json`):** All `6` Track 2 Python repositories below (together with all `6` Track 8 TypeScript, Rust, and Go repositories) are pinned at exact 40-character commit SHAs in `benchmarks/brownfield_corpus.lock.json` and reproduced deterministically via `uv run python benchmarks/reproduce_brownfield.py --strict-metrics`. Because `kirodotdev/KiroCrew` (`09927e1324be8590d33356a2c9fca49839d40c38`: `14,852` Python units / `7,369,730` LOC / `14,163` `LIFE_SAFETY` findings under `JBC` v1.3) accounts for ~89% of the total corpus LOC and takes `~8.6 min` to inspect, `reproduce_brownfield.py` separates the fast 11-repository **`--tier full`** suite (`5,188` units / **`896,661` LOC** across Python, TypeScript, Rust, and Go in `~90s`) from **`--tier monorepo`** (all `12` pinned repositories totaling **`20,040` units / `8,266,391` LOC** under `JBC` v1.3; `7.71M` LOC in the original Track 2/8 commits).
+
 > [!NOTE]
 > **Language Scope Note on Fission `OpenSpec` & AWS Kiro:**
 > - `Fission-AI/OpenSpec` (`@fission-ai/openspec`) is written in **TypeScript** (zero `.py` source files) and is therefore reserved for **Track 4**, where its prose-spec workflow (`openspec validate`) serves as a control arm when generating Python implementations.

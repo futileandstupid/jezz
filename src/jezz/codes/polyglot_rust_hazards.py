@@ -3,6 +3,7 @@
 import re
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from pathlib import PurePosixPath
 from types import MappingProxyType
 from typing import Annotated, Final
 
@@ -26,22 +27,32 @@ RS_SCOPE_BOUNDARIES: Final[frozenset[str]] = frozenset(
 )
 
 _RS_SUPPRESSION_RE: Final[str] = r"#!?\[\s*allow\s*\("
-_RS_SHELL_LITERALS: Final[tuple[str, ...]] = (
-    '"sh"',
-    '"/bin/sh"',
-    '"bash"',
-    '"/bin/bash"',
-    '"zsh"',
-    '"/bin/zsh"',
+_RS_SHELL_BASENAMES: Final[frozenset[str]] = frozenset(
+    {"sh", "bash", "zsh", "dash", "ksh", "cmd", "cmd.exe", "powershell", "pwsh"}
 )
-_RS_CMD_ALIAS_RE: Final[re.Pattern[str]] = re.compile(
-    r"\bCommand\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b"
-)
-_RS_PROC_MOD_ALIAS_RE: Final[re.Pattern[str]] = re.compile(
-    r"\bprocess\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b"
-)
-_RS_TRANSMUTE_ALIAS_RE: Final[re.Pattern[str]] = re.compile(
-    r"\btransmute\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+_RS_SHELL_EXEC_FLAGS: Final[frozenset[str]] = frozenset({"-c", "-lc", "/c", "/C", "-Command"})
+_RS_USE_ALIAS_RULES: Final[tuple[tuple[str, re.Pattern[str], str], ...]] = (
+    (
+        "process",
+        re.compile(r"\bCommand\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b"),
+        "std::process::Command",
+    ),
+    ("process", re.compile(r"\bprocess\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b"), "std::process"),
+    (
+        "transmute",
+        re.compile(r"\btransmute\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b"),
+        "std::mem::transmute",
+    ),
+    ("reqwest", re.compile(r"\bget\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b"), "reqwest::get"),
+    ("reqwest", re.compile(r"\breqwest\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b"), "reqwest"),
+    (
+        "TcpStream",
+        re.compile(r"\bTcpStream\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b"),
+        "std::net::TcpStream",
+    ),
+    ("forget", re.compile(r"\bforget\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b"), "std::mem::forget"),
+    ("tokio", re.compile(r"\bspawn\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b"), "tokio::spawn"),
+    ("thread", re.compile(r"\bspawn\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b"), "std::thread::spawn"),
 )
 _RS_UNBOUNDED_FS_CALLS: Final[frozenset[str]] = frozenset(
     {"std::fs::read_to_string", "fs::read_to_string", "std::fs::read", "fs::read"}
@@ -91,51 +102,62 @@ def _resolve_rs_alias_str(raw: str, aliases: Mapping[str, str]) -> str:
 
 
 def _record_rs_use_aliases(txt: str, aliases: dict[str, str]) -> None:
-    if "process" in txt:
-        for match in _RS_CMD_ALIAS_RE.finditer(txt):
-            aliases[match.group(1)] = "std::process::Command"
-        for match in _RS_PROC_MOD_ALIAS_RE.finditer(txt):
-            aliases[match.group(1)] = "std::process"
-    if "transmute" in txt:
-        for match in _RS_TRANSMUTE_ALIAS_RE.finditer(txt):
-            aliases[match.group(1)] = "std::mem::transmute"
+    for guard_tok, pattern, target in _RS_USE_ALIAS_RULES:
+        if guard_tok in txt:
+            for match in pattern.finditer(txt):
+                aliases[match.group(1)] = target
 
 
-def _extract_rs_let_rebind(node: ts.Node) -> tuple[str, str] | None:
-    pat = node.child_by_field_name("pattern")
+def _record_rs_binding_entry(
+    node: ts.Node,
+    str_consts: dict[str, str],
+    rebinds: list[tuple[str, str]],
+) -> None:
+    lhs_node = node.child_by_field_name("pattern" if node.type == "let_declaration" else "name")
     val = node.child_by_field_name("value")
-    if pat is None or val is None or pat.type != "identifier":
-        return None
+    if lhs_node is None or val is None:
+        return
+    lhs = node_text(lhs_node).replace("mut ", "").strip()
+    if not lhs or not lhs.isidentifier():
+        return
+    if val.type in {"string_literal", "raw_string_literal"}:
+        str_consts[lhs] = unquote_cst_string(node_text(val))[:256]
+        return
     rhs = re.sub(r"\s+", "", node_text(val))[:256]
-    return (node_text(pat).strip(), rhs) if rhs else None
+    if rhs:
+        rebinds.append((lhs, rhs))
 
 
 def _propagate_rs_rebinds(
     rebinds: Sequence[tuple[str, str]],
     aliases: dict[str, str],
+    str_consts: dict[str, str],
 ) -> None:
     for _ in range(3):
         for lhs, rhs in rebinds:
+            if rhs in str_consts and lhs not in str_consts:
+                str_consts[lhs] = str_consts[rhs]
+                continue
             resolved = _resolve_rs_alias_str(rhs, aliases)
             if lhs != resolved and "::" in resolved:
                 aliases[lhs] = resolved
 
 
-def _collect_rs_exec_aliases(root: ts.Node) -> Mapping[str, str]:
+def _collect_rs_exec_aliases(root: ts.Node) -> tuple[Mapping[str, str], Mapping[str, str]]:
     aliases: dict[str, str] = {}
+    str_consts: dict[str, str] = {}
     rebinds: list[tuple[str, str]] = []
     for node in iter_cst_nodes(root):
         if node.type == "use_declaration":
             _record_rs_use_aliases(node_text(node), aliases)
-        if node.type == "let_declaration":
-            pair = _extract_rs_let_rebind(node)
-            if pair is not None:
-                rebinds.append(pair)
-    _propagate_rs_rebinds(rebinds, aliases)
-    return MappingProxyType(aliases)
+            continue
+        if node.type in {"let_declaration", "const_item"}:
+            _record_rs_binding_entry(node, str_consts, rebinds)
+    _propagate_rs_rebinds(rebinds, aliases, str_consts)
+    return MappingProxyType(aliases), MappingProxyType(str_consts)
 
 
-def _rs_command_chain_text(call: ts.Node) -> str:
+def _rs_command_chain_node(call: ts.Node) -> ts.Node:
     curr = call
     budget = LoopBudget(max_steps=32)
     while curr.parent is not None:
@@ -148,7 +170,7 @@ def _rs_command_chain_text(call: ts.Node) -> str:
             curr = parent
             continue
         break
-    return node_text(curr)
+    return curr
 
 
 def _identifiers_in_rs_node(node: ts.Node | None) -> set[str]:
@@ -376,11 +398,37 @@ def _rs_arg_is_formatted_sql_alias(call: ts.Node, args_txt: str) -> bool:
     return False
 
 
+def _resolve_rs_str_node(node: ts.Node, str_consts: Mapping[str, str]) -> str | None:
+    if node.type in {"string_literal", "raw_string_literal"}:
+        return unquote_cst_string(node_text(node))
+    if node.type == "identifier":
+        return str_consts.get(node_text(node).strip())
+    return None
+
+
+def _is_rs_command_shell_hazard(call: ts.Node, str_consts: Mapping[str, str]) -> bool:
+    args_node = call.child_by_field_name("arguments")
+    if args_node is None or not args_node.named_children:
+        return False
+    bin_val = _resolve_rs_str_node(args_node.named_children[0], str_consts)
+    if bin_val is None or PurePosixPath(bin_val).name not in _RS_SHELL_BASENAMES:
+        return False
+    chain_root = _rs_command_chain_node(call)
+    for sub in iter_cst_nodes(chain_root):
+        if sub.id == args_node.named_children[0].id:
+            continue
+        resolved = _resolve_rs_str_node(sub, str_consts)
+        if resolved in _RS_SHELL_EXEC_FLAGS:
+            return True
+    return False
+
+
 def _check_rs_call_injection(
     span: SourceSpan,
     call: ts.Node,
     callee: str,
     args_txt: str,
+    str_consts: Mapping[str, str],
 ) -> list[RawDiscrepancy]:
     out: list[RawDiscrepancy] = []
     if callee in {"std::mem::transmute", "mem::transmute"}:
@@ -401,18 +449,19 @@ def _check_rs_call_injection(
                 remediation="Use parameterized SQL placeholders and bound parameters.",
             )
         )
-    if callee in {"Command::new", "std::process::Command::new", "tokio::process::Command::new"}:
-        chain_txt = _rs_command_chain_text(call)
-        has_shell = any(tok in args_txt for tok in _RS_SHELL_LITERALS)
-        if has_shell and '"-c"' in chain_txt:
-            out.append(
-                RawDiscrepancy(
-                    code_id="JBC-SEC-001",
-                    location=span,
-                    message='Shell call \'Command::new("sh").arg("-c")\' enables injection.',
-                    remediation="Invoke target binary directly with explicit argument vectors.",
-                )
+    if callee in {
+        "Command::new",
+        "std::process::Command::new",
+        "tokio::process::Command::new",
+    } and _is_rs_command_shell_hazard(call, str_consts):
+        out.append(
+            RawDiscrepancy(
+                code_id="JBC-SEC-001",
+                location=span,
+                message='Shell call \'Command::new("sh").arg("-c")\' enables injection.',
+                remediation="Invoke target binary directly with explicit argument vectors.",
             )
+        )
     return out
 
 
@@ -528,6 +577,7 @@ def _check_rs_call_node(
     call: ts.Node,
     in_test: bool,
     aliases: Mapping[str, str],
+    str_consts: Mapping[str, str],
 ) -> list[RawDiscrepancy]:
     callee = _resolve_rs_alias_str(_rs_callee_name(call), aliases)
     args_node = call.child_by_field_name("arguments")
@@ -535,7 +585,7 @@ def _check_rs_call_node(
     span = node_span(file_path, call)
     return [
         *_check_rs_call_err_handling(span, callee, args_txt, in_test),
-        *_check_rs_call_injection(span, call, callee, args_txt),
+        *_check_rs_call_injection(span, call, callee, args_txt, str_consts),
         *_check_rs_call_resources(span, call, callee, in_test),
         *_check_rs_call_paths_and_env(span, callee, args_node, in_test),
     ]
@@ -564,12 +614,12 @@ def scan_rust_cst_hazards(
     unit_is_test: bool = False,
 ) -> list[RawDiscrepancy]:
     """Scan a Rust CST ``root`` for Articles I-VI node-level discrepancies."""
-    aliases = _collect_rs_exec_aliases(root)
+    aliases, str_consts = _collect_rs_exec_aliases(root)
     out: list[RawDiscrepancy] = []
     for node in iter_cst_nodes(root):
         in_test = unit_is_test or (node.id in test_ids)
         if node.type == "call_expression":
-            out.extend(_check_rs_call_node(file_path, node, in_test, aliases))
+            out.extend(_check_rs_call_node(file_path, node, in_test, aliases, str_consts))
             continue
         scanner = _RS_NODE_SCANNERS.get(node.type)
         if scanner is not None:

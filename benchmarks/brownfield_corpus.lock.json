@@ -1,6 +1,6 @@
 {
-  "schema_version": "1.1",
-  "description": "Pinned external open-source repository corpus for $0 deterministic JBC v1.3 brownfield reproduction (Tracks 2, 8, 11, & 29).",
+  "schema_version": "1.2",
+  "description": "Pinned external open-source repository corpus (all 12 Track 2, 8, 11, & 29 repositories at immutable 40-char commit SHAs) for $0 deterministic JBC v1.3 brownfield reproduction across smoke, core, full (11 repos / 896,661 LOC), and monorepo (12 repos / 8,266,391 LOC including kirodotdev/KiroCrew) tiers.",
   "repositories": [
     {
       "id": "go_chi",
@@ -60,7 +60,7 @@
       "expected_ruling": "red_tag",
       "recorded_units": 316,
       "recorded_loc": 86167,
-      "recorded_life_safety": 202
+      "recorded_life_safety": 200
     },
     {
       "id": "colinhacks_zod",
@@ -72,7 +72,7 @@
       "expected_ruling": "red_tag",
       "recorded_units": 503,
       "recorded_loc": 102898,
-      "recorded_life_safety": 353
+      "recorded_life_safety": 350
     },
     {
       "id": "github_spec_kit",
@@ -84,7 +84,7 @@
       "expected_ruling": "red_tag",
       "recorded_units": 700,
       "recorded_loc": 294370,
-      "recorded_life_safety": 424
+      "recorded_life_safety": 425
     },
     {
       "id": "aws_kiro_sample",
@@ -97,6 +97,54 @@
       "recorded_units": 10,
       "recorded_loc": 2761,
       "recorded_life_safety": 67
+    },
+    {
+      "id": "pydantic_graph",
+      "repo_url": "https://github.com/pydantic/pydantic-ai.git",
+      "commit_or_tag": "5aaa525cd1785d65eda7adfa1e2b1aba3976aec6",
+      "subpath": "pydantic_graph/pydantic_graph",
+      "language": "python",
+      "tier": "full",
+      "expected_ruling": "red_tag",
+      "recorded_units": 14,
+      "recorded_loc": 4765,
+      "recorded_life_safety": 9
+    },
+    {
+      "id": "pydantic_deepagents",
+      "repo_url": "https://github.com/vstorm-co/pydantic-deepagents.git",
+      "commit_or_tag": "5896e9dec4ccc7e6a8088d136c04f448fae0b205",
+      "subpath": ".",
+      "language": "python",
+      "tier": "full",
+      "expected_ruling": "red_tag",
+      "recorded_units": 192,
+      "recorded_loc": 65337,
+      "recorded_life_safety": 297
+    },
+    {
+      "id": "pydantic",
+      "repo_url": "https://github.com/pydantic/pydantic.git",
+      "commit_or_tag": "fe726a9923f361e52b389a91a506868b0bb21d33",
+      "subpath": ".",
+      "language": "python",
+      "tier": "full",
+      "expected_ruling": "red_tag",
+      "recorded_units": 3162,
+      "recorded_loc": 228251,
+      "recorded_life_safety": 520
+    },
+    {
+      "id": "kiro_crew",
+      "repo_url": "https://github.com/kirodotdev/KiroCrew.git",
+      "commit_or_tag": "09927e1324be8590d33356a2c9fca49839d40c38",
+      "subpath": ".",
+      "language": "python",
+      "tier": "monorepo",
+      "expected_ruling": "red_tag",
+      "recorded_units": 14852,
+      "recorded_loc": 7369730,
+      "recorded_life_safety": 14163
     }
   ]
 }

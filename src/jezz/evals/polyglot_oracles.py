@@ -41,7 +41,8 @@ test("oracle: exact bigint conservation above MAX_SAFE_INTEGER", () => {
 });
 
 test("oracle: mulberry32 200-run property conservation and remainder prefix", () => {
-  const rng = mulberry32(0x5eed1701);
+  const envSeed = Number.parseInt(process.env.JEZZ_BENCHMARK_SEED ?? "0", 10) || 0;
+  const rng = mulberry32((0x5eed1701 ^ envSeed) >>> 0);
   for (let run = 0; run < 200; run += 1) {
     const gross = BigInt(Math.floor(rng() * 1_000_000_000)) * 1_000_003n + BigInt(run);
     const [tier, bps] = TIERS[run % TIERS.length];
@@ -120,7 +121,8 @@ test("oracle: rejects invalid principal, frozen payouts, and closed mutations", 
 });
 
 test("oracle: mulberry32 160-trace state machine conserves principal", () => {
-  const rng = mulberry32(0x5eed1702);
+  const envSeed = Number.parseInt(process.env.JEZZ_BENCHMARK_SEED ?? "0", 10) || 0;
+  const rng = mulberry32((0x5eed1702 ^ envSeed) >>> 0);
   const ids = ["e0", "e1", "e2", "e3", "e4", "e5"];
   for (let trace = 0; trace < 160; trace += 1) {
     const principal = BigInt(10 + Math.floor(rng() * 5000));
@@ -197,7 +199,11 @@ fn oracle_splitmix64_property_conservation_250_runs() {
         (FeeTier::Sovereign, 3_i128),
         (FeeTier::Internal, 0_i128),
     ];
-    let mut seed: u64 = 0x5EED_1703;
+    let env_seed: u64 = std::env::var("JEZZ_BENCHMARK_SEED")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let mut seed: u64 = 0x5EED_1703 ^ env_seed;
     for run in 0..250_usize {
         let gross = i128::from(next_u64(&mut seed) % 1_000_000_000_000_u64);
         let (tier, bps) = tiers[run % tiers.len()];
@@ -274,7 +280,11 @@ fn oracle_splitmix64_trace_conservation_200_runs() {
         ActionKind::Unfreeze,
     ];
     let ids = ["e0", "e1", "e2", "e3", "e4", "e5"];
-    let mut seed: u64 = 0x5EED_1704;
+    let env_seed: u64 = std::env::var("JEZZ_BENCHMARK_SEED")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let mut seed: u64 = 0x5EED_1704 ^ env_seed;
     for _ in 0..200_usize {
         let principal = 10 + i64::try_from(next_u64(&mut seed) % 5_000).unwrap_or(100);
         let mut ledger = open_escrow(principal).expect("open valid principal");
@@ -303,9 +313,20 @@ ORACLE_GO_01_BPS_SPLIT: Final[str] = """\
 package bpssplit
 
 import (
+\t"math/rand"
+\t"os"
+\t"strconv"
 \t"testing"
 \t"testing/quick"
 )
+
+func oracleQuickConfig() *quick.Config {
+\tseed, err := strconv.ParseInt(os.Getenv("JEZZ_BENCHMARK_SEED"), 10, 64)
+\tif err != nil || seed == 0 {
+\t\tseed = 20261202
+\t}
+\treturn &quick.Config{MaxCount: 200, Rand: rand.New(rand.NewSource(seed))}
+}
 
 func TestOracleBpsSplitBoundariesAndLargeInt64(t *testing.T) {
 \ttiers := []struct {
@@ -366,7 +387,7 @@ func TestOracleBpsSplitQuickProperty(t *testing.T) {
 \t\t}
 \t\treturn out.FeeCents+sum == gross && out.NetCents == sum
 \t}
-\tif err := quick.Check(prop, &quick.Config{MaxCount: 200}); err != nil {
+\tif err := quick.Check(prop, oracleQuickConfig()); err != nil {
 \t\tt.Fatalf("quick property falsified: %v", err)
 \t}
 }
@@ -377,9 +398,20 @@ package settle
 
 import (
 \t"fmt"
+\t"math/rand"
+\t"os"
+\t"strconv"
 \t"testing"
 \t"testing/quick"
 )
+
+func receiptQuickConfig() *quick.Config {
+\tseed, err := strconv.ParseInt(os.Getenv("JEZZ_BENCHMARK_SEED"), 10, 64)
+\tif err != nil || seed == 0 {
+\t\tseed = 20261203
+\t}
+\treturn &quick.Config{MaxCount: 200, Rand: rand.New(rand.NewSource(seed))}
+}
 
 func TestOracleRejectsUnknownFieldsAndOutOfRangeValues(t *testing.T) {
 \tbadPayloads := []string{
@@ -417,7 +449,7 @@ func TestOracleValidSettlementQuickRoundtrip(t *testing.T) {
 \t\texpectedNet := amt - (amt*bps)/10_000
 \t\treturn receipt.NetCents() == expectedNet && receipt.Validate() == nil
 \t}
-\tif err := quick.Check(prop, &quick.Config{MaxCount: 200}); err != nil {
+\tif err := quick.Check(prop, receiptQuickConfig()); err != nil {
 \t\tt.Fatalf("quick roundtrip falsified: %v", err)
 \t}
 }

@@ -54,6 +54,9 @@ _CARGO_RESULT_RE: Final[re.Pattern[str]] = re.compile(
 )
 _GO_PASS_RE: Final[re.Pattern[str]] = re.compile(r"---\s+PASS:")
 _GO_FAIL_RE: Final[re.Pattern[str]] = re.compile(r"---\s+FAIL:")
+_HOST_SCRUB_RE: Final[re.Pattern[str]] = re.compile(
+    r"/(?:private/)?(?:[Uu]sers|[Hh]ome|var/folders|[Tt]mp)/[^\s\"'`<>|\\]+"
+)
 
 type PolyglotOracleHook = Callable[
     [Path, BenchmarkTaskSpec, Sequence[InspectedUnit]],
@@ -78,6 +81,8 @@ class ArmExecutionMetrics(BaseModel):
     cache_write_tokens: NonNegativeInt = 0
     wall_clock_sec: Annotated[float, Field(ge=0.0, le=86_400.0, allow_inf_nan=False)]
     pce_remediation_rollbacks: NonNegativeInt = 0
+    artifact_rel_dir: BoundedText = ""
+    transcript_sha256: BoundedText = ""
     failure_note: BoundedText = ""
 
 
@@ -111,6 +116,7 @@ def _render_workspace_pyproject(package_name: str, jezz_root: Path) -> str:
         packages = ["src/{package_name}"]
 
         [tool.pytest.ini_options]
+        pythonpath = ["src"]
         testpaths = ["tests"]
         strict_config = true
         strict_markers = true
@@ -136,30 +142,33 @@ def _write_ws_file(ws_root: Path, rel_path: str, content: str) -> ContainedPath:
     return target
 
 
-def _isolated_uv_env() -> dict[str, str]:
-    return {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
+def _isolated_uv_env(seed: int = 0) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
+    if seed > 0:
+        env["JEZZ_BENCHMARK_SEED"] = str(seed)
+    return env
 
 
 def _sync_workspace_uv(resolved_ws: Path) -> None:
     clean_env = _isolated_uv_env()
     offline = subprocess.run(
-        ("uv", "sync", "--offline"),
+        ("uv", "sync", "--offline", "--no-install-project"),
         cwd=resolved_ws,
         env=clean_env,
         capture_output=True,
         text=True,
         check=False,
-        timeout=60.0,
+        timeout=120.0,
     )
     if offline.returncode != 0:
         online = subprocess.run(
-            ("uv", "sync"),
+            ("uv", "sync", "--no-install-project"),
             cwd=resolved_ws,
             env=clean_env,
             capture_output=True,
             text=True,
             check=False,
-            timeout=120.0,
+            timeout=180.0,
         )
         if online.returncode != 0:
             detail = (online.stderr.strip() or online.stdout.strip())[:300]
@@ -167,10 +176,35 @@ def _sync_workspace_uv(resolved_ws: Path) -> None:
             raise RuntimeError(msg)
 
 
+def _link_repo_ts_node_modules(ws_root: Path, jezz_root: Path) -> None:
+    for rel_nm in ("packages/jezz-blueprint/node_modules", "templates/typescript/node_modules"):
+        cand = ContainedPath.from_parts(jezz_root, rel_nm).resolved_path
+        tsc_bin = (
+            ContainedPath.from_parts(cand, ".bin/tsc").resolved_path if cand.is_dir() else None
+        )
+        if tsc_bin is None or not tsc_bin.is_file():
+            continue
+        shim = _write_ws_file(
+            ws_root,
+            "node_modules/.bin/tsc",
+            f'#!/bin/sh\nexec "{tsc_bin}" "$@"\n',
+        )
+        shim.resolved_path.chmod(0o755)
+        for pkg_rel in ("@types/node", "undici-types", "zod"):
+            pkg_src = ContainedPath.from_parts(cand, pkg_rel).resolved_path
+            if pkg_src.is_dir():
+                pkg_dst = ContainedPath.from_parts(ws_root, f"node_modules/{pkg_rel}").resolved_path
+                shutil.copytree(pkg_src, pkg_dst, dirs_exist_ok=True)
+        return
+
+
 def _provision_polyglot_layout(
     ws_root: Path,
     package_name: str,
     language: SupportedLanguage,
+    *,
+    jezz_root: Path | None = None,
+    sync_deps: bool = False,
 ) -> None:
     if language == SupportedLanguage.TYPESCRIPT:
         pkg_payload = {
@@ -184,8 +218,10 @@ def _provision_polyglot_layout(
                 "target": "ES2023",
                 "module": "NodeNext",
                 "moduleResolution": "NodeNext",
+                "types": ["node"],
                 "strict": True,
                 "noEmit": True,
+                "skipLibCheck": True,
                 "allowImportingTsExtensions": True,
             }
         }
@@ -193,6 +229,8 @@ def _provision_polyglot_layout(
         _write_ws_file(ws_root, "tsconfig.json", json.dumps(tsconfig_payload, indent=2) + "\n")
         ContainedPath.from_parts(ws_root, "src").resolved_path.mkdir(parents=True, exist_ok=True)
         ContainedPath.from_parts(ws_root, "tests").resolved_path.mkdir(parents=True, exist_ok=True)
+        if sync_deps and jezz_root is not None:
+            _link_repo_ts_node_modules(ws_root, jezz_root.resolve())
         return
     if language == SupportedLanguage.RUST:
         cargo_toml = f'[package]\nname = "{package_name}"\nversion = "0.1.0"\nedition = "2024"\n'
@@ -223,7 +261,13 @@ def provision_scratch_workspace(
         shutil.rmtree(ws_target.resolved_path)
     ws_target.resolved_path.mkdir(parents=True, exist_ok=True)
     if language != SupportedLanguage.PYTHON:
-        _provision_polyglot_layout(ws_target.resolved_path, package_name, language)
+        _provision_polyglot_layout(
+            ws_target.resolved_path,
+            package_name,
+            language,
+            jezz_root=jezz_root,
+            sync_deps=sync_venv,
+        )
         return ws_target
 
     _write_ws_file(
@@ -386,32 +430,9 @@ def _resolve_ts_static_check(
     tsc_bin = (
         str(local_tsc.resolved_path) if local_tsc.resolved_path.is_file() else shutil.which("tsc")
     )
-    if tsc_bin is not None:
-        return run_cmd(resolved_ws, (tsc_bin, "--noEmit", "--pretty", "false"))
-    units = discover_workspace_units(
-        resolved_ws, languages=frozenset({SupportedLanguage.TYPESCRIPT})
-    )
-    if not units:
-        return 1, "Zero TypeScript units present."
-    inspector = build_workspace_inspector(resolved_ws, units)
-    report = inspector.inspect_rough_in(units)
-    type_errs = [
-        f.code_id
-        for f in report.unwaived_violations()
-        if f.code_id in {"JBC-DBC-001", "JBC-DBC-002"}
-    ]
-    if type_errs:
-        return 1, f"TypeScript AST/CST type check failed: {type_errs}"
-    strip_js = (
-        "const { stripTypeScriptTypes } = require('node:module');"
-        "const fs = require('node:fs');"
-        "for (const f of process.argv.slice(1)) stripTypeScriptTypes(fs.readFileSync(f, 'utf8'));"
-    )
-    ts_paths = tuple(u.file_path for u in units)
-    rc, out = run_cmd(resolved_ws, ("node", "--no-warnings", "-e", strip_js, *ts_paths))
-    if rc != 0:
-        return rc, out
-    return 0, "node stripTypeScriptTypes + JBC TypeScript type annotations clean"
+    if tsc_bin is None:
+        return 127, "Required TypeScript compiler 'tsc' not found on PATH or node_modules/.bin."
+    return run_cmd(resolved_ws, (tsc_bin, "--noEmit", "--pretty", "false"))
 
 
 class UvWorkspaceVerifier:
@@ -424,40 +445,48 @@ class UvWorkspaceVerifier:
     ) -> None:
         self._timeout_sec = timeout_sec
 
-    def _run_cmd(self, ws_dir: Path, argv: tuple[str, ...]) -> tuple[int, str]:
+    def _run_cmd(
+        self, ws_dir: Path, argv: tuple[str, ...], *, seed: int = 0, extra_py_path: str = ""
+    ) -> tuple[int, str]:
+        env = _isolated_uv_env(seed)
+        if extra_py_path:
+            env["PYTHONPATH"] = extra_py_path
         try:
-            proc = subprocess.run(
+            p = subprocess.run(
                 argv,
                 cwd=ws_dir,
-                env=_isolated_uv_env(),
+                env=env,
                 capture_output=True,
                 text=True,
                 check=False,
                 timeout=self._timeout_sec,
             )
-            combined = f"{proc.stdout}\n{proc.stderr}".strip()
-            return proc.returncode, combined
+            raw = f"{p.stdout}\n{p.stderr}".strip().replace(str(ws_dir.resolve()), "<WORKSPACE>")
+            return p.returncode, _HOST_SCRUB_RE.sub("<HOST_PATH>", raw)
         except FileNotFoundError:
             return 127, f"Required executable '{argv[0]}' not found on PATH."
         except subprocess.TimeoutExpired:
             return 124, f"Timed out after {self._timeout_sec}s running {' '.join(argv)}."
 
-    def _run_uv(self, ws_dir: Path, args: tuple[str, ...]) -> tuple[int, str]:
-        return self._run_cmd(ws_dir, ("uv", "run", *args))
+    def _run_uv(self, ws_dir: Path, args: tuple[str, ...], *, seed: int = 0) -> tuple[int, str]:
+        src_dir = ContainedPath.from_parts(ws_dir, "src").resolved_path
+        return self._run_cmd(
+            ws_dir, ("uv", "run", "--no-sync", *args), seed=seed, extra_py_path=str(src_dir)
+        )
 
     def _verify_python_uv(self, resolved_ws: Path, task: BenchmarkTaskSpec) -> OracleSuiteVerdict:
         mypy_rc, mypy_out = self._run_uv(resolved_ws, ("mypy", "."))
         self_rc, _ = self._run_uv(resolved_ws, ("pytest", "-q", "tests"))
         oracle_dir = ContainedPath.from_parts(resolved_ws, "_heldout_oracle")
         oracle_file = _write_ws_file(
-            resolved_ws,
-            "_heldout_oracle/test_oracle.py",
-            task.oracle_test_source,
+            resolved_ws, "_heldout_oracle/test_oracle.py", task.oracle_test_source
         )
+        seed_args = (f"--hypothesis-seed={task.seed}",) if task.seed > 0 else ()
         try:
             oracle_rc, oracle_out = self._run_uv(
                 resolved_ws,
-                ("pytest", "-q", "-o", "testpaths=[]", oracle_file.relative_posix),
+                ("pytest", "-q", *seed_args, "-o", "testpaths=[]", oracle_file.relative_posix),
+                seed=task.seed,
             )
         finally:
             if oracle_dir.resolved_path.exists():
@@ -492,14 +521,13 @@ class UvWorkspaceVerifier:
         )
         oracle_dir = ContainedPath.from_parts(resolved_ws, "_heldout_oracle")
         oracle_file = _write_ws_file(
-            resolved_ws,
-            "_heldout_oracle/oracle.test.ts",
-            task.oracle_test_source,
+            resolved_ws, "_heldout_oracle/oracle.test.ts", task.oracle_test_source
         )
         try:
             oracle_rc, oracle_out = self._run_cmd(
                 resolved_ws,
                 ("node", "--test", oracle_file.relative_posix),
+                seed=task.seed,
             )
         finally:
             if oracle_dir.resolved_path.exists():
@@ -524,14 +552,13 @@ class UvWorkspaceVerifier:
         )
         self_rc, _ = self._run_cmd(resolved_ws, ("cargo", "test", "--quiet"))
         oracle_file = _write_ws_file(
-            resolved_ws,
-            "tests/_heldout_oracle_suite.rs",
-            task.oracle_test_source,
+            resolved_ws, "tests/_heldout_oracle_suite.rs", task.oracle_test_source
         )
         try:
             oracle_rc, oracle_out = self._run_cmd(
                 resolved_ws,
                 ("cargo", "test", "--test", "_heldout_oracle_suite"),
+                seed=task.seed,
             )
         finally:
             if oracle_file.resolved_path.exists():
@@ -558,6 +585,7 @@ class UvWorkspaceVerifier:
             oracle_rc, oracle_out = self._run_cmd(
                 resolved_ws,
                 ("go", "test", "-v", f"./{task.package_name}", "-run", "^TestOracle"),
+                seed=task.seed,
             )
         finally:
             if oracle_file.resolved_path.exists():
@@ -907,49 +935,36 @@ def grade_workspace_artifacts(
     structural = compute_structural_health(units)
     code_lines = sum(len(u.source.splitlines()) for u in units)
 
+    cited_ids: tuple[str, ...]
     if not units:
-        return ArmRunOutcome(
-            case_id=task.case_id,
-            arm=metrics.arm,
-            completed_cleanly=False,
-            jbc_occupiable=False,
-            life_safety_violations=1,
-            structural_violations=1,
-            maintainability_violations=0,
-            total_jbc_violations=2,
-            violated_code_ids=("JBC-VRF-005", "JBC-VRF-006"),
-            oracle_verdict=oracle,
-            structural=structural,
-            sdd_markdown_valid=metrics.sdd_markdown_valid,
-            spec_review_lines=metrics.spec_review_lines,
-            emitted_code_lines=0,
-            requests=metrics.requests,
-            tool_calls=metrics.tool_calls,
-            input_tokens=metrics.input_tokens,
-            output_tokens=metrics.output_tokens,
-            cache_read_tokens=metrics.cache_read_tokens,
-            cache_write_tokens=metrics.cache_write_tokens,
-            wall_clock_sec=metrics.wall_clock_sec,
-            pce_remediation_rollbacks=metrics.pce_remediation_rollbacks,
-            failure_note=metrics.failure_note or "Zero source units emitted.",
-        )
-
-    report = _inspect_workspace_full_jbc(resolved_ws, task, units, oracle)
-    unwaived = report.unwaived_violations()
-    life_safety = sum(1 for f in unwaived if f.severity == CodeSeverity.LIFE_SAFETY)
-    structural_v = sum(1 for f in unwaived if f.severity == CodeSeverity.STRUCTURAL)
-    maint_v = sum(1 for f in unwaived if f.severity == CodeSeverity.WORKMANSHIP)
-    cited_ids = tuple(sorted({f.code_id for f in unwaived}))
+        is_occ, ls_v, st_v, mn_v, tot_v = False, 1, 1, 0, 2
+        cited_ids = ("JBC-VRF-005", "JBC-VRF-006")
+        completed = False
+        note = metrics.failure_note or "Zero source units emitted."
+        code_lines = 0
+    else:
+        report = _inspect_workspace_full_jbc(resolved_ws, task, units, oracle)
+        unwaived = report.unwaived_violations()
+        is_occ = report.is_occupiable
+        ls_v = sum(1 for f in unwaived if f.severity == CodeSeverity.LIFE_SAFETY)
+        st_v = sum(1 for f in unwaived if f.severity == CodeSeverity.STRUCTURAL)
+        mn_v = sum(1 for f in unwaived if f.severity == CodeSeverity.WORKMANSHIP)
+        tot_v = len(unwaived)
+        cited_ids = tuple(sorted({f.code_id for f in unwaived}))
+        completed = metrics.completed_cleanly
+        note = metrics.failure_note
 
     return ArmRunOutcome(
         case_id=task.case_id,
         arm=metrics.arm,
-        completed_cleanly=metrics.completed_cleanly,
-        jbc_occupiable=report.is_occupiable,
-        life_safety_violations=life_safety,
-        structural_violations=structural_v,
-        maintainability_violations=maint_v,
-        total_jbc_violations=len(unwaived),
+        trial_index=task.trial_index,
+        seed=task.seed,
+        completed_cleanly=completed,
+        jbc_occupiable=is_occ,
+        life_safety_violations=ls_v,
+        structural_violations=st_v,
+        maintainability_violations=mn_v,
+        total_jbc_violations=tot_v,
         violated_code_ids=cited_ids,
         oracle_verdict=oracle,
         structural=structural,
@@ -964,5 +979,7 @@ def grade_workspace_artifacts(
         cache_write_tokens=metrics.cache_write_tokens,
         wall_clock_sec=metrics.wall_clock_sec,
         pce_remediation_rollbacks=metrics.pce_remediation_rollbacks,
-        failure_note=metrics.failure_note,
+        artifact_rel_dir=metrics.artifact_rel_dir,
+        transcript_sha256=metrics.transcript_sha256,
+        failure_note=note,
     )
