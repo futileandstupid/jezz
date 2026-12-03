@@ -12,6 +12,7 @@ from jezz.codes.ast_utils import (
     GuardedSourceUnit,
     RawDiscrepancy,
     SourceSpan,
+    SourceUnit,
     dotted_expr_name,
     is_abstract_or_overload,
     is_node_visitor_class,
@@ -329,3 +330,162 @@ def check_vrf_006(attestations: Sequence[GateAttestation]) -> list[RawDiscrepanc
             ),
         )
     ]
+
+
+_DEBUG_TRAP_CALLS: Final[frozenset[str]] = frozenset(
+    {"breakpoint", "pdb.set_trace", "ipdb.set_trace", "bdb.set_trace"}
+)
+_MUTABLE_DEFAULT_CALLS: Final[frozenset[str]] = frozenset(
+    {"list", "dict", "set", "bytearray", "deque", "collections.deque"}
+)
+_GLOBAL_PRNG_CALLS: Final[frozenset[str]] = frozenset(
+    {
+        "random.random",
+        "random.randint",
+        "random.randrange",
+        "random.choice",
+        "random.choices",
+        "random.shuffle",
+        "random.sample",
+        "random.uniform",
+        "random.gauss",
+    }
+)
+
+
+def _obs_hit(
+    code_id: str,
+    unit: SourceUnit,
+    node: ast.AST,
+    message: str,
+    remediation: str,
+    *,
+    symbol: str = "",
+) -> RawDiscrepancy:
+    return RawDiscrepancy(
+        code_id=code_id,
+        location=SourceSpan(
+            file_path=unit.file_path,
+            line=getattr(node, "lineno", 1),
+            column=getattr(node, "col_offset", 0),
+            symbol=symbol,
+        ),
+        message=message,
+        remediation=remediation,
+    )
+
+
+@jezz_callable
+def check_obs_001(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
+    """Inspect ``unit`` for JBC-OBS-001 (structured telemetry & debug trap ban)."""
+    discrepancies: list[RawDiscrepancy] = []
+    for node in unit.calls:
+        callee = dotted_expr_name(node.func)
+        if callee in _DEBUG_TRAP_CALLS:
+            discrepancies.append(
+                _obs_hit(
+                    "JBC-OBS-001",
+                    unit,
+                    node,
+                    f"Interactive debugger trap '{callee}()' left in source.",
+                    "Remove debugger trap before certification.",
+                )
+            )
+        if not unit.is_test_file and callee == "print":
+            discrepancies.append(
+                _obs_hit(
+                    "JBC-OBS-001",
+                    unit,
+                    node,
+                    "Unstructured print() call in production module.",
+                    "Emit structured log records via logging or typed return models.",
+                )
+            )
+    return discrepancies
+
+
+def _is_mutable_default_expr(expr: ast.expr | None) -> bool:
+    if expr is None:
+        return False
+    if isinstance(expr, ast.List | ast.Dict | ast.Set):
+        return True
+    return isinstance(expr, ast.Call) and dotted_expr_name(expr.func) in _MUTABLE_DEFAULT_CALLS
+
+
+@jezz_callable
+def check_obs_002(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
+    """Inspect ``unit`` for JBC-OBS-002 (no mutable default args & no global statement)."""
+    discrepancies: list[RawDiscrepancy] = []
+    for ctx in unit.callables:
+        defaults: list[ast.expr | None] = [
+            *ctx.node.args.defaults,
+            *ctx.node.args.kw_defaults,
+        ]
+        for default_expr in defaults:
+            if default_expr is not None and _is_mutable_default_expr(default_expr):
+                discrepancies.append(
+                    _obs_hit(
+                        "JBC-OBS-002",
+                        unit,
+                        default_expr,
+                        f"Callable '{ctx.qualname}' uses a mutable default argument.",
+                        "Default to None or an immutable tuple/frozenset.",
+                        symbol=ctx.qualname,
+                    )
+                )
+    for node in unit.all_nodes:
+        if isinstance(node, ast.Global):
+            names_preview = ", ".join(node.names[:8])
+            discrepancies.append(
+                _obs_hit(
+                    "JBC-OBS-002",
+                    unit,
+                    node,
+                    f"'global {names_preview}' mutates module-level state.",
+                    "Thread explicit state parameters or return immutable values.",
+                )
+            )
+    return discrepancies
+
+
+def _is_os_environ_mutation(node: ast.AST) -> bool:
+    if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store | ast.Del):
+        return dotted_expr_name(node.value) in {"os.environ", "environ"}
+    if isinstance(node, ast.Call):
+        callee = dotted_expr_name(node.func)
+        if callee == "os.putenv":
+            return True
+        if callee.startswith(("os.environ.", "environ.")):
+            method = callee.rsplit(".", maxsplit=1)[-1]
+            return method in {"pop", "popitem", "clear", "update", "setdefault"}
+    return False
+
+
+@jezz_callable
+def check_obs_003(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
+    """Inspect ``unit`` for JBC-OBS-003 (controlled nondeterminism & env isolation)."""
+    discrepancies: list[RawDiscrepancy] = []
+    for node in unit.all_nodes:
+        if isinstance(node, ast.Call):
+            callee = dotted_expr_name(node.func)
+            if callee in _GLOBAL_PRNG_CALLS:
+                discrepancies.append(
+                    _obs_hit(
+                        "JBC-OBS-003",
+                        unit,
+                        node,
+                        f"Unseeded global PRNG call '{callee}()' compromises determinism.",
+                        "Inject an explicit random.Random(seed) instance or use secrets.",
+                    )
+                )
+        if not unit.is_test_file and _is_os_environ_mutation(node):
+            discrepancies.append(
+                _obs_hit(
+                    "JBC-OBS-003",
+                    unit,
+                    node,
+                    "Direct mutation of process-global os.environ in production code.",
+                    "Pass explicit configuration objects instead of mutating os.environ.",
+                )
+            )
+    return discrepancies

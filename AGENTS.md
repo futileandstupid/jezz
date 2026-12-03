@@ -24,7 +24,7 @@
 ## Verification & Governance Commands
 - **Tests, Property-Based Suites, & Coverage Gate (`>=92%`):** `uv run pytest --cov=jezz --cov-fail-under=92`
 - **Whole-Workspace `JBC` Edition 1.3 Inspection (`30` Static + `2` Dynamic Provisions):** `uv run jezz inspect .`
-- **Polyglot Z3 Symbolic Contract Proofs:** `uv run jezz prove . --require-deductive`
+- **Polyglot Z3 Symbolic Contract Proofs:** `uv run jezz prove .` (whole-repo non-vacuity; `0` vacuous / `0` counterexamples) and `uv run jezz prove templates/{python,typescript,rust,go} --require-deductive` + `uv run jezz prove . --symbol <pure_fn> --require-deductive` across all 17 decidable pure callables (see `.github/workflows/jbc-gate.yml` Gate 6)
 - **Blueprint CAD Extraction & LVS Verification:** `uv run jezz blueprint .` and `npm --prefix packages/jezz-blueprint test`
 - **Static Type Checking (`mypy --strict`):** `uv run mypy .`
 - **Lint & Format Check:** `uv run ruff check .` and `uv run ruff format --check .`

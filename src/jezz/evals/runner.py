@@ -1,5 +1,7 @@
 """Track 4 & 17: Controlled A/B benchmark runner executing SDD Control vs. Jezz PCE Treatment."""
 
+import math
+import subprocess
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -19,7 +21,15 @@ from jezz.agents.workspace import DynamicGatePort, InProcessGateRunner
 from jezz.behaviors.taxonomy import BehaviorKind
 from jezz.codes.inspector import BuildingInspector, ManifestDependencies
 from jezz.codes.polyglot_ir import EcosystemManifest, PolyglotManifest, SupportedLanguage
-from jezz.evals.evaluators import GuardedDataset, build_track4_dataset
+from jezz.evals.evaluators import (
+    ArtifactBundleRequest,
+    GuardedDataset,
+    TranscriptSink,
+    build_track4_dataset,
+    expand_dataset_for_trials,
+    persist_arm_run_bundle,
+    wrap_model_with_transcript,
+)
 from jezz.evals.schemas import (
     AbBenchmarkComparison,
     ArmAggregateSummary,
@@ -40,6 +50,7 @@ from jezz.evals.verifier import (
 from jezz.guards import (
     BoundedText,
     BudgetExceededError,
+    ContainedPath,
     IdentifierStr,
     InstanceGuard,
     LoopBudget,
@@ -58,6 +69,7 @@ _RECOVERABLE_ARM_ERRORS = (
     AssertionError,
     ArithmeticError,
     OSError,
+    subprocess.SubprocessError,
 )
 
 
@@ -109,6 +121,17 @@ class BenchmarkHarnessDeps:
     gate_runner: DynamicGatePort
     model_factory: Callable[[], GuardedModel] | None = None
     suite_factory: Callable[[], PceModelSuite] | None = None
+    artifacts_dir: Path | None = None
+
+
+def _resolve_cfg_artifacts_dir(resolved_work: Path, raw_dir: str) -> Path | None:
+    cleaned = raw_dir.strip()
+    if not cleaned:
+        return None
+    cand = Path(cleaned)
+    if cand.is_absolute():
+        return cand.resolve()
+    return ContainedPath.from_parts(resolved_work, cleaned).resolved_path
 
 
 type GuardedHarnessDeps = Annotated[BenchmarkHarnessDeps, InstanceGuard(BenchmarkHarnessDeps)]
@@ -122,6 +145,7 @@ def default_harness_deps(
     config: BenchmarkRunConfig | None = None,
     model_factory: Callable[[], GuardedModel] | None = None,
     suite_factory: Callable[[], PceModelSuite] | None = None,
+    artifacts_dir: Path | None = None,
 ) -> GuardedHarnessDeps:
     """Construct default subprocess or in-process benchmark dependencies."""
     cfg = config or BenchmarkRunConfig()
@@ -138,14 +162,21 @@ def default_harness_deps(
         if cfg.sync_workspace_venv
         else InProcessGateRunner()
     )
+    resolved_work = work_root.resolve()
+    resolved_art = (
+        artifacts_dir.resolve()
+        if artifacts_dir is not None
+        else _resolve_cfg_artifacts_dir(resolved_work, cfg.artifacts_rel_dir)
+    )
     return BenchmarkHarnessDeps(
-        work_root=work_root.resolve(),
+        work_root=resolved_work,
         jezz_root=resolved_jezz,
         config=cfg,
         verifier=verifier,
         gate_runner=gate_runner,
         model_factory=model_factory,
         suite_factory=suite_factory,
+        artifacts_dir=resolved_art,
     )
 
 
@@ -171,6 +202,55 @@ def _resolve_sdd_arm_models(
     return active, active
 
 
+def _arm_workspace_slug(prefix: str, task: BenchmarkTaskSpec, cfg: BenchmarkRunConfig) -> str:
+    if task.trial_index > 0 or cfg.trials_per_case > 1:
+        return f"{prefix}_{task.case_id}_t{task.trial_index}"
+    return f"{prefix}_{task.case_id}"
+
+
+def _maybe_persist_bundle(
+    deps: BenchmarkHarnessDeps,
+    arm: BenchmarkArm,
+    task: BenchmarkTaskSpec,
+    ws_path: Path,
+    sink: TranscriptSink | None,
+) -> tuple[str, str]:
+    if deps.artifacts_dir is None or sink is None:
+        return "", ""
+    req = ArtifactBundleRequest(
+        artifacts_root=deps.artifacts_dir,
+        suite_slug=deps.config.suite_slug,
+        arm=arm,
+        task=task,
+        ws_dir=ws_path,
+        jezz_root=deps.jezz_root,
+    )
+    return persist_arm_run_bundle(req, tuple(sink.turns))
+
+
+def _wrap_opt_model(model: GuardedModel | None, sink: TranscriptSink) -> GuardedModel | None:
+    return wrap_model_with_transcript(model, sink) if model is not None else None
+
+
+def _wrap_pce_suite_transcript(suite: PceModelSuite, sink: TranscriptSink) -> PceModelSuite:
+    w = wrap_model_with_transcript
+    wo = _wrap_opt_model
+    return PceModelSuite(
+        frame_model=w(suite.frame_model, sink),
+        inspect_model=w(suite.inspect_model, sink),
+        specify_model=w(suite.specify_model, sink),
+        instrument_model=w(suite.instrument_model, sink),
+        synthesize_model=w(suite.synthesize_model, sink),
+        hypothesize_model=w(suite.hypothesize_model, sink),
+        refactor_model=wo(suite.refactor_model, sink),
+        decompose_model=wo(suite.decompose_model, sink),
+        inspect_env_model=wo(suite.inspect_env_model, sink),
+        consult_model=wo(suite.consult_model, sink),
+        curate_memory_model=wo(suite.curate_memory_model, sink),
+        provision_model=wo(suite.provision_model, sink),
+    )
+
+
 @jezz_callable
 async def run_sdd_control_case(
     task: BenchmarkTaskSpec,
@@ -180,13 +260,17 @@ async def run_sdd_control_case(
     """Execute one benchmark Case under the Marketed Prose 'SDD' Control Arm."""
     ws = provision_scratch_workspace(
         deps.work_root,
-        f"sdd_{task.case_id}",
+        _arm_workspace_slug("sdd", task, deps.config),
         task.package_name,
         deps.jezz_root,
         sync_venv=deps.config.sync_workspace_venv,
         language=task.language,
     )
     arch_model, impl_model = _resolve_sdd_arm_models(model, deps)
+    sink = TranscriptSink() if deps.artifacts_dir is not None else None
+    if sink is not None:
+        arch_model = wrap_model_with_transcript(arch_model, sink)
+        impl_model = wrap_model_with_transcript(impl_model, sink)
     t0 = time.perf_counter()
     try:
         tel = await execute_sdd_prose_pipeline(
@@ -195,6 +279,7 @@ async def run_sdd_control_case(
             impl_model,
             deps.config,
             architect_model=arch_model,
+            gate_runner=deps.gate_runner,
         )
         elapsed = time.perf_counter() - t0
         metrics = ArmExecutionMetrics(
@@ -224,6 +309,9 @@ async def run_sdd_control_case(
             raise
         elapsed = time.perf_counter() - t0
         metrics = _failed_arm_metrics(BenchmarkArm.SDD_PROSE, 0, elapsed, note)
+    art_dir, sha = _maybe_persist_bundle(deps, BenchmarkArm.SDD_PROSE, task, ws.resolved_path, sink)
+    if art_dir or sha:
+        metrics = metrics.model_copy(update={"artifact_rel_dir": art_dir, "transcript_sha256": sha})
     outcome = grade_workspace_artifacts(ws.resolved_path, task, metrics, deps.verifier)
     _record_outcome_telemetry(outcome)
     return outcome
@@ -306,7 +394,7 @@ async def run_pce_treatment_case(
     """Execute one benchmark Case under the Jezz PCE + JBC v1.3 Treatment Arm."""
     ws = provision_scratch_workspace(
         deps.work_root,
-        f"pce_{task.case_id}",
+        _arm_workspace_slug("pce", task, deps.config),
         task.package_name,
         deps.jezz_root,
         sync_venv=deps.config.sync_workspace_venv,
@@ -331,8 +419,12 @@ async def run_pce_treatment_case(
             BehaviorKind.DELEGATE: synth_cap,
         },
     )
+    suite = _build_isolated_model_suite(model, deps)
+    sink = TranscriptSink() if deps.artifacts_dir is not None else None
+    if sink is not None:
+        suite = _wrap_pce_suite_transcript(suite, sink)
     orchestrator = PceWorkflowOrchestrator(
-        _build_isolated_model_suite(model, deps),
+        suite,
         inspector=_build_pce_inspector(ws.resolved_path, task.package_name, task.language),
         gate_runner=deps.gate_runner,
         budget=budget,
@@ -371,9 +463,29 @@ async def run_pce_treatment_case(
             raise
         elapsed = time.perf_counter() - t0
         metrics = _failed_arm_metrics(BenchmarkArm.JEZZ_PCE, mandate_lines, elapsed, note)
+    art_dir, sha = _maybe_persist_bundle(deps, BenchmarkArm.JEZZ_PCE, task, ws.resolved_path, sink)
+    if art_dir or sha:
+        metrics = metrics.model_copy(update={"artifact_rel_dir": art_dir, "transcript_sha256": sha})
     outcome = grade_workspace_artifacts(ws.resolved_path, task, metrics, deps.verifier)
     _record_outcome_telemetry(outcome)
     return outcome
+
+
+def _compute_trial_rate_stddev(
+    outcomes: Sequence[ArmRunOutcome],
+    predicate: Callable[[ArmRunOutcome], bool],
+) -> float:
+    by_trial: dict[int, list[float]] = {}
+    for item in outcomes:
+        by_trial.setdefault(item.trial_index, []).append(1.0 if predicate(item) else 0.0)
+    if len(by_trial) <= 1:
+        return 0.0
+    rates = [sum(vals) / len(vals) for vals in by_trial.values() if vals]
+    if len(rates) <= 1:
+        return 0.0
+    mean_r = sum(rates) / len(rates)
+    variance = sum((r - mean_r) ** 2 for r in rates) / (len(rates) - 1)
+    return round(min(1.0, math.sqrt(max(0.0, variance))), 4)
 
 
 @icontract.require(lambda outcomes: len(outcomes) >= 1)
@@ -381,13 +493,21 @@ async def run_pce_treatment_case(
 @jezz_callable
 def summarize_arm_outcomes(
     arm: BenchmarkArm,
-    outcomes: Annotated[Sequence[ArmRunOutcome], Field(min_length=1, max_length=64)],
+    outcomes: Annotated[Sequence[ArmRunOutcome], Field(min_length=1, max_length=256)],
+    *,
+    trials_per_case: Annotated[int, Field(ge=1, le=16)] | None = None,
+    base_seed: Annotated[int, Field(ge=0, le=1_000_000_000_000)] = 0,
 ) -> ArmAggregateSummary:
     """Aggregate JBC safety, held-out oracle survival, complexity, and cost across cases."""
     n = len(outcomes)
+    inferred_trials = max(1, len({o.trial_index for o in outcomes}))
+    eff_trials = trials_per_case if trials_per_case is not None else inferred_trials
+    eff_seed = base_seed if base_seed > 0 else min((o.seed for o in outcomes), default=0)
     return ArmAggregateSummary(
         arm=arm,
         cases_total=n,
+        trials_per_case=eff_trials,
+        base_seed=eff_seed,
         cases_jbc_occupiable=sum(1 for o in outcomes if o.jbc_occupiable),
         cases_zero_life_safety=sum(1 for o in outcomes if o.life_safety_violations == 0),
         cases_oracle_passed=sum(1 for o in outcomes if o.oracle_verdict.passed),
@@ -412,6 +532,12 @@ def summarize_arm_outcomes(
         total_cache_read_tokens=sum(o.cache_read_tokens for o in outcomes),
         total_cache_write_tokens=sum(o.cache_write_tokens for o in outcomes),
         mean_wall_clock_sec=round(sum(o.wall_clock_sec for o in outcomes) / n, 2),
+        trial_oracle_pass_stddev=_compute_trial_rate_stddev(
+            outcomes, lambda o: o.oracle_verdict.passed
+        ),
+        trial_jbc_occupiable_stddev=_compute_trial_rate_stddev(
+            outcomes, lambda o: o.jbc_occupiable
+        ),
     )
 
 
@@ -425,7 +551,12 @@ async def run_ab_benchmark(
     control_model: GuardedModel | None = None,
 ) -> AbBenchmarkComparison:
     """Run controlled pydantic-evals A/B evaluation across Control (SDD) and Treatment (PCE)."""
-    active_ds = dataset if dataset is not None else build_track4_dataset()
+    raw_ds = dataset if dataset is not None else build_track4_dataset()
+    active_ds = expand_dataset_for_trials(
+        raw_ds,
+        trials_per_case=deps.config.trials_per_case,
+        base_seed=deps.config.base_seed,
+    )
     active_ctrl_model = control_model if control_model is not None else model
 
     async def _control_sdd_task(spec: BenchmarkTaskSpec) -> ArmRunOutcome:
@@ -449,24 +580,33 @@ async def run_ab_benchmark(
     ctrl_outcomes = tuple(c.output for c in ctrl_report.cases)
     treat_outcomes = tuple(c.output for c in treat_report.cases)
     diff_rendered = treat_report.render(width=140, baseline=ctrl_report)[:65_000]
+    t_cnt = deps.config.trials_per_case
+    b_seed = deps.config.base_seed
 
     return AbBenchmarkComparison(
         dataset_name=active_ds.name,
         model_label=model_label,
         prompt_cache_mode=deps.config.prompt_cache_mode,
-        control_summary=summarize_arm_outcomes(BenchmarkArm.SDD_PROSE, ctrl_outcomes),
-        treatment_summary=summarize_arm_outcomes(BenchmarkArm.JEZZ_PCE, treat_outcomes),
+        control_summary=summarize_arm_outcomes(
+            BenchmarkArm.SDD_PROSE, ctrl_outcomes, trials_per_case=t_cnt, base_seed=b_seed
+        ),
+        treatment_summary=summarize_arm_outcomes(
+            BenchmarkArm.JEZZ_PCE, treat_outcomes, trials_per_case=t_cnt, base_seed=b_seed
+        ),
         control_outcomes=ctrl_outcomes,
         treatment_outcomes=treat_outcomes,
         pydantic_evals_diff_table=diff_rendered,
     )
 
 
-def _format_case_row(ctrl: ArmRunOutcome, treat: ArmRunOutcome) -> str:
+def _format_case_row(
+    ctrl: ArmRunOutcome, treat: ArmRunOutcome, *, multi_trial: bool = False
+) -> str:
     c_codes = ",".join(ctrl.violated_code_ids[:4]) or "0"
     t_codes = ",".join(treat.violated_code_ids[:4]) or "0"
+    cid = f"{ctrl.case_id}@t{ctrl.trial_index + 1}" if multi_trial else ctrl.case_id
     return (
-        f"| `{ctrl.case_id}` "
+        f"| `{cid}` "
         f"| `{ctrl.life_safety_violations}` / `{ctrl.total_jbc_violations}` ({c_codes}) "
         f"| `{treat.life_safety_violations}` / `{treat.total_jbc_violations}` ({t_codes}) "
         f"| `{ctrl.oracle_verdict.passed}` ({ctrl.oracle_verdict.survival_rate:.0%}) "
@@ -574,11 +714,12 @@ def format_ab_benchmark_markdown(comparison: AbBenchmarkComparison) -> BoundedTe
         ),
         "| :--- | :---: | :---: | :---: | :---: | :---: |",
     ]
-    by_id_treat = {o.case_id: o for o in comparison.treatment_outcomes}
+    multi = c.trials_per_case > 1 or any(o.trial_index > 0 for o in comparison.control_outcomes)
+    by_key_treat = {(o.case_id, o.trial_index): o for o in comparison.treatment_outcomes}
     for ctrl in comparison.control_outcomes:
-        treat = by_id_treat.get(ctrl.case_id)
+        treat = by_key_treat.get((ctrl.case_id, ctrl.trial_index))
         if treat is not None:
-            lines.append(_format_case_row(ctrl, treat))
+            lines.append(_format_case_row(ctrl, treat, multi_trial=multi))
     lines.extend(
         [
             "",

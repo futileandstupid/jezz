@@ -1,6 +1,7 @@
 """Deterministic auditor recomputing published metrics from raw telemetry (INV-029-02)."""
 
 import argparse
+import hashlib
 import io
 import sys
 from collections.abc import Sequence
@@ -12,7 +13,7 @@ from pydantic import BaseModel, Field
 from jezz.agents.caching import compute_effective_billed_input_tokens
 from jezz.evals.cross_provider import ProviderMatrixComparison
 from jezz.evals.runner import summarize_arm_outcomes
-from jezz.evals.schemas import AbBenchmarkComparison, BenchmarkArm
+from jezz.evals.schemas import AbBenchmarkComparison, ArmRunOutcome, BenchmarkArm
 from jezz.guards import (
     STRICT_FROZEN_CONFIG,
     WIRE_TUPLE_VALIDATOR,
@@ -21,6 +22,7 @@ from jezz.guards import (
     FiniteFloat,
     IdentifierStr,
     InstanceGuard,
+    LoopBudget,
     NonNegativeInt,
     PositiveInt,
     jezz_callable,
@@ -32,7 +34,14 @@ _DEFAULT_METRICS_FILE: Final[Path] = ContainedPath.from_parts(
     _BENCHMARKS_DIR, "published_metrics.json"
 ).resolved_path
 _RESULTS_DIR_NAME: Final[str] = "results"
-_PYTHON_DATASET_NAME: Final[str] = "jezz_track4_sdd_vs_pce"
+_PYTHON_DATASET_PREFIX: Final[str] = "jezz_track4_sdd_vs_pce"
+_WAVE_21C_STEM_PREFIX: Final[str] = "wave_21c_"
+_TRANSCRIPT_FILE_NAME: Final[str] = "transcript.json"
+_WORKSPACE_SUBDIR_NAME: Final[str] = "workspace"
+_SHA256_HEX_LEN: Final[int] = 64
+_PERCENT_SCALE: Final[float] = 100.0
+_CACHE_READ_UNBILLED_WEIGHT: Final[float] = 0.9
+_ROUNDING_SLACK_TOKENS: Final[int] = 2
 _TOLERANCE: Final[float] = 0.15
 
 
@@ -107,6 +116,12 @@ class PublishedMetricsBundle(BaseModel):
         WIRE_TUPLE_VALIDATOR,
         Field(max_length=16),
     ] = ()
+    wave_21c_raw_files: Annotated[
+        tuple[IdentifierStr, ...],
+        WIRE_TUPLE_VALIDATOR,
+        Field(max_length=16),
+    ] = ()
+    wave_21c_artifacts_dir: BoundedText = ""
     wave_21a_polyglot_ab: Annotated[
         tuple[PolyglotWaveCell, ...],
         WIRE_TUPLE_VALIDATOR,
@@ -120,7 +135,7 @@ class PublishedMetricsBundle(BaseModel):
     ]
     headline_claims: Annotated[
         dict[IdentifierStr, FiniteFloat],
-        Field(min_length=1, max_length=64),
+        Field(min_length=1, max_length=256),
     ]
 
 
@@ -144,10 +159,12 @@ class ClaimVerificationReport(BaseModel):
     verdicts: Annotated[
         tuple[ClaimCheckVerdict, ...],
         WIRE_TUPLE_VALIDATOR,
-        Field(max_length=64),
+        Field(max_length=256),
     ]
     billed_accounting_consistent: bool
     raw_wave_21b_consistent: bool = True
+    raw_wave_21c_consistent: bool = True
+    wave_21c_transcripts_verified: NonNegativeInt = 0
     audit_errata: BoundedText = ""
 
     @property
@@ -156,6 +173,7 @@ class ClaimVerificationReport(BaseModel):
         return (
             self.billed_accounting_consistent
             and self.raw_wave_21b_consistent
+            and self.raw_wave_21c_consistent
             and all(v.passed for v in self.verdicts)
         )
 
@@ -167,6 +185,8 @@ class ClaimVerificationReport(BaseModel):
             f"# Jezz Empirical Telemetry Audit (`{banner}`)",
             f"- **0.1x Cache Billing Consistent:** `{self.billed_accounting_consistent}`",
             f"- **Raw Wave 21B Outcome/Summary Integrity:** `{self.raw_wave_21b_consistent}`",
+            f"- **Raw Wave 21C Outcome & SHA-256 Transcript Integrity:** "
+            f"`{self.raw_wave_21c_consistent}` (`{self.wave_21c_transcripts_verified}` bundles)",
         ]
         if self.audit_errata:
             lines.append(f"- **Audit Qualification:** {self.audit_errata}")
@@ -190,7 +210,36 @@ def _pct_delta(new_val: float, base_val: float) -> float:
     if base_val == 0.0:
         msg = "base_val must be non-zero when computing percentage delta."
         raise ValueError(msg)
-    return ((new_val - base_val) / base_val) * 100.0
+    return ((new_val - base_val) / base_val) * _PERCENT_SCALE
+
+
+def _sum_billed_tokens(outcomes: Sequence[ArmRunOutcome]) -> float:
+    return sum(
+        compute_effective_billed_input_tokens(
+            o.input_tokens, o.cache_read_tokens, o.cache_write_tokens
+        )
+        for o in outcomes
+    )
+
+
+def _mean_weighted_latency(
+    comparisons: Sequence[AbBenchmarkComparison],
+    *,
+    treatment: bool,
+) -> float:
+    total_n = max(
+        1,
+        sum(
+            (c.treatment_summary if treatment else c.control_summary).cases_total
+            for c in comparisons
+        ),
+    )
+    weighted = sum(
+        (c.treatment_summary if treatment else c.control_summary).mean_wall_clock_sec
+        * (c.treatment_summary if treatment else c.control_summary).cases_total
+        for c in comparisons
+    )
+    return weighted / total_n
 
 
 def _compute_polyglot_claims(cells: Sequence[PolyglotWaveCell]) -> dict[str, float]:
@@ -211,26 +260,28 @@ def _compute_polyglot_claims(cells: Sequence[PolyglotWaveCell]) -> dict[str, flo
     sdd_lat = sum(c.sdd_mean_latency_sec * c.cases for c in cells) / total_cases
     pce_lat = sum(c.pce_mean_latency_sec * c.cases for c in cells) / total_cases
     return {
-        "polyglot_pce_occupancy_pct": (pce_occ / total_cases) * 100.0,
-        "polyglot_sdd_occupancy_pct": (sdd_occ / total_cases) * 100.0,
+        "polyglot_pce_occupancy_pct": (pce_occ / total_cases) * _PERCENT_SCALE,
+        "polyglot_sdd_occupancy_pct": (sdd_occ / total_cases) * _PERCENT_SCALE,
         "polyglot_sdd_total_violations": float(sdd_viol),
         "polyglot_pce_total_violations": float(pce_viol),
-        "polyglot_sdd_oracle_escape_pct": (sdd_oracle_fail / total_cases) * 100.0,
+        "polyglot_sdd_oracle_escape_pct": (sdd_oracle_fail / total_cases) * _PERCENT_SCALE,
         "polyglot_spec_compression_x": sdd_spec / pce_spec,
-        "polyglot_pce_cache_hit_pct": (pce_cache / pce_gross) * 100.0,
+        "polyglot_pce_cache_hit_pct": (pce_cache / pce_gross) * _PERCENT_SCALE,
         "polyglot_billed_input_delta_pct": _pct_delta(pce_billed, sdd_billed),
         "polyglot_output_token_delta_pct": _pct_delta(pce_out, sdd_out),
         "polyglot_latency_delta_pct": _pct_delta(pce_lat, sdd_lat),
     }
 
 
-def _load_and_audit_wave_21b_comparisons(
+def _load_and_audit_raw_comparisons(
     rel_files: Sequence[str],
     anchor_dir: Path,
 ) -> tuple[tuple[AbBenchmarkComparison, ...], bool]:
     comparisons: list[AbBenchmarkComparison] = []
     consistent = True
+    budget = LoopBudget(max_steps=64)
     for rel in rel_files:
+        budget.tick()
         cpath = ContainedPath.from_parts(anchor_dir, rel)
         matrix = ProviderMatrixComparison.model_validate_json(read_bounded_text(cpath))
         for comp in matrix.comparisons:
@@ -246,6 +297,84 @@ def _load_and_audit_wave_21b_comparisons(
     return tuple(comparisons), consistent
 
 
+def _verify_single_outcome_bundle(lang_art_root: Path, outcome: ArmRunOutcome) -> bool:
+    if len(outcome.transcript_sha256) != _SHA256_HEX_LEN or not outcome.artifact_rel_dir:
+        return False
+    bundle_dir = ContainedPath.from_parts(lang_art_root, outcome.artifact_rel_dir).resolved_path
+    ws_dir = ContainedPath.from_parts(bundle_dir, _WORKSPACE_SUBDIR_NAME).resolved_path
+    if not ws_dir.is_dir():
+        return False
+    transcript_cpath = ContainedPath.from_parts(bundle_dir, _TRANSCRIPT_FILE_NAME)
+    if not transcript_cpath.resolved_path.is_file():
+        return False
+    digest = hashlib.sha256(read_bounded_text(transcript_cpath).encode("utf-8")).hexdigest()
+    return digest == outcome.transcript_sha256
+
+
+def _audit_wave_21c_bundles(
+    rel_files: Sequence[str],
+    artifacts_rel_dir: str,
+    anchor_dir: Path,
+) -> tuple[int, bool]:
+    if not rel_files or not artifacts_rel_dir.strip():
+        return 0, True
+    art_base = ContainedPath.from_parts(anchor_dir, artifacts_rel_dir.strip()).resolved_path
+    verified = 0
+    budget = LoopBudget(max_steps=1024)
+    for rel in rel_files:
+        lang_slug = Path(rel).stem.removeprefix(_WAVE_21C_STEM_PREFIX)
+        lang_root = ContainedPath.from_parts(art_base, lang_slug).resolved_path
+        matrix = ProviderMatrixComparison.model_validate_json(
+            read_bounded_text(ContainedPath.from_parts(anchor_dir, rel))
+        )
+        for comp in matrix.comparisons:
+            for outcome in (*comp.control_outcomes, *comp.treatment_outcomes):
+                budget.tick()
+                if not _verify_single_outcome_bundle(lang_root, outcome):
+                    return verified, False
+                verified += 1
+    return verified, True
+
+
+def _compute_cost_delta_claims(
+    prefix: str,
+    ctrl_outs: Sequence[ArmRunOutcome],
+    treat_outs: Sequence[ArmRunOutcome],
+    tiered_comps: Sequence[AbBenchmarkComparison],
+    uniform_comps: Sequence[AbBenchmarkComparison],
+) -> dict[str, float]:
+    t_ctrl = [o for c in tiered_comps for o in c.control_outcomes]
+    t_treat = [o for c in tiered_comps for o in c.treatment_outcomes]
+    u_ctrl = [o for c in uniform_comps for o in c.control_outcomes]
+    u_treat = [o for c in uniform_comps for o in c.treatment_outcomes]
+    claims = {
+        f"{prefix}_gross_input_delta_pct": _pct_delta(
+            sum(o.input_tokens for o in treat_outs),
+            sum(o.input_tokens for o in ctrl_outs),
+        ),
+        f"{prefix}_billed_input_delta_pct": _pct_delta(
+            _sum_billed_tokens(treat_outs),
+            _sum_billed_tokens(ctrl_outs),
+        ),
+        f"{prefix}_output_token_delta_pct": _pct_delta(
+            sum(o.output_tokens for o in treat_outs),
+            sum(o.output_tokens for o in ctrl_outs),
+        ),
+    }
+    if t_ctrl:
+        claims[f"{prefix}_tiered_billed_input_delta_pct"] = _pct_delta(
+            _sum_billed_tokens(t_treat), _sum_billed_tokens(t_ctrl)
+        )
+        claims[f"{prefix}_tiered_output_token_delta_pct"] = _pct_delta(
+            sum(o.output_tokens for o in t_treat), sum(o.output_tokens for o in t_ctrl)
+        )
+    if u_ctrl:
+        claims[f"{prefix}_uniform_billed_input_delta_pct"] = _pct_delta(
+            _sum_billed_tokens(u_treat), _sum_billed_tokens(u_ctrl)
+        )
+    return claims
+
+
 def _compute_comparison_slice_claims(
     prefix: str,
     comparisons: Sequence[AbBenchmarkComparison],
@@ -254,7 +383,8 @@ def _compute_comparison_slice_claims(
         return {}
     ctrl_outs = [o for c in comparisons for o in c.control_outcomes]
     treat_outs = [o for c in comparisons for o in c.treatment_outcomes]
-    tiered = [c for c in comparisons if c.model_label.startswith("claude_tiered")]
+    tiered = [c for c in comparisons if "tiered" in c.model_label]
+    uniform = [c for c in comparisons if "tiered" not in c.model_label]
     t_ctrl = [o for c in tiered for o in c.control_outcomes]
     t_treat = [o for c in tiered for o in c.treatment_outcomes]
 
@@ -262,43 +392,10 @@ def _compute_comparison_slice_claims(
     n_tier = max(1, len(t_ctrl))
     pce_gross = max(1, sum(o.input_tokens for o in treat_outs))
     pce_cache = sum(o.cache_read_tokens for o in treat_outs)
-    t_sdd_billed = sum(
-        compute_effective_billed_input_tokens(
-            o.input_tokens, o.cache_read_tokens, o.cache_write_tokens
-        )
-        for o in t_ctrl
-    )
-    t_pce_billed = sum(
-        compute_effective_billed_input_tokens(
-            o.input_tokens, o.cache_read_tokens, o.cache_write_tokens
-        )
-        for o in t_treat
-    )
-    sdd_lat = (
-        sum(
-            c.control_summary.mean_wall_clock_sec * c.control_summary.cases_total
-            for c in comparisons
-        )
-        / n_all
-    )
-    pce_lat = (
-        sum(
-            c.treatment_summary.mean_wall_clock_sec * c.treatment_summary.cases_total
-            for c in comparisons
-        )
-        / n_all
-    )
-    t_sdd_lat = (
-        sum(c.control_summary.mean_wall_clock_sec * c.control_summary.cases_total for c in tiered)
-        / n_tier
-    )
-    t_pce_lat = (
-        sum(
-            c.treatment_summary.mean_wall_clock_sec * c.treatment_summary.cases_total
-            for c in tiered
-        )
-        / n_tier
-    )
+    sdd_lat = _mean_weighted_latency(comparisons, treatment=False)
+    pce_lat = _mean_weighted_latency(comparisons, treatment=True)
+    t_sdd_lat = _mean_weighted_latency(tiered, treatment=False)
+    t_pce_lat = _mean_weighted_latency(tiered, treatment=True)
     treat_spec = max(1, sum(o.spec_review_lines for o in treat_outs))
     t_treat_spec = max(1, sum(o.spec_review_lines for o in t_treat))
 
@@ -306,74 +403,98 @@ def _compute_comparison_slice_claims(
         f"{prefix}_sdd_oracle_pass_pct": (
             sum(1 for o in ctrl_outs if o.oracle_verdict.passed) / n_all
         )
-        * 100.0,
+        * _PERCENT_SCALE,
         f"{prefix}_sdd_mypy_pass_pct": (
             sum(1 for o in ctrl_outs if o.oracle_verdict.mypy_strict_passed) / n_all
         )
-        * 100.0,
+        * _PERCENT_SCALE,
         f"{prefix}_pce_mypy_pass_pct": (
             sum(1 for o in treat_outs if o.oracle_verdict.mypy_strict_passed) / n_all
         )
-        * 100.0,
+        * _PERCENT_SCALE,
         f"{prefix}_sdd_self_tests_pass_pct": (
             sum(1 for o in ctrl_outs if o.oracle_verdict.self_tests_passed) / n_all
         )
-        * 100.0,
+        * _PERCENT_SCALE,
         f"{prefix}_pce_overall_oracle_pass_pct": (
             sum(1 for o in treat_outs if o.oracle_verdict.passed) / n_all
         )
-        * 100.0,
+        * _PERCENT_SCALE,
         f"{prefix}_pce_tiered_oracle_pass_pct": (
             sum(1 for o in t_treat if o.oracle_verdict.passed) / n_tier
         )
-        * 100.0,
+        * _PERCENT_SCALE,
         f"{prefix}_pce_overall_occupancy_pct": (
             sum(1 for o in treat_outs if o.jbc_occupiable) / n_all
         )
-        * 100.0,
+        * _PERCENT_SCALE,
         f"{prefix}_pce_tiered_occupancy_pct": (sum(1 for o in t_treat if o.jbc_occupiable) / n_tier)
-        * 100.0,
+        * _PERCENT_SCALE,
         f"{prefix}_sdd_occupancy_pct": (sum(1 for o in ctrl_outs if o.jbc_occupiable) / n_all)
-        * 100.0,
+        * _PERCENT_SCALE,
         f"{prefix}_sdd_total_violations": float(sum(o.total_jbc_violations for o in ctrl_outs)),
+        f"{prefix}_pce_total_violations": float(sum(o.total_jbc_violations for o in treat_outs)),
         f"{prefix}_spec_compression_x": sum(o.spec_review_lines for o in ctrl_outs) / treat_spec,
         f"{prefix}_tiered_spec_compression_x": sum(o.spec_review_lines for o in t_ctrl)
         / t_treat_spec,
-        f"{prefix}_pce_cache_hit_pct": (pce_cache / pce_gross) * 100.0,
-        f"{prefix}_output_token_delta_pct": _pct_delta(
-            sum(o.output_tokens for o in treat_outs), sum(o.output_tokens for o in ctrl_outs)
-        ),
-        f"{prefix}_tiered_output_token_delta_pct": _pct_delta(
-            sum(o.output_tokens for o in t_treat), sum(o.output_tokens for o in t_ctrl)
-        ),
-        f"{prefix}_tiered_billed_input_delta_pct": _pct_delta(t_pce_billed, t_sdd_billed),
+        f"{prefix}_pce_cache_hit_pct": (pce_cache / pce_gross) * _PERCENT_SCALE,
         f"{prefix}_latency_delta_pct": _pct_delta(pce_lat, sdd_lat),
         f"{prefix}_tiered_latency_delta_pct": _pct_delta(t_pce_lat, t_sdd_lat),
+        **_compute_cost_delta_claims(prefix, ctrl_outs, treat_outs, tiered, uniform),
     }
 
 
-def _compute_wave_21b_raw_claims(
+def _compute_wave_raw_claims(
+    wave_tag: str,
     comparisons: Sequence[AbBenchmarkComparison],
 ) -> dict[str, float]:
-    py_comps = [c for c in comparisons if c.dataset_name == _PYTHON_DATASET_NAME]
-    poly_comps = [c for c in comparisons if c.dataset_name != _PYTHON_DATASET_NAME]
+    py_comps = [c for c in comparisons if c.dataset_name.startswith(_PYTHON_DATASET_PREFIX)]
+    poly_comps = [c for c in comparisons if not c.dataset_name.startswith(_PYTHON_DATASET_PREFIX)]
     return {
-        **_compute_comparison_slice_claims("wave_21b", poly_comps),
-        **_compute_comparison_slice_claims("wave_21b_py", py_comps),
-        **_compute_comparison_slice_claims("wave_21b_4lang", comparisons),
+        **_compute_comparison_slice_claims(wave_tag, poly_comps),
+        **_compute_comparison_slice_claims(f"{wave_tag}_py", py_comps),
+        **_compute_comparison_slice_claims(f"{wave_tag}_4lang", comparisons),
     }
 
 
 def _verify_billed_input_formula(cells: Sequence[PolyglotWaveCell]) -> bool:
     for c in cells:
-        exp_sdd = round(c.sdd_gross_input_tokens - 0.9 * c.sdd_cache_read_tokens)
-        exp_pce = round(c.pce_gross_input_tokens - 0.9 * c.pce_cache_read_tokens)
+        exp_sdd = round(
+            c.sdd_gross_input_tokens - _CACHE_READ_UNBILLED_WEIGHT * c.sdd_cache_read_tokens
+        )
+        exp_pce = round(
+            c.pce_gross_input_tokens - _CACHE_READ_UNBILLED_WEIGHT * c.pce_cache_read_tokens
+        )
         if (
-            abs(exp_sdd - c.sdd_billed_input_tokens) > 2
-            or abs(exp_pce - c.pce_billed_input_tokens) > 2
+            abs(exp_sdd - c.sdd_billed_input_tokens) > _ROUNDING_SLACK_TOKENS
+            or abs(exp_pce - c.pce_billed_input_tokens) > _ROUNDING_SLACK_TOKENS
         ):
             return False
     return True
+
+
+def _build_claim_verdicts(
+    published_claims: dict[str, float],
+    recomputed: dict[str, float],
+) -> tuple[tuple[ClaimCheckVerdict, ...], bool]:
+    verdicts: list[ClaimCheckVerdict] = []
+    all_present = True
+    for key, pub_val in sorted(published_claims.items()):
+        if key not in recomputed:
+            all_present = False
+            continue
+        rec_val = recomputed[key]
+        diff = abs(pub_val - rec_val)
+        verdicts.append(
+            ClaimCheckVerdict(
+                claim_key=key,
+                published=round(pub_val, 4),
+                recomputed=round(rec_val, 4),
+                abs_diff=round(diff, 4),
+                passed=(diff <= _TOLERANCE),
+            )
+        )
+    return tuple(verdicts), all_present
 
 
 @jezz_callable
@@ -386,12 +507,19 @@ def verify_published_bundle(
     w4 = bundle.python_wave_4_summary
     probes = bundle.track_11_oss_ratchet_probes
     n_probes = max(1, len(probes))
-    w21b_comps, raw_ok = _load_and_audit_wave_21b_comparisons(
+    w21b_comps, raw_21b_ok = _load_and_audit_raw_comparisons(
         bundle.wave_21b_raw_files, raw_anchor_dir
+    )
+    w21c_comps, raw_21c_ok = _load_and_audit_raw_comparisons(
+        bundle.wave_21c_raw_files, raw_anchor_dir
+    )
+    verified_bundles, bundles_ok = _audit_wave_21c_bundles(
+        bundle.wave_21c_raw_files, bundle.wave_21c_artifacts_dir, raw_anchor_dir
     )
     recomputed = {
         **_compute_polyglot_claims(bundle.wave_21a_polyglot_ab),
-        **_compute_wave_21b_raw_claims(w21b_comps),
+        **_compute_wave_raw_claims("wave_21b", w21b_comps),
+        **_compute_wave_raw_claims("wave_21c", w21c_comps),
         "wave_4d_sdd_violation_delta_pct": _pct_delta(
             w4.wave_4d_sdd_violations, w4.wave_4b_sdd_violations
         ),
@@ -405,28 +533,15 @@ def verify_published_bundle(
             sum(1 for p in probes if p.is_occupancy_sealed and p.post_unwaived_violations == 0)
             / n_probes
         )
-        * 100.0,
+        * _PERCENT_SCALE,
     }
-    verdicts: list[ClaimCheckVerdict] = []
-    for key, pub_val in sorted(bundle.headline_claims.items()):
-        if key not in recomputed:
-            raw_ok = False
-            continue
-        rec_val = recomputed[key]
-        diff = abs(pub_val - rec_val)
-        verdicts.append(
-            ClaimCheckVerdict(
-                claim_key=key,
-                published=round(pub_val, 4),
-                recomputed=round(rec_val, 4),
-                abs_diff=round(diff, 4),
-                passed=(diff <= _TOLERANCE),
-            )
-        )
+    verdicts, keys_ok = _build_claim_verdicts(bundle.headline_claims, recomputed)
     return ClaimVerificationReport(
-        verdicts=tuple(verdicts),
+        verdicts=verdicts,
         billed_accounting_consistent=_verify_billed_input_formula(bundle.wave_21a_polyglot_ab),
-        raw_wave_21b_consistent=raw_ok,
+        raw_wave_21b_consistent=(raw_21b_ok and keys_ok),
+        raw_wave_21c_consistent=(raw_21c_ok and bundles_ok and keys_ok),
+        wave_21c_transcripts_verified=verified_bundles,
         audit_errata=bundle.audit_errata,
     )
 

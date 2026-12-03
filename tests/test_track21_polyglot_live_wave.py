@@ -12,7 +12,7 @@ import pytest
 from jezz import __version__
 from jezz.agents.polyglot_gates import TypeScriptSubprocessGateRunner
 from jezz.agents.workspace import WorkspaceSandbox
-from jezz.codes import GateKind, SupportedLanguage, discover_workspace_units
+from jezz.codes import SupportedLanguage, discover_workspace_units
 from jezz.evals.polyglot_tasks import build_non_python_benchmark_cases
 from jezz.evals.verifier import UvWorkspaceVerifier, provision_scratch_workspace
 from jezz.guards import ContainedPath, read_bounded_text
@@ -137,9 +137,9 @@ def _ensure_node_ts_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
 def test_v040_version_alignment_and_track21_report_hygiene() -> None:
     root = _repo_root()
     pyproject = tomllib.loads(read_bounded_text(ContainedPath.from_parts(root, "pyproject.toml")))
-    assert __version__ == "0.7.0"
-    assert pyproject["project"]["version"] == "0.7.0"
-    assert SERVER_VERSION == "0.7.0"
+    assert __version__ == "0.7.1"
+    assert pyproject["project"]["version"] == "0.7.1"
+    assert SERVER_VERSION == "0.7.1"
 
     report_path = ContainedPath.from_parts(root, "docs/track-21-polyglot-live-benchmark.md")
     assert report_path.resolved_path.is_file()
@@ -159,7 +159,7 @@ def test_v040_version_alignment_and_track21_report_hygiene() -> None:
     assert checkbox_token not in report_text
 
 
-def test_ts_gate_runner_and_verifier_strip_types_fallback(
+def test_ts_gate_runner_and_verifier_fail_closed_without_tsc_and_verify_with_tsc(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -172,12 +172,48 @@ def test_ts_gate_runner_and_verifier_strip_types_fallback(
     )
 
     root = _repo_root()
-    ws = provision_scratch_workspace(
+    ws_no_tsc = provision_scratch_workspace(
         tmp_path,
-        "ts_probe",
+        "ts_probe_missing_tsc",
         "bps_split_ts",
         root,
         sync_venv=False,
+        language=SupportedLanguage.TYPESCRIPT,
+    ).resolved_path
+    ContainedPath.from_parts(ws_no_tsc, "src/bps_split.ts").resolved_path.write_text(
+        _VALID_BPS_TS,
+        encoding="utf-8",
+    )
+    ContainedPath.from_parts(ws_no_tsc, "tests/bps_split.test.ts").resolved_path.write_text(
+        _VALID_BPS_TEST_TS,
+        encoding="utf-8",
+    )
+
+    units_no_tsc = discover_workspace_units(
+        ws_no_tsc, languages=frozenset({SupportedLanguage.TYPESCRIPT})
+    )
+    sb_no_tsc = WorkspaceSandbox(
+        repo_root=ws_no_tsc,
+        authorized_files=frozenset({"src/bps_split.ts", "tests/bps_split.test.ts"}),
+    )
+    gate_runner = TypeScriptSubprocessGateRunner(timeout_sec=30.0)
+    dyn_att, missing_static = gate_runner.run_gates(sb_no_tsc, units_no_tsc)
+    assert dyn_att.passed is True
+    assert missing_static.passed is False
+    assert missing_static.exit_code == 127
+    assert missing_static.tool_name == "tsc"
+
+    ts_task = build_non_python_benchmark_cases()[0][0]
+    verifier = UvWorkspaceVerifier(timeout_sec=30.0)
+    missing_verdict = verifier.verify_workspace(ws_no_tsc, ts_task)
+    assert missing_verdict.mypy_strict_passed is False
+
+    ws = provision_scratch_workspace(
+        tmp_path,
+        "ts_probe_with_tsc",
+        "bps_split_ts",
+        root,
+        sync_venv=True,
         language=SupportedLanguage.TYPESCRIPT,
     ).resolved_path
     ContainedPath.from_parts(ws, "src/bps_split.ts").resolved_path.write_text(
@@ -188,30 +224,23 @@ def test_ts_gate_runner_and_verifier_strip_types_fallback(
         _VALID_BPS_TEST_TS,
         encoding="utf-8",
     )
-
     units = discover_workspace_units(ws, languages=frozenset({SupportedLanguage.TYPESCRIPT}))
     sandbox = WorkspaceSandbox(
         repo_root=ws,
         authorized_files=frozenset({"src/bps_split.ts", "tests/bps_split.test.ts"}),
     )
-    gate_runner = TypeScriptSubprocessGateRunner(timeout_sec=30.0)
-    dyn_att, static_att = gate_runner.run_gates(sandbox, units)
-    assert dyn_att.gate_kind == GateKind.DYNAMIC_SUITE
-    assert dyn_att.passed is True
-    assert static_att.gate_kind == GateKind.STATIC_TYPES
-    assert static_att.passed is True
-    assert static_att.tool_name in {"node-strip-types", "tsc"}
+    dyn_ok, static_ok = gate_runner.run_gates(sandbox, units)
+    assert dyn_ok.passed is True
+    assert static_ok.passed is True
+    assert static_ok.tool_name == "tsc"
 
-    ts_task = build_non_python_benchmark_cases()[0][0]
-    verifier = UvWorkspaceVerifier(timeout_sec=30.0)
     verdict = verifier.verify_workspace(ws, ts_task)
     assert verdict.passed is True
     assert verdict.mypy_strict_passed is True
     assert verdict.self_tests_passed is True
 
-    # Non-erasable enum construct triggers stripTypeScriptTypes non-zero exit when tsc is absent.
-    ContainedPath.from_parts(ws, "src/non_erasable.ts").resolved_path.write_text(
-        "export enum BadRuntimeEnum { Alpha = 1, Beta = 2 }\n",
+    ContainedPath.from_parts(ws, "src/type_mismatch.ts").resolved_path.write_text(
+        'export const badCount: number = "not_a_number";\n',
         encoding="utf-8",
     )
     bad_verdict = verifier.verify_workspace(ws, ts_task)

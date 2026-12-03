@@ -12,9 +12,14 @@ from pydantic_ai import Agent, ModelRetry, UsageLimits
 from pydantic_ai.messages import InstructionPart
 
 from jezz.agents.caching import resolve_cache_model_settings
+from jezz.agents.schemas import FilePatchArtifact
 from jezz.agents.specialists import GuardedModel
+from jezz.agents.workspace import DynamicGatePort, WorkspaceSandbox
+from jezz.codes.discovery import discover_workspace_units
+from jezz.codes.inspector import load_workspace_units
 from jezz.codes.polyglot_ir import (
     LANGUAGE_DISPLAY_NAMES,
+    InspectedUnit,
     SupportedLanguage,
     detect_language_for_path,
 )
@@ -274,14 +279,64 @@ def build_sdd_tasks_agent(
     )
 
 
+def _run_sdd_draft_verification(
+    resolved_ws: Path,
+    language: SupportedLanguage,
+    gate_runner: DynamicGatePort,
+    draft_written: set[str],
+    patches: list[FilePatchArtifact],
+) -> str:
+    lang_label = LANGUAGE_DISPLAY_NAMES[language]
+    if not patches:
+        return "ERROR: Provide at least one FilePatchArtifact to verify."
+    for patch in patches:
+        if not _is_valid_sdd_patch_path(patch.file_path, language):
+            return (
+                f"ERROR: '{patch.file_path}' is not a valid relative {lang_label} source/test path."
+            )
+    current = {p.file_path for p in patches}
+    for stale in sorted(draft_written - current):
+        stale_target = ContainedPath.from_parts(resolved_ws, stale).resolved_path
+        if stale_target.is_file():
+            stale_target.unlink()
+    draft_written.clear()
+    for patch in patches:
+        written = _write_contained_file(resolved_ws, patch.file_path, patch.source_code)
+        draft_written.add(written.relative_posix)
+    units: tuple[InspectedUnit, ...] = (
+        load_workspace_units(resolved_ws, target_dirs=("src", "tests"))
+        if language == SupportedLanguage.PYTHON
+        else discover_workspace_units(resolved_ws, languages=frozenset({language}))
+    )
+    sandbox = WorkspaceSandbox(resolved_ws, authorized_files=frozenset(draft_written))
+    atts = gate_runner.run_gates(sandbox, units)
+    ws_str = str(resolved_ws)
+    lines = [
+        f"{att.gate_kind.upper()} ({att.tool_name}, exit={att.exit_code}): "
+        f"{'PASS' if att.passed else 'FAIL'} — {att.summary.replace(ws_str, '<WORKSPACE>')[:480]}"
+        for att in atts
+    ]
+    return "\n".join(lines)[:4096]
+
+
 @jezz_callable
 def build_sdd_implement_agent(
     model: GuardedModel,
     *,
     language: SupportedLanguage = SupportedLanguage.PYTHON,
+    ws_dir: Path | None = None,
+    gate_runner: Annotated[DynamicGatePort, InstanceGuard(DynamicGatePort)] | None = None,
 ) -> GuardedSddAgent[SddImplementationBundle]:
-    """Build Stage 4 SDD implementation agent with leading static constitution."""
+    """Build Stage 4 SDD implementation agent with optional ecosystem verify tool."""
     lang_label = LANGUAGE_DISPLAY_NAMES[language]
+    has_verify = ws_dir is not None and gate_runner is not None
+    verify_guidance = (
+        " Call `verify_workspace_draft` on your candidate `patches` to execute the ecosystem "
+        "static typechecker/compiler and unit test suite, fix any reported errors, and return "
+        "the final `SddImplementationBundle` once checks pass."
+        if has_verify
+        else ""
+    )
     agent = Agent[None, SddImplementationBundle](
         model,
         output_type=SddImplementationBundle,
@@ -294,12 +349,23 @@ def build_sdd_implement_agent(
                     f"Stage 4 (/speckit.implement, {lang_label}): Implement all {lang_label} "
                     "source files and unit tests strictly from `spec.md`, `design.md`, and "
                     "`tasks.md`, and return `completed_tasks_markdown` with every task marked "
-                    "`- [x]`."
+                    f"`- [x]`.{verify_guidance}"
                 ),
                 name="sdd_stage_role",
             ),
         ),
     )
+    if ws_dir is not None and gate_runner is not None:
+        resolved_ws = ws_dir.resolve()
+        draft_written: set[str] = set()
+
+        @agent.tool_plain
+        def verify_workspace_draft(patches: list[FilePatchArtifact]) -> str:
+            """Write candidate patches and run ecosystem compiler/typecheck and unit tests."""
+            return _run_sdd_draft_verification(
+                resolved_ws, language, gate_runner, draft_written, patches
+            )
+
     validator_fn = _make_sdd_bundle_validator(language)
     if callable(validator_fn):
         agent.output_validator(validator_fn)
@@ -339,6 +405,7 @@ async def execute_sdd_prose_pipeline(
     config: BenchmarkRunConfig,
     *,
     architect_model: GuardedModel | None = None,
+    gate_runner: Annotated[DynamicGatePort, InstanceGuard(DynamicGatePort)] | None = None,
 ) -> SddPipelineTelemetry:
     """Execute the 4-stage marketed SDD workflow (`spec.md -> design.md -> tasks.md -> code`)."""
     resolved_ws = ws_dir.resolve()
@@ -372,8 +439,14 @@ async def execute_sdd_prose_pipeline(
         f"# design.md\n{s2.design_markdown}\n\n"
         f"# tasks.md\n{s3.tasks_markdown}"
     )
+    active_gate = gate_runner if config.sdd_enable_verify_tool else None
     s4, u4 = await _run_sdd_stage(
-        build_sdd_implement_agent(model, language=lang),
+        build_sdd_implement_agent(
+            model,
+            language=lang,
+            ws_dir=resolved_ws if active_gate is not None else None,
+            gate_runner=active_gate,
+        ),
         impl_prompt,
         config,
     )

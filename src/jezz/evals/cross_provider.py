@@ -779,7 +779,19 @@ async def _execute_single_matrix_suite(
 ) -> AbBenchmarkComparison:
     suite_dir = ContainedPath.from_parts(resolved_root, suite.suite_label)
     suite_dir.resolved_path.mkdir(parents=True, exist_ok=True)
-    suite_cfg = cfg_template.model_copy(update={"prompt_cache_mode": suite.routing.prompt_cache})
+    raw_art = cfg_template.artifacts_rel_dir.strip()
+    shared_art = (
+        Path(raw_art).resolve()
+        if raw_art and Path(raw_art).is_absolute()
+        else (ContainedPath.from_parts(resolved_root, raw_art).resolved_path if raw_art else None)
+    )
+    suite_cfg = cfg_template.model_copy(
+        update={
+            "prompt_cache_mode": suite.routing.prompt_cache,
+            "suite_slug": suite.suite_label,
+            "artifacts_rel_dir": "",
+        }
+    )
     ctrl_name = suite.routing.synthesize
     deps = default_harness_deps(
         suite_dir.resolved_path,
@@ -787,6 +799,7 @@ async def _execute_single_matrix_suite(
         config=suite_cfg,
         model_factory=lambda: model_resolver(ctrl_name),
         suite_factory=lambda: suite.routing.build_suite(model_resolver),
+        artifacts_dir=shared_art,
     )
     summary = suite.routing.summary_label()
     label_str = f"{suite.suite_label} ({summary}@{suite.routing.prompt_cache})"

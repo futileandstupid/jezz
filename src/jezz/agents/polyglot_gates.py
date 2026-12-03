@@ -2,6 +2,7 @@
 
 import os
 import re
+import shutil
 import subprocess
 import time
 import tomllib
@@ -210,19 +211,15 @@ def _group_ts_package_roots(repo_root: Path, ts_files: Sequence[str]) -> tuple[P
     return tuple(roots)
 
 
-_NODE_STRIP_TS_SCRIPT: Final[str] = (
-    "const { stripTypeScriptTypes } = require('node:module');"
-    "const fs = require('node:fs');"
-    "for (const f of process.argv.slice(1)) { stripTypeScriptTypes(fs.readFileSync(f, 'utf8')); }"
-)
+def _resolve_tsc_binary(pkg_root: Path, workspace_root: Path | None = None) -> str | None:
+    return _resolve_local_node_bin(pkg_root, "tsc", workspace_root) or shutil.which("tsc")
 
 
 def _build_tsc_argv(
+    tsc_bin: str,
     pkg_root: Path,
     ts_files: Sequence[str],
-    workspace_root: Path | None = None,
 ) -> tuple[str, ...]:
-    tsc_bin = _resolve_local_node_bin(pkg_root, "tsc", workspace_root) or "tsc"
     has_tsconfig = ContainedPath.from_parts(pkg_root, "tsconfig.json").resolved_path.is_file()
     if has_tsconfig or not ts_files:
         return tsc_bin, "--noEmit", "--pretty", "false"
@@ -306,21 +303,24 @@ def _run_ts_package_gates(
         workspace_root=workspace_root,
     )
     static_targets = pkg_scoped or pkg_ts
+    tsc_bin = _resolve_tsc_binary(pkg_root, workspace_root)
+    if tsc_bin is None:
+        static_att = _failed_attestation(
+            GateKind.STATIC_TYPES,
+            "tsc",
+            127,
+            0.05,
+            "Required TypeScript compiler 'tsc' not found on PATH or node_modules/.bin.",
+            timeout_sec * 1000.0,
+        )
+        return dyn_att, static_att
     static_spec = _SubprocessGateSpec(
-        argv=_build_tsc_argv(pkg_root, static_targets, workspace_root),
+        argv=_build_tsc_argv(tsc_bin, pkg_root, static_targets),
         gate_kind=GateKind.STATIC_TYPES,
         tool_name="tsc",
         fallback_checks=max(1, len(static_targets or pkg_ts)),
     )
     static_att = _run_subprocess_gate(pkg_root, static_spec, timeout_sec)
-    if static_att.exit_code == 127 and static_targets:
-        node_spec = _SubprocessGateSpec(
-            argv=("node", "--no-warnings", "-e", _NODE_STRIP_TS_SCRIPT, *static_targets),
-            gate_kind=GateKind.STATIC_TYPES,
-            tool_name="node-strip-types",
-            fallback_checks=len(static_targets),
-        )
-        static_att = _run_subprocess_gate(pkg_root, node_spec, timeout_sec)
     return dyn_att, static_att
 
 

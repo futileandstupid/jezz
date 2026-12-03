@@ -324,7 +324,7 @@ class InspectionReport(BaseModel):
     auto_detected_triggers: Annotated[frozenset[CodeTrigger], Field(min_length=1, max_length=5)]
     effective_code_ids: Annotated[frozenset[IdentifierStr], Field(min_length=1, max_length=256)]
     section_verdicts: Annotated[tuple[CodeSectionVerdict, ...], Field(min_length=1, max_length=256)]
-    findings: Annotated[tuple[InspectionFinding, ...], Field(max_length=1_000_000)] = ()
+    findings: Annotated[tuple[InspectionFinding, ...], Field(max_length=5_000_000)] = ()
 
     @model_validator(mode="after")
     def _validate_report_integrity(self) -> Self:

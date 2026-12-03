@@ -31,9 +31,22 @@ TS_SCOPE_BOUNDARIES: Final[frozenset[str]] = frozenset(
     }
 )
 
-_TS_CHILD_PROCESS_SPECS: Final[frozenset[str]] = frozenset({"child_process", "node:child_process"})
+_TS_TRACKED_MOD_SPECS: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "child_process": "child_process",
+        "node:child_process": "child_process",
+        "fs": "fs",
+        "node:fs": "fs",
+        "fs/promises": "fs.promises",
+        "node:fs/promises": "fs.promises",
+        "path": "path",
+        "node:path": "path",
+        "undici": "undici",
+    }
+)
+_TS_GLOBAL_ROOTS: Final[frozenset[str]] = frozenset({"globalThis", "window", "global", "self"})
 _TS_BANNED_EXEC_SINKS: Final[frozenset[str]] = frozenset(
-    {"eval", "Function", "child_process.exec", "child_process.execSync", "exec"}
+    {"eval", "Function", "child_process.exec", "child_process.execSync", "exec", "execSync"}
 )
 _TS_SHELL_OPT_SINKS: Final[frozenset[str]] = frozenset(
     {
@@ -47,7 +60,9 @@ _TS_SHELL_OPT_SINKS: Final[frozenset[str]] = frozenset(
         "execFileSync",
     }
 )
-_TS_SHELL_TRUE_RE: Final[re.Pattern[str]] = re.compile(r"\bshell\s*:\s*true\b")
+_TS_SHELL_TRUE_RE: Final[re.Pattern[str]] = re.compile(
+    r"""(?:\bshell\b|["']shell["']|\[\s*["'`]shell["'`]\s*])\s*:\s*(?!false\b|undefined\b|0\b|""\b|''\b)\S"""
+)
 _TS_SQL_METHODS: Final[frozenset[str]] = frozenset({"query", "execute", "raw", "exec"})
 TS_RAW_FS_SINKS: Final[frozenset[str]] = frozenset(
     {
@@ -76,11 +91,13 @@ def _type_node_has_any(type_node: ts.Node | None) -> bool:
     )
 
 
-def _ts_callee_name(call_node: ts.Node) -> str:
-    fn = call_node.child_by_field_name("function")
-    if fn is None:
-        return ""
-    return re.sub(r"\s+", "", node_text(fn))[:256]
+def _normalize_ts_global_prefix(canonical: str) -> str:
+    head, dot, tail = canonical.partition(".")
+    if dot and head in _TS_GLOBAL_ROOTS:
+        return tail
+    if canonical == "undici.fetch":
+        return "fetch"
+    return canonical
 
 
 def _resolve_ts_alias_str(raw: str, aliases: Mapping[str, str]) -> str:
@@ -88,9 +105,72 @@ def _resolve_ts_alias_str(raw: str, aliases: Mapping[str, str]) -> str:
         return ""
     head, dot, tail = raw.partition(".")
     mapped = aliases.get(head)
-    if mapped is None:
-        return raw
-    return f"{mapped}.{tail}" if dot else mapped
+    resolved = (f"{mapped}.{tail}" if dot else mapped) if mapped is not None else raw
+    return _normalize_ts_global_prefix(resolved)
+
+
+def _extract_ts_require_spec(call_node: ts.Node) -> str | None:
+    fn = call_node.child_by_field_name("function")
+    args = call_node.child_by_field_name("arguments")
+    if fn is None or args is None or not args.named_children:
+        return None
+    if node_text(fn).strip() != "require":
+        return None
+    spec = unquote_cst_string(node_text(args.named_children[0])).strip()
+    return _TS_TRACKED_MOD_SPECS.get(spec)
+
+
+def _extract_ts_index_prop(idx_node: ts.Node | None, str_consts: Mapping[str, str]) -> str:
+    if idx_node is None:
+        return ""
+    if idx_node.type in {"string", "template_string"} and "${" not in node_text(idx_node):
+        return unquote_cst_string(node_text(idx_node)).strip()
+    if idx_node.type == "identifier":
+        return str_consts.get(node_text(idx_node).strip(), "")
+    return ""
+
+
+def _canonical_ts_prop_access(
+    node: ts.Node,
+    aliases: Mapping[str, str],
+    str_consts: Mapping[str, str],
+    remaining_depth: int,
+) -> str:
+    obj = _canonical_ts_expr(
+        node.child_by_field_name("object"),
+        aliases,
+        str_consts,
+        remaining_depth=remaining_depth - 1,
+    )
+    if node.type == "member_expression":
+        prop_n = node.child_by_field_name("property")
+        prop = node_text(prop_n).strip() if prop_n is not None else ""
+        return _resolve_ts_alias_str(f"{obj}.{prop}" if obj else prop, aliases)
+    prop = _extract_ts_index_prop(node.child_by_field_name("index"), str_consts)
+    return _resolve_ts_alias_str(f"{obj}.{prop}", aliases) if (obj and prop) else ""
+
+
+def _canonical_ts_expr(
+    node: ts.Node | None,
+    aliases: Mapping[str, str],
+    str_consts: Mapping[str, str],
+    *,
+    remaining_depth: int = 16,
+) -> str:
+    if node is None or remaining_depth <= 0:
+        return ""
+    if node.type == "parenthesized_expression" and node.named_children:
+        return _canonical_ts_expr(
+            node.named_children[0], aliases, str_consts, remaining_depth=remaining_depth - 1
+        )
+    if node.type == "identifier":
+        return _resolve_ts_alias_str(node_text(node).strip(), aliases)
+    if node.type == "call_expression":
+        req_mod = _extract_ts_require_spec(node)
+        return req_mod if req_mod is not None else ""
+    if node.type in {"member_expression", "subscript_expression"}:
+        return _canonical_ts_prop_access(node, aliases, str_consts, remaining_depth)
+    return re.sub(r"\s+", "", node_text(node))[:256]
 
 
 def _bind_ts_identifier_children(node: ts.Node, target: str, aliases: dict[str, str]) -> None:
@@ -99,65 +179,113 @@ def _bind_ts_identifier_children(node: ts.Node, target: str, aliases: dict[str, 
             aliases[node_text(child).strip()] = target
 
 
-def _record_ts_import_specifier(sub: ts.Node, aliases: dict[str, str]) -> None:
+def _record_ts_import_specifier(sub: ts.Node, mod_canon: str, aliases: dict[str, str]) -> None:
     orig_n = sub.child_by_field_name("name")
     alias_n = sub.child_by_field_name("alias")
     orig = node_text(orig_n).strip() if orig_n is not None else ""
     local = node_text(alias_n).strip() if alias_n is not None else orig
     if orig and local:
-        aliases[local] = f"child_process.{orig}"
+        aliases[local] = _normalize_ts_global_prefix(f"{mod_canon}.{orig}")
 
 
-def _record_ts_child_process_import(stmt: ts.Node, aliases: dict[str, str]) -> None:
+def _record_ts_tracked_import(stmt: ts.Node, aliases: dict[str, str]) -> None:
     src_node = stmt.child_by_field_name("source")
     if src_node is None:
         return
-    if unquote_cst_string(node_text(src_node)).strip() not in _TS_CHILD_PROCESS_SPECS:
+    mod_canon = _TS_TRACKED_MOD_SPECS.get(unquote_cst_string(node_text(src_node)).strip())
+    if mod_canon is None:
         return
     for sub in iter_cst_nodes(stmt):
         if sub.type in {"namespace_import", "import_clause"}:
-            _bind_ts_identifier_children(sub, "child_process", aliases)
+            _bind_ts_identifier_children(sub, mod_canon, aliases)
         if sub.type == "import_specifier":
-            _record_ts_import_specifier(sub, aliases)
+            _record_ts_import_specifier(sub, mod_canon, aliases)
 
 
-def _extract_ts_var_rebind(node: ts.Node) -> tuple[str, str] | None:
+def _pair_from_ts_pattern_child(
+    child: ts.Node,
+    v_node: ts.Node,
+) -> tuple[str, ts.Node, str] | None:
+    if child.type == "shorthand_property_identifier_pattern":
+        ident = node_text(child).strip()
+        return (ident, v_node, ident) if ident else None
+    if child.type != "pair_pattern":
+        return None
+    k_n = child.child_by_field_name("key")
+    val_n = child.child_by_field_name("value")
+    key = unquote_cst_string(node_text(k_n)).strip() if k_n is not None else ""
+    lhs = node_text(val_n).strip() if (val_n and val_n.type == "identifier") else ""
+    return (lhs, v_node, key) if (key and lhs) else None
+
+
+def _extract_ts_object_pattern_pairs(
+    pat_node: ts.Node,
+    v_node: ts.Node,
+) -> list[tuple[str, ts.Node, str]]:
+    pairs: list[tuple[str, ts.Node, str]] = []
+    for child in pat_node.named_children:
+        entry = _pair_from_ts_pattern_child(child, v_node)
+        if entry is not None:
+            pairs.append(entry)
+    return pairs
+
+
+def _collect_ts_declarator_entries(
+    node: ts.Node,
+    str_consts: dict[str, str],
+    rebinds: list[tuple[str, ts.Node, str]],
+) -> None:
     n_node = node.child_by_field_name("name")
     v_node = node.child_by_field_name("value")
-    if n_node is None or v_node is None or n_node.type != "identifier":
-        return None
+    if n_node is None or v_node is None:
+        return
+    if n_node.type == "object_pattern":
+        rebinds.extend(_extract_ts_object_pattern_pairs(n_node, v_node))
+        return
+    if n_node.type != "identifier":
+        return
     lhs = node_text(n_node).strip()
-    rhs_txt = re.sub(r"\s+", "", node_text(v_node))
-    if rhs_txt in {'require("child_process")', 'require("node:child_process")'}:
-        return lhs, "child_process"
-    if v_node.type in {"identifier", "member_expression"}:
-        return lhs, rhs_txt[:256]
-    return None
+    if v_node.type in {"string", "template_string"} and "${" not in node_text(v_node):
+        str_consts[lhs] = unquote_cst_string(node_text(v_node)).strip()[:256]
+        return
+    rebinds.append((lhs, v_node, ""))
+
+
+def _is_ts_trackable_alias(resolved: str) -> bool:
+    return (
+        resolved in {"fetch", "eval", "Function", "exec", "execSync"}
+        or resolved in _TS_SHELL_OPT_SINKS
+        or resolved in TS_RAW_FS_SINKS
+        or resolved.startswith(("child_process", "fs", "path"))
+    )
 
 
 def _propagate_ts_rebinds(
-    rebinds: Sequence[tuple[str, str]],
+    rebinds: Sequence[tuple[str, ts.Node, str]],
     aliases: dict[str, str],
+    str_consts: Mapping[str, str],
 ) -> None:
     for _ in range(3):
-        for lhs, rhs in rebinds:
-            resolved = _resolve_ts_alias_str(rhs, aliases)
-            if lhs != resolved and resolved.startswith("child_process"):
-                aliases[lhs] = resolved
+        for lhs, rhs_node, attr_suffix in rebinds:
+            base = _canonical_ts_expr(rhs_node, aliases, str_consts)
+            if not base:
+                continue
+            full = _normalize_ts_global_prefix(f"{base}.{attr_suffix}" if attr_suffix else base)
+            if lhs != full and _is_ts_trackable_alias(full):
+                aliases[lhs] = full
 
 
-def _collect_ts_exec_aliases(root: ts.Node) -> Mapping[str, str]:
+def _collect_ts_exec_aliases(root: ts.Node) -> tuple[Mapping[str, str], Mapping[str, str]]:
     aliases: dict[str, str] = {}
-    rebinds: list[tuple[str, str]] = []
+    str_consts: dict[str, str] = {}
+    rebinds: list[tuple[str, ts.Node, str]] = []
     for node in iter_cst_nodes(root):
         if node.type == "import_statement":
-            _record_ts_child_process_import(node, aliases)
+            _record_ts_tracked_import(node, aliases)
         if node.type == "variable_declarator":
-            pair = _extract_ts_var_rebind(node)
-            if pair is not None and pair[1]:
-                rebinds.append(pair)
-    _propagate_ts_rebinds(rebinds, aliases)
-    return MappingProxyType(aliases)
+            _collect_ts_declarator_entries(node, str_consts, rebinds)
+    _propagate_ts_rebinds(rebinds, aliases, str_consts)
+    return MappingProxyType(aliases), MappingProxyType(str_consts)
 
 
 def _check_ts_catch_node(file_path: str, node: ts.Node, _is_test: bool) -> list[RawDiscrepancy]:
@@ -583,8 +711,9 @@ def _check_ts_call_node(
     call: ts.Node,
     is_test: bool,
     aliases: Mapping[str, str],
+    str_consts: Mapping[str, str],
 ) -> list[RawDiscrepancy]:
-    callee = _resolve_ts_alias_str(_ts_callee_name(call), aliases)
+    callee = _canonical_ts_expr(call.child_by_field_name("function"), aliases, str_consts)
     args_node = call.child_by_field_name("arguments")
     args_txt = node_text(args_node) if args_node is not None else "()"
     first_arg = _first_named_arg(args_node)
@@ -620,11 +749,11 @@ def scan_typescript_cst_hazards(
     is_test: bool = False,
 ) -> list[RawDiscrepancy]:
     """Scan a TypeScript CST ``root`` for Articles I-VI node-level discrepancies."""
-    aliases = _collect_ts_exec_aliases(root)
+    aliases, str_consts = _collect_ts_exec_aliases(root)
     out: list[RawDiscrepancy] = []
     for node in iter_cst_nodes(root):
         if node.type == "call_expression":
-            out.extend(_check_ts_call_node(file_path, node, is_test, aliases))
+            out.extend(_check_ts_call_node(file_path, node, is_test, aliases, str_consts))
             continue
         scanner = _TS_NODE_SCANNERS.get(node.type)
         if scanner is not None:

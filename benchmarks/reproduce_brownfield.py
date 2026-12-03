@@ -41,7 +41,7 @@ _DEFAULT_LOCKFILE: Final[Path] = ContainedPath.from_parts(
     _BENCHMARKS_DIR, "brownfield_corpus.lock.json"
 ).resolved_path
 
-_TIER_ORDER: Final[dict[str, int]] = {"smoke": 1, "core": 2, "full": 3}
+_TIER_ORDER: Final[dict[str, int]] = {"smoke": 1, "core": 2, "full": 3, "monorepo": 4}
 
 
 class ReproTier(StrEnum):
@@ -50,6 +50,7 @@ class ReproTier(StrEnum):
     SMOKE = "smoke"
     CORE = "core"
     FULL = "full"
+    MONOREPO = "monorepo"
 
 
 class CorpusRepoEntry(BaseModel):
@@ -98,6 +99,8 @@ class RepoReproOutcome(BaseModel):
     observed_loc: NonNegativeInt
     recorded_loc: PositiveInt
     life_safety_violations: NonNegativeInt
+    recorded_life_safety: NonNegativeInt = 0
+    metrics_match: bool = True
     total_violations: NonNegativeInt
     ast_symbols: NonNegativeInt
     elapsed_ms: Annotated[FiniteFloat, Field(ge=0.0)]
@@ -119,6 +122,11 @@ class BrownfieldReproReport(BaseModel):
     def all_rulings_matched(self) -> bool:
         """Return True iff every audited repository matched its expected occupancy ruling."""
         return all(item.ruling_matches for item in self.outcomes)
+
+    @property
+    def all_metrics_matched(self) -> bool:
+        """Return True iff every audited repo matched recorded unit, LOC, and LIFE_SAFETY counts."""
+        return all(item.ruling_matches and item.metrics_match for item in self.outcomes)
 
     @jezz_callable
     def to_markdown(self) -> BoundedText:
@@ -159,7 +167,7 @@ def _run_git_checked(checkout: Path, git_args: Sequence[str], *, check: bool = T
         check=check,
         capture_output=True,
         text=True,
-        timeout=180,
+        timeout=600,
     )
     return proc.returncode == 0
 
@@ -207,6 +215,12 @@ def audit_pinned_checkout(entry: CorpusRepoEntry, repo_dir: Path) -> RepoReproOu
         observed_loc=total_loc,
         recorded_loc=entry.recorded_loc,
         life_safety_violations=life_safety,
+        recorded_life_safety=entry.recorded_life_safety,
+        metrics_match=(
+            len(units) == entry.recorded_units
+            and total_loc == entry.recorded_loc
+            and life_safety == entry.recorded_life_safety
+        ),
         total_violations=len(unwaived),
         ast_symbols=ast_syms,
         elapsed_ms=elapsed_ms,
@@ -271,6 +285,7 @@ def run_repro_cli(
     )
     parser.add_argument("--repo-id", dest="repo_ids", action="append", default=None)
     parser.add_argument("--local-checkout", dest="local_checkouts", action="append", default=None)
+    parser.add_argument("--strict-metrics", action="store_true", default=False)
     parser.add_argument("--format", dest="fmt", choices=("markdown", "json"), default="markdown")
     ns = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -284,7 +299,8 @@ def run_repro_cli(
     rendered = report.model_dump_json(indent=2) if ns.fmt == "json" else report.to_markdown()
     out.write(f"{rendered}\n")
     out.flush()
-    return 0 if report.all_rulings_matched else 1
+    ok = report.all_metrics_matched if bool(ns.strict_metrics) else report.all_rulings_matched
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

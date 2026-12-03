@@ -41,7 +41,7 @@ from jezz.guards import (
     jezz_callable,
 )
 
-_SAFE_GIT_REF_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/~^-]{0,254}$")
+_SAFE_GIT_REF_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/~^-]{0,254}\Z")
 _FORBIDDEN_REF_TOKENS: Final[tuple[str, ...]] = ("..", "@{", "//")
 
 type GuardedInspector = Annotated[BuildingInspector, InstanceGuard(BuildingInspector)]

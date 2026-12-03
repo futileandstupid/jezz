@@ -168,9 +168,9 @@ class ManifestDependencies(BaseModel):
 
     model_config = STRICT_FROZEN_CONFIG
 
-    runtime_roots: Annotated[frozenset[IdentifierStr], Field(max_length=1024)] = frozenset()
-    dev_roots: Annotated[frozenset[IdentifierStr], Field(max_length=1024)] = frozenset()
-    workspace_roots: Annotated[frozenset[IdentifierStr], Field(max_length=256)] = frozenset()
+    runtime_roots: Annotated[frozenset[IdentifierStr], Field(max_length=4096)] = frozenset()
+    dev_roots: Annotated[frozenset[IdentifierStr], Field(max_length=4096)] = frozenset()
+    workspace_roots: Annotated[frozenset[IdentifierStr], Field(max_length=10_000)] = frozenset()
 
 
 @jezz_callable
@@ -466,7 +466,7 @@ def assemble_inspection_report(
     permit: CodePermit,
     detected_triggers: frozenset[CodeTrigger],
     effective_ids: frozenset[IdentifierStr],
-    raw_discrepancies: Annotated[Sequence[RawDiscrepancy], Field(max_length=250_000)],
+    raw_discrepancies: Annotated[Sequence[RawDiscrepancy], Field(max_length=5_000_000)],
     unit_count: NonNegativeInt,
     reference_date: date,
 ) -> InspectionReport:

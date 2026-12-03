@@ -56,8 +56,8 @@ type GuardedCallableCtx = Annotated[CallableContext, InstanceGuard(CallableConte
 type BoundedModelName = Annotated[str, Field(min_length=1, max_length=256)]
 type ExprLowerFn = Callable[[ast.expr], SmtExpr | None]
 
-_PRINTABLE_GE32_PATTERN: Final[str] = r"^[^\x00-\x1f\x7f]*$"
-_PRINTABLE_GT32_PATTERN: Final[str] = r"^[^\x00-\x20\x7f]*$"
+_PRINTABLE_GE32_PATTERN: Final[str] = r"^[^\x00-\x1f\x7f]*\Z"
+_PRINTABLE_GT32_PATTERN: Final[str] = r"^[^\x00-\x20\x7f]*\Z"
 _DIRECTIVE_RE: Final[re.Pattern[str]] = re.compile(
     r"^(?:#|//+|/\*+|\*+)\s*@(requires|ensures)(?::\s*|\s+)(.+?)(?:\*/)?$"
 )
@@ -599,7 +599,10 @@ def _lower_ord_control_any(elt: ast.expr, ch_name: str, iter_expr: SmtExpr) -> S
         pat = _PRINTABLE_GT32_PATTERN
     else:
         return None
-    return SmtUnary(op=SmtUnaryOp.NOT, operand=SmtRegexMatch(operand=iter_expr, pattern=pat))
+    return SmtUnary(
+        op=SmtUnaryOp.NOT,
+        operand=SmtRegexMatch(operand=iter_expr, pattern=pat, fullmatch=True),
+    )
 
 
 def _lower_tuple_contains_any(

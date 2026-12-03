@@ -33,6 +33,7 @@ type CallableKey = tuple[str, str]
 
 _DIVISOR_MSG_RE: Final[re.Pattern[str]] = re.compile(r"^Divisor parameter '([^']+)' in '")
 _UNBOUNDED_PARAM_MSG_RE: Final[re.Pattern[str]] = re.compile(r"^Public parameter '([^']+)' in '")
+_EMPTY_STR_MAP: Final[Mapping[str, str]] = MappingProxyType({})
 
 
 class CallableFlowSummary(BaseModel):
@@ -70,7 +71,7 @@ class WorkspaceCallFlow(BaseModel):
     summaries: Annotated[
         tuple[CallableFlowSummary, ...],
         WIRE_TUPLE_VALIDATOR,
-        Field(max_length=100_000),
+        Field(max_length=2_000_000),
     ] = ()
 
 
@@ -93,6 +94,7 @@ class _WorkspaceFlowIndex:
     by_file_name: Mapping[tuple[str, str], CallableKey]
     by_lang_mod_name: Mapping[tuple[SupportedLanguage, str, str], CallableKey]
     known_mods_by_lang: Mapping[SupportedLanguage, frozenset[str]]
+    mod_suffix_by_lang: Mapping[SupportedLanguage, Mapping[str, str]]
 
 
 @dataclass(frozen=True)
@@ -103,6 +105,16 @@ class _SolvedCallFlow:
     summaries: Mapping[CallableKey, CallableFlowSummary]
 
 
+@dataclass(frozen=True)
+class _CallerEdgeBundle:
+    """Pre-resolved workspace call-site and return-call targets for one caller."""
+
+    key: CallableKey
+    caller: ExtractedCallableFlow
+    call_edges: tuple[tuple[CallSiteFlowFact, CallableKey], ...]
+    return_targets: tuple[CallableKey, ...]
+
+
 def _extract_all_nodes(units: Sequence[InspectedUnit]) -> tuple[ExtractedCallableFlow, ...]:
     nodes: list[ExtractedCallableFlow] = []
     for unit in units:
@@ -111,6 +123,17 @@ def _extract_all_nodes(units: Sequence[InspectedUnit]) -> tuple[ExtractedCallabl
         else:
             nodes.extend(extract_polyglot_unit_flows(unit))
     return tuple(nodes)
+
+
+def _build_mod_suffix_map(mods: AbstractSet[str]) -> Mapping[str, str]:
+    suffix_map: dict[str, str] = {}
+    for cand in sorted(mods, key=lambda s: (len(s), s), reverse=True):
+        for idx, ch in enumerate(cand):
+            if ch in (".", "/"):
+                sfx = cand[idx + 1 :]
+                if sfx:
+                    suffix_map.setdefault(sfx, cand)
+    return MappingProxyType(suffix_map)
 
 
 def _build_flow_index(nodes: Sequence[ExtractedCallableFlow]) -> _WorkspaceFlowIndex:
@@ -128,31 +151,39 @@ def _build_flow_index(nodes: Sequence[ExtractedCallableFlow]) -> _WorkspaceFlowI
             by_lang_mod_name[(node.language, node.module_name, node.name)] = key
             mods_by_lang.setdefault(node.language, set()).add(node.module_name)
 
+    frozen_mods = {lang: frozenset(mods) for lang, mods in mods_by_lang.items()}
     return _WorkspaceFlowIndex(
         nodes=MappingProxyType(by_key),
         by_file_name=MappingProxyType(by_file_name),
         by_lang_mod_name=MappingProxyType(by_lang_mod_name),
-        known_mods_by_lang=MappingProxyType(
-            {lang: frozenset(mods) for lang, mods in mods_by_lang.items()}
+        known_mods_by_lang=MappingProxyType(frozen_mods),
+        mod_suffix_by_lang=MappingProxyType(
+            {lang: _build_mod_suffix_map(mods) for lang, mods in frozen_mods.items()}
         ),
     )
 
 
-def _match_module_hint(mod_hint: str, known_mods: frozenset[str]) -> str:
+def _match_module_hint(
+    mod_hint: str,
+    known_mods: frozenset[str],
+    suffix_map: Mapping[str, str],
+) -> str:
     if not mod_hint or not known_mods:
         return ""
     exact = match_known_module(mod_hint, known_mods)
     if exact:
         return exact
-    suffix_hits = [
-        cand
-        for cand in known_mods
-        if cand.endswith((f".{mod_hint}", f"/{mod_hint}")) or mod_hint.endswith(f"/{cand}")
-    ]
-    if not suffix_hits:
+    sfx_hit = suffix_map.get(mod_hint, "")
+    if sfx_hit:
+        return sfx_hit
+    if "/" not in mod_hint:
         return ""
-    suffix_hits.sort(key=len, reverse=True)
-    return suffix_hits[0]
+    for idx, ch in enumerate(mod_hint):
+        if ch == "/":
+            cand = mod_hint[idx + 1 :]
+            if cand in known_mods:
+                return cand
+    return ""
 
 
 def _resolve_imported_callee(
@@ -161,16 +192,17 @@ def _resolve_imported_callee(
     index: _WorkspaceFlowIndex,
 ) -> CallableKey | None:
     known_mods = index.known_mods_by_lang.get(caller.language, frozenset())
+    suffix_map = index.mod_suffix_by_lang.get(caller.language, _EMPTY_STR_MAP)
     if raw_callee in caller.import_aliases:
         mod_hint, sym = caller.import_aliases[raw_callee]
-        resolved_mod = _match_module_hint(mod_hint, known_mods)
+        resolved_mod = _match_module_hint(mod_hint, known_mods, suffix_map)
         if resolved_mod:
             return index.by_lang_mod_name.get((caller.language, resolved_mod, sym or raw_callee))
     if "." in raw_callee:
         head, tail = raw_callee.split(".", maxsplit=1)
         if head in caller.import_aliases:
             mod_hint, _ = caller.import_aliases[head]
-            resolved_mod = _match_module_hint(mod_hint, known_mods)
+            resolved_mod = _match_module_hint(mod_hint, known_mods, suffix_map)
             if resolved_mod:
                 return index.by_lang_mod_name.get((caller.language, resolved_mod, tail))
     return None
@@ -187,7 +219,8 @@ def _resolve_rust_path_callee(
     if len(segs) < 2:
         return None
     known_mods = index.known_mods_by_lang.get(SupportedLanguage.RUST, frozenset())
-    resolved_mod = _match_module_hint(".".join(segs[:-1]), known_mods)
+    suffix_map = index.mod_suffix_by_lang.get(SupportedLanguage.RUST, _EMPTY_STR_MAP)
+    resolved_mod = _match_module_hint(".".join(segs[:-1]), known_mods, suffix_map)
     if not resolved_mod:
         return None
     return index.by_lang_mod_name.get((SupportedLanguage.RUST, resolved_mod, segs[-1]))
@@ -247,17 +280,14 @@ def _propagate_call_site_to_caller(
     return changed
 
 
-def _propagate_return_calls(
+def _propagate_return_targets(
     caller: ExtractedCallableFlow,
     caller_sum: _MutableSummary,
-    index: _WorkspaceFlowIndex,
+    return_targets: Sequence[CallableKey],
     summaries: Mapping[CallableKey, _MutableSummary],
 ) -> bool:
     changed = False
-    for ret_callee in caller.return_calls:
-        target = _resolve_callee(caller, ret_callee, index)
-        if target is None:
-            continue
+    for target in return_targets:
         t_sum = summaries[target]
         if t_sum.returns_dynamic_sql and not caller_sum.returns_dynamic_sql:
             caller_sum.returns_dynamic_sql = True
@@ -272,6 +302,32 @@ def _propagate_return_calls(
     return changed
 
 
+def _pre_resolve_active_edges(index: _WorkspaceFlowIndex) -> tuple[_CallerEdgeBundle, ...]:
+    bundles: list[_CallerEdgeBundle] = []
+    for key in sorted(index.nodes):
+        caller = index.nodes[key]
+        cs_edges = tuple(
+            (cs, target)
+            for cs in caller.call_sites
+            if (target := _resolve_callee(caller, cs.callee, index)) is not None
+        )
+        ret_targets = tuple(
+            target
+            for ret_callee in caller.return_calls
+            if (target := _resolve_callee(caller, ret_callee, index)) is not None
+        )
+        if cs_edges or ret_targets:
+            bundles.append(
+                _CallerEdgeBundle(
+                    key=key,
+                    caller=caller,
+                    call_edges=cs_edges,
+                    return_targets=ret_targets,
+                )
+            )
+    return tuple(bundles)
+
+
 def _solve_summaries(index: _WorkspaceFlowIndex) -> _SolvedCallFlow:
     mutable: dict[CallableKey, _MutableSummary] = {
         key: _MutableSummary(
@@ -283,22 +339,18 @@ def _solve_summaries(index: _WorkspaceFlowIndex) -> _SolvedCallFlow:
         )
         for key, node in index.nodes.items()
     }
-    ordered_keys = sorted(index.nodes)
-    budget = LoopBudget(max_steps=max(64, len(ordered_keys) * 32 + 16))
+    active_bundles = _pre_resolve_active_edges(index)
+    budget = LoopBudget(max_steps=max(64, len(index.nodes) * 32 + 16))
     changed = True
     while changed:
         budget.tick()
         changed = False
-        for key in ordered_keys:
-            caller = index.nodes[key]
-            caller_sum = mutable[key]
-            for cs in caller.call_sites:
-                target = _resolve_callee(caller, cs.callee, index)
-                if target is not None and _propagate_call_site_to_caller(
-                    caller, cs, caller_sum, mutable[target]
-                ):
+        for bundle in active_bundles:
+            caller_sum = mutable[bundle.key]
+            for cs, target in bundle.call_edges:
+                if _propagate_call_site_to_caller(bundle.caller, cs, caller_sum, mutable[target]):
                     changed = True
-            if _propagate_return_calls(caller, caller_sum, index, mutable):
+            if _propagate_return_targets(bundle.caller, caller_sum, bundle.return_targets, mutable):
                 changed = True
 
     frozen = MappingProxyType(
@@ -520,7 +572,7 @@ def build_workspace_call_flow(
 @jezz_callable
 def refine_discrepancies_with_call_flow(
     all_units: Annotated[Sequence[InspectedUnit], Field(max_length=100_000)],
-    discrepancies: Annotated[Sequence[RawDiscrepancy], Field(max_length=250_000)],
+    discrepancies: Annotated[Sequence[RawDiscrepancy], Field(max_length=5_000_000)],
     active_code_ids: Annotated[AbstractSet[IdentifierStr], WIRE_FROZENSET_VALIDATOR],
     *,
     target_paths: Annotated[AbstractSet[IdentifierStr], WIRE_FROZENSET_VALIDATOR] | None = None,

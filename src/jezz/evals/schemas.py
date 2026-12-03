@@ -80,6 +80,8 @@ class BenchmarkTaskSpec(BaseModel):
     mandate: EngineeringMandate
     oracle_test_source: SourceCodeText
     language: SupportedLanguage = SupportedLanguage.PYTHON
+    trial_index: NonNegativeInt = 0
+    seed: NonNegativeInt = 0
 
     @model_validator(mode="after")
     def _enforce_valid_oracle_syntax(self) -> Self:
@@ -179,6 +181,8 @@ class ArmRunOutcome(BaseModel):
 
     case_id: IdentifierStr
     arm: BenchmarkArm
+    trial_index: NonNegativeInt = 0
+    seed: NonNegativeInt = 0
     completed_cleanly: bool
     jbc_occupiable: bool
     life_safety_violations: NonNegativeInt
@@ -203,6 +207,8 @@ class ArmRunOutcome(BaseModel):
     cache_write_tokens: NonNegativeInt = 0
     wall_clock_sec: Annotated[float, Field(ge=0.0, le=86_400.0, allow_inf_nan=False)]
     pce_remediation_rollbacks: NonNegativeInt = 0
+    artifact_rel_dir: BoundedText = ""
+    transcript_sha256: BoundedText = ""
     failure_note: BoundedText = ""
 
     @property
@@ -241,6 +247,11 @@ class BenchmarkRunConfig(BaseModel):
     tool_calls_limit_per_step: Annotated[int, Field(ge=0, le=64)] = 56
     total_tokens_limit_per_step: Annotated[int, Field(ge=128, le=1_000_000)] = 786_432
     sync_workspace_venv: bool = True
+    trials_per_case: Annotated[int, Field(ge=1, le=16)] = 1
+    base_seed: NonNegativeInt = 0
+    sdd_enable_verify_tool: bool = True
+    suite_slug: IdentifierStr = "default"
+    artifacts_rel_dir: BoundedText = ""
 
 
 class ArmAggregateSummary(BaseModel):
@@ -250,6 +261,8 @@ class ArmAggregateSummary(BaseModel):
 
     arm: BenchmarkArm
     cases_total: PositiveInt
+    trials_per_case: PositiveInt = 1
+    base_seed: NonNegativeInt = 0
     cases_jbc_occupiable: NonNegativeInt
     cases_zero_life_safety: NonNegativeInt
     cases_oracle_passed: NonNegativeInt
@@ -270,6 +283,8 @@ class ArmAggregateSummary(BaseModel):
     total_cache_read_tokens: NonNegativeInt = 0
     total_cache_write_tokens: NonNegativeInt = 0
     mean_wall_clock_sec: Annotated[float, Field(ge=0.0, le=86_400.0, allow_inf_nan=False)]
+    trial_oracle_pass_stddev: Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)] = 0.0
+    trial_jbc_occupiable_stddev: Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)] = 0.0
 
     @property
     def cache_hit_ratio(self) -> float:
@@ -308,11 +323,11 @@ class AbBenchmarkComparison(BaseModel):
     control_outcomes: Annotated[
         tuple[ArmRunOutcome, ...],
         WIRE_TUPLE_VALIDATOR,
-        Field(min_length=1, max_length=64),
+        Field(min_length=1, max_length=256),
     ]
     treatment_outcomes: Annotated[
         tuple[ArmRunOutcome, ...],
         WIRE_TUPLE_VALIDATOR,
-        Field(min_length=1, max_length=64),
+        Field(min_length=1, max_length=256),
     ]
     pydantic_evals_diff_table: BoundedText
