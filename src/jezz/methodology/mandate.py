@@ -1,6 +1,7 @@
 """Pillar 3 (PCE): Anti-Agile, anti-theatre engineering mandates and disjoint write scopes."""
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -13,7 +14,6 @@ from typing import Annotated, Final, Self
 import icontract
 from pydantic import AfterValidator, BaseModel, Field, TypeAdapter, model_validator
 
-from jezz.codes.polyglot_ir import SupportedLanguage
 from jezz.guards import (
     STRICT_FROZEN_CONFIG,
     WIRE_FROZENSET_VALIDATOR,
@@ -25,12 +25,15 @@ from jezz.guards import (
     LoopBudget,
     NonNegativeInt,
     ShortText,
+    SupportedLanguage,
+    is_supported_source_path,
     jezz_callable,
     read_bounded_text,
 )
 
 METHODOLOGY_NAME: Final[str] = "Permit-and-Contract Engineering"
 METHODOLOGY_ACRONYM: Final[str] = "PCE"
+PERMIT_HMAC_ENV_VAR: Final[str] = "JEZZ_PERMIT_HMAC_KEY"
 
 _USER_STORY_THEATRE_RE: Final[re.Pattern[str]] = re.compile(
     r"\bas\s+an?\s+[^,\n]{1,60},\s*i\s+want\b",
@@ -488,6 +491,10 @@ type Sha256DigestStr = Annotated[
     str,
     Field(min_length=71, max_length=71, pattern=r"^sha256:[0-9a-f]{64}$"),
 ]
+type PermitSealStr = Annotated[
+    str,
+    Field(min_length=71, max_length=76, pattern=r"^(?:hmac-)?sha256:[0-9a-f]{64}$"),
+]
 type HookWireJson = Annotated[str, Field(min_length=2, max_length=4_194_304)]
 
 _RAW_HOOK_MAP_ADAPTER: Final[TypeAdapter[dict[BoundedText, object]]] = TypeAdapter(
@@ -649,6 +656,15 @@ def _canonical_sha256(payload: object) -> str:
     return f"sha256:{hashlib.sha256(raw).hexdigest()}"
 
 
+def _canonical_permit_seal(payload: object) -> PermitSealStr:
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    hmac_key = os.environ.get(PERMIT_HMAC_ENV_VAR, "").strip()
+    if hmac_key:
+        digest = hmac.new(hmac_key.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+        return f"hmac-sha256:{digest}"
+    return f"sha256:{hashlib.sha256(raw).hexdigest()}"
+
+
 def _is_test_relpath(rel_path: str) -> bool:
     posix = PurePosixPath(rel_path.strip("/"))
     if any(seg in {"tests", "test", "__tests__"} for seg in posix.parts[:-1]):
@@ -712,9 +728,9 @@ def _canonical_mandate_json(mandate: EngineeringMandate) -> dict[str, object]:
 
 
 @jezz_callable
-def compute_work_permit_seal(spec: WorkPermitSealSpec) -> IdentifierStr:
-    """Compute canonical SHA-256 tamper-evidence seal over all ``ActiveWorkPermit`` fields."""
-    return _canonical_sha256(
+def compute_work_permit_seal(spec: WorkPermitSealSpec) -> PermitSealStr:
+    """Compute SHA-256 integrity hash (or HMAC-SHA256 seal when JEZZ_PERMIT_HMAC_KEY is set)."""
+    return _canonical_permit_seal(
         {
             "permit_id": spec.permit_id,
             "mandate": _canonical_mandate_json(spec.mandate),
@@ -732,8 +748,37 @@ def compute_work_permit_seal(spec: WorkPermitSealSpec) -> IdentifierStr:
     )
 
 
+def _validate_red_first_constraints(
+    require_red_first: bool,
+    phase: WorkPermitPhase,
+    test_files: frozenset[str],
+    impl_files: frozenset[str],
+    red_digest: str,
+) -> None:
+    prod_impls = sorted(rel for rel in impl_files if is_supported_source_path(rel))
+    if not require_red_first and prod_impls:
+        msg = (
+            "ActiveWorkPermit forbids require_red_first=False when impl_files contains "
+            f"production source modules {prod_impls[:5]}; RED test attestation is mandatory."
+        )
+        raise ValueError(msg)
+    if require_red_first and not test_files:
+        msg = "ActiveWorkPermit with require_red_first=True requires non-empty test_files."
+        raise ValueError(msg)
+    if (
+        require_red_first
+        and phase == WorkPermitPhase.SYNTHESIZE_GREEN
+        and not red_digest.startswith("sha256:")
+    ):
+        msg = (
+            "ActiveWorkPermit cannot enter SYNTHESIZE_GREEN with require_red_first=True "
+            "without a sha256 red_attestation_digest."
+        )
+        raise ValueError(msg)
+
+
 class ActiveWorkPermit(BaseModel):
-    """Tamper-evident Phase II-IV work permit governing permitted workspace mutations."""
+    """Integrity-hashed (or HMAC-sealed) Phase II-IV permit governing workspace mutations."""
 
     model_config = STRICT_FROZEN_CONFIG
 
@@ -755,7 +800,7 @@ class ActiveWorkPermit(BaseModel):
     baseline_impl_digests: ImplDigestPairs = ()
     red_attestation_digest: BoundedText = ""
     lot_line_disposition: IdentifierStr = "in_package"
-    permit_seal: Sha256DigestStr
+    permit_seal: PermitSealStr
 
     @model_validator(mode="after")
     def _verify_permit_invariants(self) -> Self:
@@ -766,19 +811,13 @@ class ActiveWorkPermit(BaseModel):
         if self.test_files != exp_tests or self.impl_files != exp_impls:
             msg = "ActiveWorkPermit (test_files, impl_files) does not match mandate write_scopes."
             raise ValueError(msg)
-        if self.require_red_first and not self.test_files:
-            msg = "ActiveWorkPermit with require_red_first=True requires non-empty test_files."
-            raise ValueError(msg)
-        if (
-            self.require_red_first
-            and self.phase == WorkPermitPhase.SYNTHESIZE_GREEN
-            and not self.red_attestation_digest.startswith("sha256:")
-        ):
-            msg = (
-                "ActiveWorkPermit cannot enter SYNTHESIZE_GREEN with require_red_first=True "
-                "without a sha256 red_attestation_digest."
-            )
-            raise ValueError(msg)
+        _validate_red_first_constraints(
+            self.require_red_first,
+            self.phase,
+            self.test_files,
+            self.impl_files,
+            self.red_attestation_digest,
+        )
         expected = compute_work_permit_seal(
             WorkPermitSealSpec(
                 permit_id=self.permit_id,
@@ -795,7 +834,7 @@ class ActiveWorkPermit(BaseModel):
                 lot_line_disposition=self.lot_line_disposition,
             )
         )
-        if self.permit_seal != expected:
+        if not hmac.compare_digest(self.permit_seal, expected):
             msg = (
                 f"ActiveWorkPermit seal mismatch: got '{self.permit_seal}', expected '{expected}'."
             )
@@ -899,7 +938,7 @@ def resolve_git_head_sha(repo_root: Path) -> IdentifierStr:
 
 @jezz_callable
 def load_active_work_permit(repo_root: Path) -> ActiveWorkPermit | None:
-    """Load and cryptographically verify ``.jezz/active_permit.json`` if present."""
+    """Load and verify the integrity seal of ``.jezz/active_permit.json`` if present."""
     target = ContainedPath.from_parts(repo_root.resolve(), ACTIVE_WORK_PERMIT_RELPATH)
     if not target.resolved_path.is_file():
         return None

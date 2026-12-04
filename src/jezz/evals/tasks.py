@@ -606,6 +606,7 @@ def _case_06_escrow_machine() -> tuple[BenchmarkTaskSpec, BenchmarkCaseMetadata]
                     "test_escrow_conserves_principal",
                     "test_duplicate_event_idempotency",
                 ),
+                depends_on=frozenset({"scope_contracts_and_transitions"}),
             ),
         ),
     )

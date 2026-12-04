@@ -1,11 +1,15 @@
-"""Portable Antigravity plugin generator and workspace bootstrapper for ``jezz init``."""
+"""Portable Antigravity plugin generator, PreToolUse allowlists, and ``jezz init`` bootstrapper."""
 
 import importlib.resources
+import itertools
 import json
+import shlex
 import shutil
 import sys
+from collections.abc import Callable, Mapping, Sequence
 from enum import StrEnum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from types import MappingProxyType
 from typing import Annotated, Final
 
 from pydantic import BaseModel, Field
@@ -22,25 +26,72 @@ from jezz.guards import (
 )
 
 JEZZ_REPO_URL: Final[str] = "https://github.com/futileandstupid/jezz"
-PRETOOL_HOOK_MATCHER: Final[str] = (
-    "edit_file|write_file|multi_edit|replace_file_content|create_file|delete_file|"
-    "run_command|execute_terminal_command|bash|call_mcp_tool|"
-    ".*apply_patch.*|.*rename.*|.*reformat_file.*|.*optimize_imports.*|.*onboard_custom_code.*"
-)
+PRETOOL_HOOK_MATCHER: Final[str] = ".*"
 
-_SCAFFOLD_SKIP_DIRS: Final[frozenset[str]] = frozenset(
-    {
-        "node_modules",
-        "target",
-        ".venv",
-        "__pycache__",
-        ".pytest_cache",
-        ".mypy_cache",
-        ".ruff_cache",
-        ".hypothesis",
-        "dist",
-        ".git",
-    }
+
+def _words(spec: str) -> frozenset[str]:
+    return frozenset(spec.split())
+
+
+READONLY_TOOL_ALLOWLIST: Final[frozenset[str]] = _words(
+    "read_file view_file view_file_outline view_code_item grep_search find_by_name "
+    "list_dir list_directory glob read_resource list_resources search_web read_url_content "
+    "update_steps ask_question invoke_subagent define_subagent manage_subagents "
+    "send_message manage_task schedule "
+    "jbc_list_codes jbc_get_code jbc_verify_behavior_graph jbc_inspect_workspace "
+    "jbc_inspect_differential jbc_preview_source jbc_audit_dossier jbc_query_ast_graph "
+    "jbc_assess_lot_line jbc_extract_blueprint jbc_verify_blueprint_lvs jbc_prove_contracts "
+    "jbc_verify_custom_code pce_permit_status pce_start_intake pce_seal_charter "
+    "pce_open_permit pce_verify_red_test pce_seal_permit pce_record_observation "
+    "get_file_problems lint_files get_all_open_file_paths list_directory_tree "
+    "open_file_in_editor search_file search_regex search_symbol search_text "
+    "get_symbol_info analyze_calls get_project_dependencies get_project_modules "
+    "get_repositories git_status get_run_configurations get_python_environment "
+    "read_notebook read_notebook_cell get_notebook_state"
+)
+FILE_MUTATION_TOOLS: Final[frozenset[str]] = _words(
+    "edit_file write_file multi_edit replace_file_content create_file delete_file "
+    "apply_patch rename_refactoring reformat_file optimize_imports notebook_edit edit_notebook"
+)
+FILE_MUTATION_SUFFIXES: Final[tuple[str, ...]] = (
+    "apply_patch",
+    "rename_refactoring",
+    "reformat_file",
+    "optimize_imports",
+)
+COMMAND_TOOLS: Final[frozenset[str]] = _words("run_command execute_terminal_command bash")
+
+_PURE_READONLY_BINS: Final[frozenset[str]] = _words(
+    "pwd ls cat head tail wc stat file du df which uname whoami id date true false "
+    "echo printf basename dirname realpath readlink diff cmp comm cut tr jq "
+    "sha256sum shasum md5 md5sum xxd hexdump strings grep egrep fgrep rg"
+)
+_DANGEROUS_ENV_VARS: Final[frozenset[str]] = _words(
+    "LD_PRELOAD LD_LIBRARY_PATH DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH PYTHONPATH "
+    "PYTHONSTARTUP PYTHONHOME NODE_OPTIONS GIT_SSH_COMMAND GIT_EXEC_PATH "
+    "GIT_EXTERNAL_DIFF BASH_ENV ENV ZDOTDIR RUBYOPT PERL5OPT"
+)
+_UV_RUN_SAFE_FLAGS: Final[frozenset[str]] = _words(
+    "--quiet -q --no-sync --frozen --offline --no-config"
+)
+_FIND_MUTATING_PRIMARIES: Final[frozenset[str]] = _words(
+    "-delete -exec -execdir -ok -okdir -fprint -fprint0 -fprintf -fls"
+)
+_GIT_PURE_READONLY_SUBS: Final[frozenset[str]] = _words(
+    "status diff log show rev-parse ls-files ls-tree blame shortlog describe "
+    "cat-file merge-base rev-list for-each-ref check-ignore"
+)
+_GIT_BRANCH_RO_FLAGS: Final[frozenset[str]] = _words(
+    "-a -r -v -vv --list --show-current --all --remotes"
+)
+_PERMIT_SUBCOMMANDS: Final[frozenset[str]] = _words("status open verify-red seal")
+_SEGMENT_SEPARATORS: Final[frozenset[str]] = frozenset({";", "|", "||", "&&", "|&"})
+_INPUT_REDIRECTS: Final[frozenset[str]] = frozenset({"<", "<<", "<<<", "<&"})
+_OUTPUT_REDIRECTS: Final[frozenset[str]] = frozenset({">", ">>", ">|", "&>", "&>>", "<>", ">&"})
+
+_SCAFFOLD_SKIP_DIRS: Final[frozenset[str]] = _words(
+    "node_modules target .venv __pycache__ .pytest_cache .mypy_cache .ruff_cache "
+    ".hypothesis dist .git"
 )
 
 _RULES_AGENTS_MD: Final[str] = """# Jezz Statutory Engineering Rules (JBC v1.3 & PCE)
@@ -51,10 +102,11 @@ _RULES_AGENTS_MD: Final[str] = """# Jezz Statutory Engineering Rules (JBC v1.3 &
   or Markdown task checklists (`- [ ]`). Express requirements as falsifiable `DomainInvariant`s
   and disjoint `ModuleWriteScope`s.
 - **Mandatory PreToolUse Permit Lease:** Governed source mutations are mechanically gated by
-  `jezz-pce-pretool-gate`. Before editing governed files, open a signed `ActiveWorkPermit` via
-  `pce_open_permit` (after `pce_start_intake` + `pce_seal_charter` on greenfield/multi-slice
-  visions), author failing reproduction/property tests in `test_files`, attest failure via
-  `pce_verify_red_test` to unlock `SYNTHESIZE_GREEN`, and seal via `pce_seal_permit`.
+  `jezz-pce-pretool-gate`. Before editing governed files, open an integrity-hashed
+  `ActiveWorkPermit` via `pce_open_permit` (after `pce_start_intake` + `pce_seal_charter` on
+  greenfield/multi-slice visions), author failing reproduction/property tests in `test_files`,
+  attest failure via `pce_verify_red_test` to unlock `SYNTHESIZE_GREEN`, and seal via
+  `pce_seal_permit`.
 - Never hardcode filesystem paths (`JBC-SEC-006`). Calculate every path dynamically from known
   file, package, or injected root anchors (`Path(__file__).resolve()`, `importlib.resources`,
   `tmp_path` / `tempfile`, or `ContainedPath.from_parts(anchor, rel)`).
@@ -139,6 +191,437 @@ specifications.
 """
 
 
+def _advance_quote_state(
+    ch: str,
+    nxt: str,
+    in_s: bool,
+    in_d: bool,
+) -> tuple[bool, bool, bool, bool]:
+    if in_s:
+        return (ch != "'"), False, False, False
+    if in_d:
+        if ch == "\\":
+            return False, True, True, False
+        if ch == "`" or (ch == "$" and nxt == "("):
+            return False, True, False, True
+        return False, (ch != '"'), False, False
+    if ch == "\\":
+        return False, False, True, False
+    if ch == "'":
+        return True, False, False, False
+    if ch == '"':
+        return False, True, False, False
+    bad = ch == "`" or (ch in "$<>" and nxt == "(")
+    return False, False, False, bad
+
+
+def _step_unquoted_comment_or_nl(cmd: str, idx: int, out: list[str]) -> int:
+    ch = cmd[idx]
+    if ch == "#" and (idx == 0 or cmd[idx - 1].isspace()):
+        nl = cmd.find("\n", idx)
+        if nl == -1:
+            return len(cmd)
+        out.append(" ; ")
+        return nl + 1
+    if ch in "\r\n":
+        out.append(" ; ")
+        return idx + 1
+    return idx
+
+
+def _step_shell_char(
+    cmd: str,
+    idx: int,
+    in_s: bool,
+    in_d: bool,
+    out: list[str],
+) -> tuple[int, bool, bool, bool]:
+    if not in_s and not in_d:
+        jumped = _step_unquoted_comment_or_nl(cmd, idx, out)
+        if jumped != idx:
+            return jumped, False, False, False
+    ch = cmd[idx]
+    nxt = cmd[idx + 1] if idx + 1 < len(cmd) else ""
+    next_s, next_d, skip_next, blocked = _advance_quote_state(ch, nxt, in_s, in_d)
+    if blocked or (skip_next and idx + 1 >= len(cmd)):
+        return idx, next_s, next_d, True
+    if skip_next:
+        out.extend((ch, nxt))
+        return idx + 2, next_s, next_d, False
+    out.append(ch)
+    return idx + 1, next_s, next_d, False
+
+
+def _normalize_shell_newlines_or_fail(cmd: str) -> str | None:
+    out: list[str] = []
+    in_s = False
+    in_d = False
+    idx = 0
+    length = len(cmd)
+    budget = LoopBudget(max_steps=length + 4)
+    while idx < length:
+        budget.tick()
+        idx, in_s, in_d, failed = _step_shell_char(cmd, idx, in_s, in_d, out)
+        if failed:
+            return None
+    return None if (in_s or in_d) else "".join(out)
+
+
+def _consume_redirect(
+    op: str,
+    nxt: str | None,
+    cur_seg: list[str],
+    redirects: list[str],
+) -> tuple[int, bool]:
+    if cur_seg and cur_seg[-1] in {"1", "2"}:
+        cur_seg.pop()
+    if nxt is None or nxt in _SEGMENT_SEPARATORS or nxt in _OUTPUT_REDIRECTS:
+        return 1, True
+    if op in _INPUT_REDIRECTS:
+        return 2, False
+    if (op in {">&", "&>"} and nxt in {"1", "2", "-"}) or nxt == "/dev/null":
+        return 2, False
+    redirects.append(nxt)
+    return 2, False
+
+
+def _step_lex_token(
+    raw_tokens: Sequence[str],
+    idx: int,
+    cur: list[str],
+    segments: list[list[str]],
+    redirects: list[str],
+) -> tuple[int, bool]:
+    tok = raw_tokens[idx]
+    if tok in _SEGMENT_SEPARATORS:
+        if cur:
+            segments.append(list(cur))
+            cur.clear()
+        return idx + 1, False
+    if tok in {"&", "(", ")"}:
+        return idx + 1, True
+    if tok in _INPUT_REDIRECTS or tok in _OUTPUT_REDIRECTS:
+        nxt = raw_tokens[idx + 1] if idx + 1 < len(raw_tokens) else None
+        step, bad = _consume_redirect(tok, nxt, cur, redirects)
+        return idx + step, bad
+    cur.append(tok)
+    return idx + 1, False
+
+
+def _lex_pipeline_segments(normalized: str) -> tuple[list[list[str]], list[str], bool]:
+    lexer = shlex.shlex(normalized, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        raw_tokens = list(lexer)
+    except ValueError:
+        return [], [], True
+
+    segments: list[list[str]] = []
+    cur: list[str] = []
+    redirects: list[str] = []
+    unscoped = False
+    idx = 0
+    total = len(raw_tokens)
+    budget = LoopBudget(max_steps=total + 4)
+    while idx < total:
+        budget.tick()
+        idx, bad = _step_lex_token(raw_tokens, idx, cur, segments, redirects)
+        unscoped = unscoped or bad
+    if cur:
+        segments.append(cur)
+    return segments, redirects, unscoped
+
+
+def _strip_env_and_uv_run(tokens: Sequence[str]) -> tuple[Sequence[str], bool]:
+    env_prefix = list(itertools.takewhile(lambda t: "=" in t and not t.startswith("-"), tokens))
+    if any(tok.split("=", maxsplit=1)[0] in _DANGEROUS_ENV_VARS for tok in env_prefix):
+        return (), True
+    rem = tokens[len(env_prefix) :]
+    if len(rem) >= 2 and PurePosixPath(rem[0]).name == "uv" and rem[1] == "run":
+        after_flags = list(itertools.dropwhile(lambda t: t in _UV_RUN_SAFE_FLAGS, rem[2:]))
+        if after_flags and not after_flags[0].startswith("-"):
+            return after_flags, False
+        return (), True
+    return rem, False
+
+
+def _extract_flag_vals(tail: Sequence[str], flags: frozenset[str]) -> list[str]:
+    vals: list[str] = []
+    take_next = False
+    for tok in tail:
+        if take_next:
+            vals.append(tok)
+            take_next = False
+            continue
+        if tok in flags:
+            take_next = True
+            continue
+        for flg in flags:
+            if tok.startswith(f"{flg}="):
+                vals.append(tok.split("=", maxsplit=1)[1])
+    return vals
+
+
+def _clean_arg_token(tok: str) -> str | None:
+    if tok.startswith("--output="):
+        return tok.split("=", maxsplit=1)[1]
+    if tok.startswith("of="):
+        return tok.removeprefix("of=")
+    return None if tok.startswith("-") else tok
+
+
+def _non_flag_args(tail: Sequence[str]) -> tuple[str, ...]:
+    return tuple(val for tok in tail[:64] if (val := _clean_arg_token(tok)) is not None)
+
+
+def _git_push_is_safe(sub_tail: Sequence[str]) -> bool:
+    bad_exact = {"-f", "--force", "-d", "--delete"}
+    bad_pref = ("--force", "--receive-pack", "--exec")
+    return not any(t in bad_exact or t.startswith(bad_pref) for t in sub_tail)
+
+
+_GIT_SUB_PREDICATES: Final[Mapping[str, Callable[[Sequence[str]], bool]]] = MappingProxyType(
+    {
+        "branch": lambda t: all(x in _GIT_BRANCH_RO_FLAGS for x in t),
+        "tag": lambda t: not t or t[0] in {"-l", "--list"},
+        "remote": lambda t: not t or list(t) == ["-v"] or list(t[:1]) in (["show"], ["get-url"]),
+        "add": lambda t: not any(x.startswith("--chmod") for x in t),
+        "commit": lambda t: "--amend" not in t,
+        "push": _git_push_is_safe,
+    }
+)
+
+
+def _classify_git_sub(sub: str, sub_tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
+    if sub in _GIT_PURE_READONLY_SUBS and not any(t.startswith("--output") for t in sub_tail):
+        return False, (), False
+    pred = _GIT_SUB_PREDICATES.get(sub)
+    if pred is not None and pred(sub_tail):
+        return False, (), False
+    return True, _non_flag_args(sub_tail), True
+
+
+def _classify_git(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
+    idx = 0
+    budget = LoopBudget(max_steps=len(tail) + 2)
+    while idx < len(tail):
+        budget.tick()
+        tok = tail[idx]
+        if tok in {"-P", "--no-pager"}:
+            idx += 1
+            continue
+        if tok == "-C" and idx + 1 < len(tail):
+            idx += 2
+            continue
+        break
+    if idx >= len(tail) or tail[idx].startswith("-"):
+        return True, _non_flag_args(tail), True
+    return _classify_git_sub(tail[idx], list(tail[idx + 1 :]))
+
+
+def _classify_gh(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
+    if (
+        len(tail) >= 2
+        and tail[0] == "pr"
+        and tail[1] in _words("list view status checks diff create")
+    ):
+        return False, (), False
+    if len(tail) >= 2 and tail[0] == "run" and tail[1] in _words("list view watch"):
+        return False, (), False
+    if list(tail[:2]) in (["repo", "view"], ["auth", "status"]):
+        return False, (), False
+    return True, _non_flag_args(tail), True
+
+
+def _classify_jezz_codes_or_learn(
+    sub: str, rest: Sequence[str]
+) -> tuple[bool, tuple[str, ...], bool]:
+    action = rest[0] if rest else ""
+    if sub == "codes":
+        is_ro = action in {"list", "verify"} or (
+            action in {"create", "onboard"} and "--write" not in rest
+        )
+        return (False, (), False) if is_ro else (True, (".jezz/codes/onboarded.toml",), True)
+    if action == "triage" and "--promote" not in rest:
+        return False, (), False
+    if action == "export":
+        outs = tuple(_extract_flag_vals(rest[1:], frozenset({"--output"})))
+        return (True, outs, False) if outs else (False, (), False)
+    return True, (".jezz/learnings.json",), True
+
+
+def _classify_jezz(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
+    if not tail or tail[0] in {"-h", "--help", "--version"}:
+        return False, (), False
+    sub, rest = tail[0], tail[1:]
+    if sub in {"inspect", "prove", "audit"}:
+        return False, (), False
+    if sub == "blueprint":
+        outs = tuple(_extract_flag_vals(rest, frozenset({"--write-html", "--write-json"})))
+        return (True, outs, False) if outs else (False, (), False)
+    if sub in {"codes", "learn"}:
+        return _classify_jezz_codes_or_learn(sub, rest)
+    if sub == "benchmark":
+        if "--matrix-catalog" in rest:
+            return False, (), False
+        pos = _non_flag_args(rest)
+        bmk_outs = _extract_flag_vals(rest, frozenset({"--output", "--write-json"}))
+        return (True, (*pos[:1], *bmk_outs), not pos)
+    return True, _non_flag_args(rest), True
+
+
+def _classify_pytest(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
+    bad_prefixes = ("--junitxml", "--result-log", "--basetemp")
+    if any(t in {"-c", "-p"} or t.startswith(bad_prefixes) for t in tail):
+        return True, _non_flag_args(tail), True
+    cov_reps = _extract_flag_vals(tail, frozenset({"--cov-report"}))
+    if any(not rep.startswith("term") for rep in cov_reps):
+        return True, _non_flag_args(tail), True
+    return False, (), False
+
+
+def _classify_mypy(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
+    bad = ("--install-types", "--html-report", "--xml-report", "--txt-report", "--junit-xml")
+    if any(t == "--install-types" or t.startswith(bad) for t in tail):
+        return True, _non_flag_args(tail), True
+    return False, (), False
+
+
+def _classify_ruff(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
+    if not tail:
+        return False, (), False
+    sub, rest = tail[0], tail[1:]
+    if sub == "check" and not any(t in {"--fix", "--fix-only", "--add-noqa"} for t in rest):
+        return False, (), False
+    if sub == "format" and ("--check" in rest or "--diff" in rest):
+        return False, (), False
+    if sub in {"format", "check"}:
+        pos = _non_flag_args(rest)
+        return True, pos, not pos
+    return False, (), False
+
+
+def _classify_npm(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
+    rem = list(tail[2:]) if len(tail) >= 2 and tail[0] == "--prefix" else list(tail)
+    if rem[:1] == ["test"]:
+        return False, (), False
+    if len(rem) >= 2 and rem[0] == "run" and rem[1] in {"test", "check", "typecheck", "lint"}:
+        return False, (), False
+    return True, _non_flag_args(rem), True
+
+
+def _classify_polyglot_gate(verb: str, tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
+    if verb == "tsc" and "--noEmit" in tail:
+        return False, (), False
+    if verb == "vitest" and ("run" in tail or "--run" in tail):
+        return False, (), False
+    if (
+        verb == "cargo"
+        and list(tail[:1]) in (["test"], ["check"], ["clippy"])
+        and "--fix" not in tail
+    ):
+        return False, (), False
+    if (
+        verb == "go"
+        and list(tail[:1]) in (["test"], ["vet"], ["version"], ["env"])
+        and "-o" not in tail
+    ):
+        return False, (), False
+    return True, _non_flag_args(tail), True
+
+
+def _classify_scoped_file_op(verb: str, tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
+    pos = _non_flag_args(tail)
+    if verb == "rm":
+        return True, pos, not pos
+    if len(pos) >= 2:
+        return True, (pos[-1],), False
+    return True, pos, True
+
+
+_SEGMENT_DISPATCH: Final[
+    Mapping[str, Callable[[Sequence[str]], tuple[bool, tuple[str, ...], bool]]]
+] = MappingProxyType(
+    {
+        "git": _classify_git,
+        "gh": _classify_gh,
+        "jezz": _classify_jezz,
+        "pytest": _classify_pytest,
+        "mypy": _classify_mypy,
+        "ruff": _classify_ruff,
+        "npm": _classify_npm,
+        "sort": lambda tail: (
+            (False, (), False)
+            if not any(t == "-o" or t.startswith(("-o", "--output")) for t in tail)
+            else (True, _non_flag_args(tail), True)
+        ),
+        "find": lambda tail: (
+            (False, (), False)
+            if not any(t in _FIND_MUTATING_PRIMARIES for t in tail)
+            else (True, _non_flag_args(tail), True)
+        ),
+    }
+)
+
+
+def _classify_single_segment(tokens: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
+    rem, blocked_env = _strip_env_and_uv_run(tokens)
+    if blocked_env or not rem:
+        return (True, _non_flag_args(tokens), True) if blocked_env else (False, (), False)
+    verb = PurePosixPath(rem[0]).name
+    tail = rem[1:]
+    if verb in _PURE_READONLY_BINS:
+        return False, (), False
+    handler = _SEGMENT_DISPATCH.get(verb)
+    if handler is not None:
+        return handler(tail)
+    if verb in {"tsc", "vitest", "cargo", "go"}:
+        return _classify_polyglot_gate(verb, tail)
+    if verb in {"cp", "mv", "rm"}:
+        return _classify_scoped_file_op(verb, tail)
+    return True, _non_flag_args(tail), True
+
+
+def _is_standalone_permit_segment(
+    segments: Sequence[Sequence[str]], redirects: Sequence[str]
+) -> bool:
+    if len(segments) != 1 or redirects:
+        return False
+    rem, blocked = _strip_env_and_uv_run(segments[0])
+    if blocked or len(rem) < 2 or PurePosixPath(rem[0]).name != "jezz" or rem[1] != "permit":
+        return False
+    return len(rem) >= 3 and rem[2] in _PERMIT_SUBCOMMANDS
+
+
+@jezz_callable
+def classify_shell_command(cmd_line: BoundedText) -> tuple[bool, tuple[BoundedText, ...], bool]:
+    """Classify a shell command via quote-aware lexing and a default-deny read-only allowlist."""
+    stripped = cmd_line.strip()
+    if not stripped:
+        return False, (), False
+    if "\x00" in stripped:
+        return True, (), True
+    normalized = _normalize_shell_newlines_or_fail(stripped)
+    if normalized is None:
+        return True, (), True
+    segments, redirects, lex_unscoped = _lex_pipeline_segments(normalized)
+    if not segments and not redirects:
+        return lex_unscoped, (), lex_unscoped
+    if not lex_unscoped and _is_standalone_permit_segment(segments, redirects):
+        return False, (), False
+
+    targets: list[str] = list(redirects)
+    is_mutating = bool(redirects) or lex_unscoped
+    unscoped = lex_unscoped
+    for seg in segments[:64]:
+        seg_mut, seg_targets, seg_unscoped = _classify_single_segment(seg)
+        is_mutating = is_mutating or seg_mut
+        unscoped = unscoped or seg_unscoped
+        targets.extend(seg_targets)
+    return is_mutating, tuple(targets[:256]), unscoped
+
+
 class PluginInstallScope(StrEnum):
     """Target installation scope for the Antigravity ``jezz`` plugin bundle."""
 
@@ -183,14 +666,10 @@ class WorkspaceInitReport(BaseModel):
     plugin_dir: Path | None = None
     jezz_executable: Path
     written_files: Annotated[
-        tuple[BoundedText, ...],
-        WIRE_TUPLE_VALIDATOR,
-        Field(max_length=128),
+        tuple[BoundedText, ...], WIRE_TUPLE_VALIDATOR, Field(max_length=128)
     ] = ()
     skipped_files: Annotated[
-        tuple[BoundedText, ...],
-        WIRE_TUPLE_VALIDATOR,
-        Field(max_length=128),
+        tuple[BoundedText, ...], WIRE_TUPLE_VALIDATOR, Field(max_length=128)
     ] = ()
     pyproject_updated: bool = False
     pre_commit_installed: bool = False
@@ -206,20 +685,19 @@ class WorkspaceInitReport(BaseModel):
         if self.scaffold_applied is not None:
             lines.append(f"- **Scaffold Template:** `{self.scaffold_applied}`")
         lines.extend(
-            [
+            (
                 f"- **Jezz Executable:** `{self.jezz_executable}`",
                 f"- **`pyproject.toml` Updated:** `{self.pyproject_updated}`",
                 f"- **Git Pre-Commit Installed:** `{self.pre_commit_installed}`",
-            ]
+            )
         )
         if self.plugin_dir is not None:
             lines.append(f"- **Plugin Directory:** `{self.plugin_dir}`")
         if self.written_files:
-            lines.extend(["", "## Written Artifacts"])
-            lines.extend(f"- `{item}`" for item in self.written_files)
+            lines.extend(("", "## Written Artifacts", *(f"- `{x}`" for x in self.written_files)))
         if self.skipped_files:
-            lines.extend(["", "## Preserved Existing Artifacts (Use `--overwrite` to Replace)"])
-            lines.extend(f"- `{item}`" for item in self.skipped_files)
+            hdr = "## Preserved Existing Artifacts (Use `--overwrite` to Replace)"
+            lines.extend(("", hdr, *(f"- `{x}`" for x in self.skipped_files)))
         return "\n".join(lines)
 
 
@@ -259,70 +737,48 @@ _DYNAMIC_PLUGIN_WORKSPACE_PREFIX: Final[str] = (
     'JEZZ_BIN="$REPO_ROOT/.venv/bin/jezz"; '
     '[ -x "$JEZZ_BIN" ] || JEZZ_BIN=jezz; '
 )
+_ISOLATED_PRETOOL_WORKSPACE_CMD: Final[str] = (
+    'REPO_ROOT="$(CDPATH= cd -- "${PLUGIN_ROOT:-.}/../../.." && pwd)"; '
+    'PY_BIN="$REPO_ROOT/.venv/bin/python"; '
+    'if [ -x "$PY_BIN" ]; then exec "$PY_BIN" -m jezz.hooks pre-tool --root "$REPO_ROOT"; fi; '
+    'JEZZ_BIN="$REPO_ROOT/.venv/bin/jezz"; [ -x "$JEZZ_BIN" ] || JEZZ_BIN=jezz; '
+    'exec "$JEZZ_BIN" hook pre-tool --root "$REPO_ROOT"'
+)
 
 
 def _build_mcp_config_json(scope: PluginInstallScope) -> str:
-    if scope == PluginInstallScope.WORKSPACE:
-        entry = {
-            "command": "sh",
-            "args": [
-                "-c",
-                f'{_DYNAMIC_PLUGIN_WORKSPACE_PREFIX}exec "$JEZZ_BIN" mcp --root "$REPO_ROOT"',
-            ],
-        }
-    else:
-        entry = {
-            "command": "jezz",
-            "args": ["mcp"],
-        }
+    ws_cmd = f'{_DYNAMIC_PLUGIN_WORKSPACE_PREFIX}exec "$JEZZ_BIN" mcp --root "$REPO_ROOT"'
+    entry = (
+        {"command": "sh", "args": ["-c", ws_cmd]}
+        if scope == PluginInstallScope.WORKSPACE
+        else {"command": "jezz", "args": ["mcp"]}
+    )
     return json.dumps({"mcpServers": {"jezz": entry}}, indent=2) + "\n"
 
 
 def _build_hooks_json(scope: PluginInstallScope) -> str:
+    is_ws = scope == PluginInstallScope.WORKSPACE
     stop_cmd = (
         f'{_DYNAMIC_PLUGIN_WORKSPACE_PREFIX}exec "$JEZZ_BIN" hook stop --root "$REPO_ROOT"'
-        if scope == PluginInstallScope.WORKSPACE
+        if is_ws
         else "exec jezz hook stop --require-marker"
     )
-    pretool_cmd = (
-        f'{_DYNAMIC_PLUGIN_WORKSPACE_PREFIX}exec "$JEZZ_BIN" hook pre-tool --root "$REPO_ROOT"'
-        if scope == PluginInstallScope.WORKSPACE
-        else "exec jezz hook pre-tool --require-marker"
+    pre_cmd = (
+        _ISOLATED_PRETOOL_WORKSPACE_CMD if is_ws else "exec jezz hook pre-tool --require-marker"
     )
+    pre_hook = {"type": "command", "command": pre_cmd, "timeout": 10}
+    stop_hook = {"type": "command", "command": stop_cmd, "timeout": 15}
     payload = {
         "jezz-pce-pretool-gate": {
-            "PreToolUse": [
-                {
-                    "matcher": PRETOOL_HOOK_MATCHER,
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": pretool_cmd,
-                            "timeout": 10,
-                        }
-                    ],
-                }
-            ]
+            "PreToolUse": [{"matcher": PRETOOL_HOOK_MATCHER, "hooks": [pre_hook]}]
         },
-        "jezz-jbc-stop-gate": {
-            "Stop": [
-                {
-                    "type": "command",
-                    "command": stop_cmd,
-                    "timeout": 15,
-                }
-            ]
-        },
+        "jezz-jbc-stop-gate": {"Stop": [stop_hook]},
     }
     return json.dumps(payload, indent=2) + "\n"
 
 
 def _build_plugin_manifest_json() -> str:
-    payload = {
-        "name": "jezz",
-        "repository": JEZZ_REPO_URL,
-    }
-    return json.dumps(payload, indent=2) + "\n"
+    return json.dumps({"name": "jezz", "repository": JEZZ_REPO_URL}, indent=2) + "\n"
 
 
 def _write_or_skip_contained(
@@ -364,10 +820,7 @@ def _materialize_scaffold_template(
         rel_posix = "/".join(rel_parts)
         content = read_bounded_text(ContainedPath.from_parts(template_dir, rel_posix))
         did_write, full_str = _write_or_skip_contained(
-            resolved_repo,
-            rel_posix,
-            content,
-            overwrite=overwrite,
+            resolved_repo, rel_posix, content, overwrite=overwrite
         )
         (written if did_write else skipped).append(full_str)
     return written, skipped
@@ -403,10 +856,7 @@ def _install_plugin_bundle(
     skipped: list[str] = []
     for rel_name, text in files:
         did_write, full_str = _write_or_skip_contained(
-            plugin_dir,
-            rel_name,
-            text,
-            overwrite=spec.overwrite,
+            plugin_dir, rel_name, text, overwrite=spec.overwrite
         )
         (written if did_write else skipped).append(full_str)
     return written, skipped

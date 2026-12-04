@@ -631,3 +631,95 @@ def test_wave35a_live_matrix_claims_and_transcript_sha256_digests() -> None:
     assert len(ledger.entries) >= 2
     doc_path = ContainedPath.from_parts(_REPO_ROOT, "docs/track-35-matrix-live-benchmark.md")
     assert doc_path.resolved_path.is_file()
+
+
+def test_inv_3511_lrn_z3_kernel_preview_and_prompt_guidance(tmp_path: Path) -> None:
+    """INV-3511: _tool_preview_rough_in surfaces Z3 proofs and prompts guide scalar kernels."""
+    from pydantic_ai import RunContext, RunUsage
+    from pydantic_ai.models.test import TestModel
+
+    import jezz.agents.workspace as ws_mod
+    from jezz.agents.polyglot_prompts import JBC_TYPESCRIPT_BRIEF
+    from jezz.agents.specialist_board import (
+        JBC_STATUTORY_BRIEF,
+        PY_REFACTOR_ROLE,
+        PY_SYNTHESIZE_ROLE,
+    )
+    from jezz.agents.workspace import JezzAgentDeps, WorkspaceSandbox
+    from jezz.codes.inspector import ManifestDependencies
+    from jezz.codes.permits import CodePermit
+
+    assert "PROVED_DEDUCTIVE" in JBC_STATUTORY_BRIEF
+    assert "scalar" in PY_SYNTHESIZE_ROLE.lower()
+    assert "scalar" in PY_REFACTOR_ROLE.lower()
+    assert "scalar" in JBC_TYPESCRIPT_BRIEF.lower()
+
+    ws = ContainedPath.from_parts(tmp_path, "preview_ws").resolved_path
+    pkg_dir = ContainedPath.from_parts(ws, "src/pkg").resolved_path
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    ContainedPath.from_parts(ws, "src/pkg/__init__.py").resolved_path.write_text(
+        '"""Pkg."""\n', encoding="utf-8"
+    )
+    sb = WorkspaceSandbox(ws, frozenset({"src/pkg/calc.py"}))
+    deps = JezzAgentDeps(
+        sandbox=sb,
+        inspector=BuildingInspector(
+            ManifestDependencies(
+                runtime_roots=frozenset({"jezz", "icontract", "pydantic"}),
+                dev_roots=frozenset({"pytest"}),
+                workspace_roots=frozenset({"pkg"}),
+            )
+        ),
+        permit=CodePermit.full_book("PERMIT-Z3-PREVIEW"),
+    )
+    ctx = RunContext(deps=deps, model=TestModel(), usage=RunUsage())
+
+    falsified_src = (
+        '"""Falsified contract."""\n'
+        "import icontract\n"
+        "from jezz.guards import PositiveInt, jezz_callable\n\n"
+        "@icontract.require(lambda x: x >= 1)\n"
+        "@icontract.ensure(lambda x, result: result > x)\n"
+        "@jezz_callable\n"
+        "def bad_inc(x: PositiveInt) -> int:\n"
+        "    return x - 1\n"
+    )
+    bad_preview = ws_mod._tool_preview_rough_in(ctx, "src/pkg/calc.py", falsified_src)
+    assert bad_preview.startswith("RED_TAG")
+    assert "Z3" in bad_preview
+
+    proved_src = (
+        '"""Deductive scalar kernel."""\n'
+        "import icontract\n"
+        "from jezz.guards import NonNegativeInt, jezz_callable\n\n"
+        "@icontract.require(lambda gross, fee: gross >= 0 and 0 <= fee <= gross)\n"
+        "@icontract.ensure(lambda gross, result: 0 <= result <= gross)\n"
+        "@jezz_callable\n"
+        "def net_cents(gross: NonNegativeInt, fee: NonNegativeInt) -> NonNegativeInt:\n"
+        "    return gross - fee\n"
+    )
+    good_preview = ws_mod._tool_preview_rough_in(ctx, "src/pkg/calc.py", proved_src)
+    assert good_preview.startswith("APPROVED")
+    assert "1 deductive" in good_preview
+
+
+def test_inv_3512_lrn_brownfield_scope_depends_on_waves() -> None:
+    """INV-3512: Escrow mandates declare depends_on producing 2 topological execution waves."""
+    from jezz.agents.specialist_board import PY_DECOMPOSE_INSTRUCTIONS, PY_FRAME_INSTRUCTIONS
+    from jezz.evals.tasks import build_track4_benchmark_cases
+
+    matrix = {c.challenge_id: c for c in build_agent_testing_matrix(_REPO_ROOT)}
+    m3 = matrix["matrix_03_brownfield_escrow_fsm"]
+    assert m3.task_spec.mandate is not None
+    waves = m3.task_spec.mandate.execution_waves()
+    assert len(waves) == 2
+    assert waves[0][0].scope_id == "scope_contracts_and_transitions"
+    assert waves[1][0].scope_id == "scope_reconciler_and_tests"
+    assert waves[1][0].depends_on == frozenset({"scope_contracts_and_transitions"})
+
+    track4 = {spec.case_id: spec for spec, _ in build_track4_benchmark_cases()}
+    escrow_case = track4["case_06_escrow_machine"]
+    assert escrow_case.mandate is not None
+    assert len(escrow_case.mandate.execution_waves()) == 2
+    assert "depends_on" in PY_FRAME_INSTRUCTIONS
+    assert "brownfield" in PY_DECOMPOSE_INSTRUCTIONS.lower()

@@ -85,6 +85,37 @@
         "extract_workspace_obligations",
         "prove_workspace_contracts"
       ]
+    },
+    {
+      "mandate_id": "MND-R5-PRETOOL-ALLOWLIST",
+      "title": "Enforce fail-closed PreToolUse allowlists, tamper guards, NUL safety, and honest seal framing",
+      "artifact_digest": "472605a0bde1382477a842bb9afcc2fee63ac6c469b481f51096df2e1dba013b",
+      "invariants": [
+        "INV-0506 (tests.test_fifth_review_remediation.test_r5_06_pretool_default_deny_readonly_allowlist): evaluate_pretool_hook enforces default-deny read-only allowlists over tools and quote-tokenized shell pipelines, denying unlisted mutating commands and tools without an ActiveWorkPermit.",
+        "INV-0507 (tests.test_fifth_review_remediation.test_r5_07_pretool_venv_tamper_nul_safety_and_isolated_startup): PreToolUse protects .venv and .git under TAMPER_GUARD, run_pretool_hook_stdio and run_stop_hook_stdio emit valid JSON decisions with exit 0 on embedded NUL bytes or malformed inputs, and isolated python -m jezz.hooks pre-tool startup imports zero jezz.codes or jezz.agents modules.",
+        "INV-0508 (tests.test_fifth_review_remediation.test_r5_08_production_red_first_lock_hmac_key_and_honest_framing): open_work_permit and ActiveWorkPermit reject require_red_first=False when impl_files contains production source modules, compute_work_permit_seal enforces HMAC-SHA256 when JEZZ_PERMIT_HMAC_KEY is set, and documentation states the cooperative guardrail boundary without claiming unkeyed hashes are cryptographic signatures."
+      ],
+      "contract_symbols": [
+        "jezz.hooks.evaluate_pretool_hook",
+        "jezz.hooks.run_pretool_hook_stdio",
+        "jezz.hooks.run_stop_hook_stdio",
+        "jezz.mcp_charter.open_work_permit",
+        "jezz.methodology.mandate.compute_work_permit_seal"
+      ]
+    },
+    {
+      "mandate_id": "MND-W35-SELF-HEALING",
+      "title": "Incorporate Wave 35A promoted Z3 kernel and topological scope learnings",
+      "artifact_digest": "298aa0bee0fc64f866c71b05ca8c3d9d7064032028e02ebbecc362672eadc485",
+      "invariants": [
+        "INV-3511 (tests.test_track35_testing_matrix_and_rubric.test_inv_3511_lrn_z3_kernel_preview_and_prompt_guidance): _tool_preview_rough_in rejects vacuous preconditions and falsified postconditions as RED_TAG, reports deductive Z3 proof counts on non-test previews, and specialist prompts instruct factoring pure decidable scalar int/bool contract kernels.",
+        "INV-3512 (tests.test_track35_testing_matrix_and_rubric.test_inv_3512_lrn_brownfield_scope_depends_on_waves): _case_06_escrow_machine and matrix_03_brownfield_escrow_fsm declare depends_on={'scope_contracts_and_transitions'} on scope_reconciler_and_tests producing two topological execution waves, and scoped Phase III/IV validation honors cross-scope local imports."
+      ],
+      "contract_symbols": [
+        "jezz.agents.overlay_staging.preview_unit_smt_contracts",
+        "jezz.agents.specialist_board.JBC_STATUTORY_BRIEF",
+        "jezz.evals.tasks.build_agent_testing_matrix"
+      ]
     }
   ],
   "architectural_notes": [],

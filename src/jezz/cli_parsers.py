@@ -326,7 +326,9 @@ def _register_permit_subparser(p_permit: argparse.ArgumentParser) -> None:
     _add_repo_and_format_flags(
         sub.add_parser("status", help="Inspect active .jezz/active_permit.json lease.")
     )
-    p_open = sub.add_parser("open", help="Open a signed ActiveWorkPermit lease from a Mandate.")
+    p_open = sub.add_parser(
+        "open", help="Open an integrity-hashed ActiveWorkPermit lease from a Mandate."
+    )
     _add_repo_and_format_flags(p_open)
     p_open.add_argument("--mandate", type=Path, required=True, help="EngineeringMandate JSON file.")
     p_open.add_argument("--no-red-first", dest="no_red_first", action="store_true", default=False)

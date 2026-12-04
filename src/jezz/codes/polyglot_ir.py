@@ -4,8 +4,6 @@ import ast
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from enum import StrEnum
-from pathlib import PurePosixPath
 from types import MappingProxyType
 from typing import Annotated, Final
 
@@ -30,7 +28,9 @@ from jezz.codes.cohesion import (
     is_pure_total_uf_body,
 )
 from jezz.guards import (
+    LANGUAGE_DISPLAY_NAMES,
     STRICT_FROZEN_CONFIG,
+    SUPPORTED_SOURCE_EXTENSIONS,
     WIRE_FROZENSET_VALIDATOR,
     WIRE_TUPLE_VALIDATOR,
     BoundedText,
@@ -41,6 +41,9 @@ from jezz.guards import (
     LoopBudget,
     NonNegativeInt,
     SourceCodeText,
+    SupportedLanguage,
+    detect_language_for_path,
+    is_supported_source_path,
     jezz_callable,
 )
 
@@ -60,55 +63,6 @@ _TS_ASI_NEXT_GENERIC_RE: Final[re.Pattern[str]] = re.compile(
 
 type GuardedTsLanguage = Annotated[ts.Language, InstanceGuard(ts.Language)]
 type GuardedTsNode = Annotated[ts.Node, InstanceGuard(ts.Node)]
-
-
-class SupportedLanguage(StrEnum):
-    """Canonical source languages governed by the Polyglot JBC Inspector."""
-
-    PYTHON = "python"
-    TYPESCRIPT = "typescript"
-    RUST = "rust"
-    GO = "go"
-
-
-SUPPORTED_SOURCE_EXTENSIONS: Final[Mapping[str, SupportedLanguage]] = MappingProxyType(
-    {
-        ".py": SupportedLanguage.PYTHON,
-        ".ts": SupportedLanguage.TYPESCRIPT,
-        ".tsx": SupportedLanguage.TYPESCRIPT,
-        ".rs": SupportedLanguage.RUST,
-        ".go": SupportedLanguage.GO,
-    }
-)
-
-LANGUAGE_DISPLAY_NAMES: Final[Mapping[SupportedLanguage, str]] = MappingProxyType(
-    {
-        SupportedLanguage.PYTHON: "Python",
-        SupportedLanguage.TYPESCRIPT: "TypeScript",
-        SupportedLanguage.RUST: "Rust",
-        SupportedLanguage.GO: "Go",
-    }
-)
-
-
-@jezz_callable
-def detect_language_for_path(file_path: IdentifierStr) -> SupportedLanguage | None:
-    """Return the ``SupportedLanguage`` for ``file_path``, or ``None`` if unsupported."""
-    suffix = PurePosixPath(file_path).suffix.lower()
-    return SUPPORTED_SOURCE_EXTENSIONS.get(suffix)
-
-
-@jezz_callable
-def is_supported_source_path(
-    file_path: IdentifierStr,
-    *,
-    include_ambient_dts: bool = False,
-) -> bool:
-    """Return True iff ``file_path`` is an inspectable source module in a supported language."""
-    lowered = file_path.lower()
-    if not include_ambient_dts and lowered.endswith(".d.ts"):
-        return False
-    return detect_language_for_path(file_path) is not None
 
 
 class EcosystemManifest(BaseModel):
@@ -759,6 +713,8 @@ __all__ = [
     "collect_external_attr_mutations",
     "collect_mutable_module_globals",
     "collect_unit_shared_contracts",
+    "detect_language_for_path",
     "extract_init_self_assigns",
     "is_pure_total_uf_body",
+    "is_supported_source_path",
 ]

@@ -3,9 +3,9 @@
 import io
 import json
 import os
+import re
 import subprocess
 import sys
-import tempfile
 import textwrap
 from pathlib import Path
 
@@ -121,27 +121,25 @@ def _sample_bugfix_mandate() -> EngineeringMandate:
     )
 
 
-@settings(max_examples=12)
-@given(
-    tool_name=st.sampled_from(
-        ("edit_file", "write_file", "apply_patch", "jetbrains:rename_refactoring")
-    ),
-    rel_target=st.sampled_from(
-        (
-            "src/demo_pkg/calc.py",
-            "tests/test_calc.py",
-            "pyproject.toml",
-            ".agents/plugins/jezz/hooks.json",
-        )
-    ),
-)
-def test_pretool_hard_denies_unpermitted_and_out_of_scope_mutations(
-    tool_name: str,
-    rel_target: str,
-) -> None:
+def test_pretool_hard_denies_unpermitted_and_out_of_scope_mutations(tmp_path: Path) -> None:
     """INV-3201: PreToolUse denies unpermitted edits, out-of-scope paths, and tampering."""
-    with tempfile.TemporaryDirectory() as raw_tmp:
-        repo = _seed_governed_git_repo(Path(raw_tmp))
+    repo = _seed_governed_git_repo(tmp_path)
+
+    @settings(max_examples=12, deadline=None)
+    @given(
+        tool_name=st.sampled_from(
+            ("edit_file", "write_file", "apply_patch", "jetbrains:rename_refactoring")
+        ),
+        rel_target=st.sampled_from(
+            (
+                "src/demo_pkg/calc.py",
+                "tests/test_calc.py",
+                "pyproject.toml",
+                ".agents/plugins/jezz/hooks.json",
+            )
+        ),
+    )
+    def _check_matrix(tool_name: str, rel_target: str) -> None:
         args = (
             {"patch": f"--- a/{rel_target}\n+++ b/{rel_target}\n@@ -1 +1 @@\n"}
             if tool_name == "apply_patch"
@@ -167,34 +165,36 @@ def test_pretool_hard_denies_unpermitted_and_out_of_scope_mutations(
         )
         assert ask_override.decision == PreToolDecisionKind.ASK
 
-        tamper = evaluate_pretool_hook(
-            PreToolHookInput(
-                tool_name="write_file",
-                tool_args_json=json.dumps({"Path": ACTIVE_WORK_PERMIT_RELPATH}),
-                workspace_paths=(str(repo),),
-            ),
-            config=PreToolHookConfig(mode=PreToolEnforcementMode.ASK),
-        )
-        assert tamper.decision == PreToolDecisionKind.DENY
-        assert "TAMPER_GUARD" in (tamper.reason or "")
+    _check_matrix()
 
-        shell_tamper = evaluate_pretool_hook(
-            PreToolHookInput(
-                tool_name="run_command",
-                tool_args_json=json.dumps({"CommandLine": "echo '{}' > .jezz/active_permit.json"}),
-                workspace_paths=(str(repo),),
-            )
-        )
-        assert shell_tamper.decision == PreToolDecisionKind.DENY
+    tamper = evaluate_pretool_hook(
+        PreToolHookInput(
+            tool_name="write_file",
+            tool_args_json=json.dumps({"Path": ACTIVE_WORK_PERMIT_RELPATH}),
+            workspace_paths=(str(repo),),
+        ),
+        config=PreToolHookConfig(mode=PreToolEnforcementMode.ASK),
+    )
+    assert tamper.decision == PreToolDecisionKind.DENY
+    assert "TAMPER_GUARD" in (tamper.reason or "")
 
-        readonly_cmd = evaluate_pretool_hook(
-            PreToolHookInput(
-                tool_name="run_command",
-                tool_args_json=json.dumps({"CommandLine": "pytest -q"}),
-                workspace_paths=(str(repo),),
-            )
+    shell_tamper = evaluate_pretool_hook(
+        PreToolHookInput(
+            tool_name="run_command",
+            tool_args_json=json.dumps({"CommandLine": "echo '{}' > .jezz/active_permit.json"}),
+            workspace_paths=(str(repo),),
         )
-        assert readonly_cmd.decision == PreToolDecisionKind.ALLOW
+    )
+    assert shell_tamper.decision == PreToolDecisionKind.DENY
+
+    readonly_cmd = evaluate_pretool_hook(
+        PreToolHookInput(
+            tool_name="run_command",
+            tool_args_json=json.dumps({"CommandLine": "pytest -q"}),
+            workspace_paths=(str(repo),),
+        )
+    )
+    assert readonly_cmd.decision == PreToolDecisionKind.ALLOW
 
 
 def test_red_phase_locks_impl_until_failing_test_attested(tmp_path: Path) -> None:
@@ -270,7 +270,8 @@ def test_mcp_and_cli_permit_lifecycle_open_red_synthesize_seal(tmp_path: Path) -
     assert "jezz-pce-pretool-gate" in hooks_json
     assert "jezz-jbc-stop-gate" in hooks_json
     assert init_rep.plugin_dir is not None
-    assert "edit_file" in PRETOOL_HOOK_MATCHER
+    assert re.fullmatch(PRETOOL_HOOK_MATCHER, "edit_file") is not None
+    assert re.fullmatch(PRETOOL_HOOK_MATCHER, "custom_unknown_write_tool") is not None
 
     open_work_permit(repo, _sample_bugfix_mandate(), require_red_first=True)
     raw_in = io.StringIO(

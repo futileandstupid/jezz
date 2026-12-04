@@ -1,12 +1,18 @@
 """Fifth external review whole-class allowlist & self-healing suite (INV-0501 .. INV-0508)."""
 
+import io
+import json
+import subprocess
+import sys
 import textwrap
+from pathlib import Path
 
 import icontract
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from jezz.cli import main
 from jezz.codes import (
     ContractProofStatus,
     parse_go_unit,
@@ -18,6 +24,29 @@ from jezz.codes import (
 )
 from jezz.codes.rules_sec_obs import check_sec_001
 from jezz.codes.smt import extract_python_unit_obligations
+from jezz.guards import ContainedPath, read_bounded_text
+from jezz.hooks import (
+    ACTIVE_WORK_PERMIT_RELPATH,
+    PreToolDecisionKind,
+    PreToolEnforcementMode,
+    PreToolHookConfig,
+    PreToolHookInput,
+    StopHookDecisionKind,
+    StopHookOutput,
+    evaluate_pretool_hook,
+    run_pretool_hook_stdio,
+    run_stop_hook_stdio,
+)
+from jezz.mcp_charter import open_work_permit
+from jezz.methodology.mandate import (
+    DomainInvariant,
+    EngineeringMandate,
+    ModuleWriteScope,
+    WorkPermitSealSpec,
+    compute_work_permit_seal,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 _RESERVED_SAFE_BINS = frozenset(
     {
@@ -454,3 +483,443 @@ def test_r5_05_external_field_and_reflective_mutations_downgrade_invariant_proof
     sound_by_sym = {r.symbol: r.status for r in sound_rep.results}
     assert sound_by_sym["UnrelatedSelfMut"] == ContractProofStatus.UNPROVED_OPAQUE
     assert sound_by_sym["SoundImmutableBox"] == ContractProofStatus.PROVED_DEDUCTIVE
+
+
+def _seed_r5_governed_repo(tmp_path: Path) -> Path:
+    repo = ContainedPath.from_parts(tmp_path, "r5_governed_repo").resolved_path
+    repo.mkdir(parents=True, exist_ok=True)
+    ContainedPath.from_parts(repo, "pyproject.toml").resolved_path.write_text(
+        textwrap.dedent(
+            """\
+            [project]
+            name = "r5-demo"
+            version = "0.1.0"
+            dependencies = ["icontract>=2.7.3", "jezz>=0.1.0", "pydantic>=2.14.4"]
+
+            [tool.jezz.models]
+            default = "google:gemini-3.8-flash"
+            """
+        ),
+        encoding="utf-8",
+    )
+    src_pkg = ContainedPath.from_parts(repo, "src/r5_demo").resolved_path
+    src_pkg.mkdir(parents=True, exist_ok=True)
+    ContainedPath.from_parts(repo, "src/r5_demo/__init__.py").resolved_path.write_text(
+        '"""Demo package."""\n', encoding="utf-8"
+    )
+    ContainedPath.from_parts(repo, "src/r5_demo/calc.py").resolved_path.write_text(
+        textwrap.dedent(
+            """\
+            from jezz.guards import NonNegativeInt, jezz_callable
+
+            @jezz_callable
+            def fee_cents(amount: NonNegativeInt) -> NonNegativeInt:
+                return amount // 20
+            """
+        ),
+        encoding="utf-8",
+    )
+    tests_dir = ContainedPath.from_parts(repo, "tests").resolved_path
+    tests_dir.mkdir(parents=True, exist_ok=True)
+    ContainedPath.from_parts(repo, "tests/test_calc.py").resolved_path.write_text(
+        textwrap.dedent(
+            """\
+            from r5_demo.calc import fee_cents
+
+            def test_baseline() -> None:
+                assert fee_cents(100) == 5
+            """
+        ),
+        encoding="utf-8",
+    )
+    venv_bin = ContainedPath.from_parts(repo, ".venv/bin").resolved_path
+    venv_bin.mkdir(parents=True, exist_ok=True)
+    ContainedPath.from_parts(repo, ".venv/bin/jezz").resolved_path.write_text(
+        "#!/bin/sh\nexit 0\n", encoding="utf-8"
+    )
+    for git_args in (
+        ("init", "-b", "main"),
+        ("config", "user.email", "test@jezz.local"),
+        ("config", "user.name", "Jezz Test"),
+        ("add", "pyproject.toml", "src", "tests"),
+        ("commit", "-m", "chore: seed baseline"),
+    ):
+        subprocess.run(
+            ("git", "-C", str(repo), *git_args),
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    return repo
+
+
+def _r5_prod_mandate() -> EngineeringMandate:
+    return EngineeringMandate(
+        mandate_id="MND-R5-DEMO",
+        title="Enforce ceiling fee calculation on odd amounts",
+        objective="Ensure fee_cents rounds fractional cents upward.",
+        invariants=(
+            DomainInvariant(
+                invariant_id="INV-0599",
+                statement="fee_cents(21) returns 2 rather than 1.",
+                verification_symbol="tests.test_calc.test_rounds_up",
+            ),
+        ),
+        write_scopes=(
+            ModuleWriteScope(
+                scope_id="calc_scope",
+                owned_files=frozenset({"src/r5_demo/calc.py", "tests/test_calc.py"}),
+                contract_symbols=("r5_demo.calc.fee_cents",),
+            ),
+        ),
+    )
+
+
+def test_r5_06_pretool_default_deny_readonly_allowlist(tmp_path: Path) -> None:
+    """INV-0506: PreToolUse enforces default-deny allowlists over commands & tools."""
+    repo = _seed_r5_governed_repo(tmp_path)
+    denied_commands = (
+        "sed -i.bak 's/20/10/' src/r5_demo/calc.py",
+        "sed 's/20/10/' src/r5_demo/calc.py",
+        "perl -pi -e 's/20/10/' src/r5_demo/calc.py",
+        "awk -i inplace '{print}' src/r5_demo/calc.py",
+        "python3 -c 'print(1)'",
+        "python3 scripts/mutate.py",
+        "uv run python scripts/mutate.py",
+        "node -e 'process.exit(0)'",
+        "curl -s https://example.com -o src/r5_demo/calc.py",
+        "wget -O src/r5_demo/calc.py https://example.com",
+        "touch src/r5_demo/new_mod.py",
+        "mkdir src/r5_demo/subpkg",
+        "tee src/r5_demo/calc.py",
+        "chmod +x src/r5_demo/calc.py",
+        "uv add requests",
+        "uv sync",
+        "npm install lodash",
+        "cargo add serde",
+        "go get example.com/pkg",
+        "git merge feature-branch",
+        "git rebase main",
+        "git pull origin main",
+        "find src -name '*.py' -delete",
+        "echo $(touch src/r5_demo/x.py)",
+        "echo `touch src/r5_demo/x.py`",
+    )
+    for cmd in denied_commands:
+        verdict = evaluate_pretool_hook(
+            PreToolHookInput(
+                tool_name="run_command",
+                command_line=cmd,
+                workspace_paths=(str(repo),),
+            )
+        )
+        assert verdict.decision == PreToolDecisionKind.DENY, cmd
+
+    for unknown_tool_payload in (
+        PreToolHookInput(
+            tool_name="custom_ide_mutator",
+            tool_args_json=json.dumps({"target": "src/r5_demo/calc.py"}),
+            workspace_paths=(str(repo),),
+        ),
+        PreToolHookInput(
+            tool_name="jetbrains:build_project",
+            tool_args_json="{}",
+            workspace_paths=(str(repo),),
+        ),
+    ):
+        unk_verdict = evaluate_pretool_hook(unknown_tool_payload)
+        assert unk_verdict.decision == PreToolDecisionKind.DENY
+
+    allowed_commands = (
+        "git status -s",
+        "git diff HEAD",
+        "git log -n 5",
+        "git rev-parse HEAD",
+        "/usr/bin/grep -rn -E 'fee_cents|NonNegativeInt' src/",
+        "rg 'a|b > c' src/",
+        "wc -l src/r5_demo/calc.py",
+        "ls -la src/r5_demo",
+        "uv run pytest -q",
+        "uv run mypy .",
+        "uv run ruff check .",
+        "uv run ruff format --check .",
+        "uv run jezz inspect .",
+        "uv run jezz prove .",
+        "uv run jezz blueprint .",
+        "uv run jezz permit status .",
+        "npm --prefix packages/jezz-blueprint test",
+        "cargo test",
+        "go test ./...",
+    )
+    for ro_cmd in allowed_commands:
+        ro_verdict = evaluate_pretool_hook(
+            PreToolHookInput(
+                tool_name="run_command",
+                command_line=ro_cmd,
+                workspace_paths=(str(repo),),
+            )
+        )
+        assert ro_verdict.decision == PreToolDecisionKind.ALLOW, ro_cmd
+
+    for ro_tool in ("read_file", "update_steps", "invoke_subagent", "jbc_preview_source"):
+        tool_verdict = evaluate_pretool_hook(
+            PreToolHookInput(
+                tool_name=ro_tool,
+                tool_args_json="{}",
+                workspace_paths=(str(repo),),
+            )
+        )
+        assert tool_verdict.decision == PreToolDecisionKind.ALLOW, ro_tool
+
+    open_work_permit(repo, _r5_prod_mandate(), require_red_first=True)
+    dummy_arg_bypass = evaluate_pretool_hook(
+        PreToolHookInput(
+            tool_name="run_command",
+            command_line="python3 -c 'print(1)' tests/test_calc.py",
+            workspace_paths=(str(repo),),
+        )
+    )
+    assert dummy_arg_bypass.decision == PreToolDecisionKind.DENY
+
+
+def test_r5_07_pretool_venv_tamper_nul_safety_and_isolated_startup(tmp_path: Path) -> None:
+    """INV-0507: .venv/.git tamper guard, NUL-safe JSON exit 0, and isolated hook imports."""
+    repo = _seed_r5_governed_repo(tmp_path)
+    venv_py_link = ContainedPath.from_parts(repo, ".venv/bin/python").resolved_path
+    if not venv_py_link.exists():
+        venv_py_link.symlink_to(sys.executable)
+
+    open_work_permit(repo, _r5_prod_mandate(), require_red_first=True)
+    for tamper_rel in (
+        ".venv/bin/jezz",
+        ".venv/bin/python",
+        ".venv/pyvenv.cfg",
+        ".git/config",
+        ".git/hooks/pre-commit",
+    ):
+        file_verdict = evaluate_pretool_hook(
+            PreToolHookInput(
+                tool_name="write_file",
+                tool_args_json=json.dumps({"Path": tamper_rel}),
+                workspace_paths=(str(repo),),
+            ),
+            config=PreToolHookConfig(mode=PreToolEnforcementMode.ASK),
+        )
+        assert file_verdict.decision == PreToolDecisionKind.DENY, tamper_rel
+        assert "TAMPER_GUARD" in (file_verdict.reason or ""), tamper_rel
+
+        cmd_verdict = evaluate_pretool_hook(
+            PreToolHookInput(
+                tool_name="run_command",
+                command_line=f"echo x > {tamper_rel}",
+                workspace_paths=(str(repo),),
+            ),
+            config=PreToolHookConfig(mode=PreToolEnforcementMode.ASK),
+        )
+        assert cmd_verdict.decision == PreToolDecisionKind.DENY, tamper_rel
+        assert "TAMPER_GUARD" in (cmd_verdict.reason or ""), tamper_rel
+
+    for bad_pretool_raw in (
+        '{"toolCall":{"name":"edit_file","args":{"Path":"src/\x00bad.py"}}}',
+        json.dumps(
+            {
+                "toolCall": {"name": "edit_file", "args": {"Path": "src/\u0000bad.py"}},
+                "workspacePaths": [str(repo)],
+            }
+        ),
+        json.dumps(
+            {
+                "toolCall": {"name": "edit_file", "args": {"Path": "src/r5_demo/calc.py"}},
+                "workspacePaths": [f"{repo}\u0000evil"],
+            }
+        ),
+        "{invalid-json",
+    ):
+        pre_out = io.StringIO()
+        pre_dec = run_pretool_hook_stdio(io.StringIO(bad_pretool_raw), pre_out)
+        assert pre_dec.decision == PreToolDecisionKind.DENY
+        assert json.loads(pre_out.getvalue())["decision"] == "deny"
+
+    stop_nul_out = io.StringIO()
+    stop_nul_dec = run_stop_hook_stdio(
+        io.StringIO(
+            json.dumps(
+                {
+                    "terminationReason": "NO_TOOL_CALL",
+                    "executionNum": 0,
+                    "workspacePaths": [f"{repo}\u0000evil"],
+                }
+            )
+        ),
+        stop_nul_out,
+    )
+    assert stop_nul_dec.decision == StopHookDecisionKind.CONTINUE
+    assert (
+        StopHookOutput.model_validate_json(stop_nul_out.getvalue()).decision
+        == StopHookDecisionKind.CONTINUE
+    )
+
+    for unparseable_stop_raw in (
+        '{"terminationReason":"NO_TOOL_CALL","workspacePaths":["/tmp/\x00bad"]}',
+        "{invalid-stop-json",
+    ):
+        stop_out = io.StringIO()
+        stop_dec = run_stop_hook_stdio(io.StringIO(unparseable_stop_raw), stop_out)
+        assert stop_dec.decision == StopHookDecisionKind.ALLOW
+        assert (
+            StopHookOutput.model_validate_json(stop_out.getvalue()).decision
+            == StopHookDecisionKind.ALLOW
+        )
+
+    isolated_probe = subprocess.run(
+        (
+            sys.executable,
+            "-m",
+            "jezz.hooks",
+            "pre-tool",
+            "--root",
+            str(repo),
+        ),
+        input=json.dumps(
+            {
+                "toolCall": {"name": "edit_file", "args": {"Path": "src/r5_demo/calc.py"}},
+                "workspacePaths": [str(repo)],
+            }
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert isolated_probe.returncode == 0, isolated_probe.stderr
+    assert json.loads(isolated_probe.stdout)["decision"] == "deny"
+
+    import_check = subprocess.run(
+        (
+            sys.executable,
+            "-c",
+            (
+                "import io, json, sys; "
+                "from jezz.hooks import run_pretool_hook_stdio; "
+                "buf = io.StringIO(); "
+                'run_pretool_hook_stdio(io.StringIO(\'{"toolName":"read_file"}\'), buf); '
+                "bad = [m for m in sys.modules if m.startswith(('jezz.codes', 'jezz.agents'))]; "
+                "assert not bad, bad"
+            ),
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert import_check.returncode == 0, import_check.stderr
+
+
+def _assert_honest_permit_framing() -> None:
+    for rel_doc in (
+        "src/jezz/plugin.py",
+        ".agents/plugins/jezz/rules/AGENTS.md",
+        "src/jezz/mcp_charter.py",
+        "src/jezz/mcp_blueprint.py",
+        "src/jezz/cli_parsers.py",
+        "src/jezz/methodology/mandate.py",
+    ):
+        txt = read_bounded_text(ContainedPath.from_parts(REPO_ROOT, rel_doc))
+        assert "signed `ActiveWorkPermit`" not in txt, rel_doc
+        assert "signed ``ActiveWorkPermit``" not in txt, rel_doc
+        assert "signed ActiveWorkPermit" not in txt, rel_doc
+        assert "signed .jezz/active_permit.json" not in txt, rel_doc
+        assert "cryptographically verify ``.jezz/active_permit.json``" not in txt, rel_doc
+
+    matrix_doc = read_bounded_text(
+        ContainedPath.from_parts(REPO_ROOT, "docs/agent-testing-matrix.md")
+    ).lower()
+    assert "cooperative" in matrix_doc
+    assert "jezz_permit_hmac_key" in matrix_doc
+
+
+def test_r5_08_production_red_first_lock_hmac_key_and_honest_framing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """INV-0508: Forbid require_red_first=False on code, support HMAC key, honest framing."""
+    repo = _seed_r5_governed_repo(tmp_path)
+    mandate = _r5_prod_mandate()
+    with pytest.raises(ValueError, match="require_red_first=False"):
+        open_work_permit(repo, mandate, require_red_first=False)
+
+    mandate_file = ContainedPath.from_parts(tmp_path, "mandate.json").resolved_path
+    mandate_file.write_text(mandate.model_dump_json(indent=2), encoding="utf-8")
+    cli_out = io.StringIO()
+    cli_err = io.StringIO()
+    exit_code = main(
+        ["permit", "open", str(repo), "--mandate", str(mandate_file), "--no-red-first"],
+        stdout=cli_out,
+        stderr=cli_err,
+    )
+    assert exit_code == 2
+    assert "require_red_first=False" in cli_err.getvalue()
+
+    docs_mandate = EngineeringMandate(
+        mandate_id="MND-R5-DOCS",
+        title="Update architecture notes",
+        objective="Document PreToolUse cooperative guardrail boundary.",
+        invariants=(
+            DomainInvariant(
+                invariant_id="INV-0598",
+                statement="Architecture notes describe cooperative PreToolUse posture.",
+                verification_symbol="docs.notes",
+            ),
+        ),
+        write_scopes=(
+            ModuleWriteScope(
+                scope_id="docs_scope",
+                owned_files=frozenset({"docs/notes.md"}),
+                contract_symbols=("docs.notes",),
+            ),
+        ),
+    )
+    docs_permit = open_work_permit(repo, docs_mandate, require_red_first=False)
+    assert docs_permit.require_red_first is False
+
+    monkeypatch.delenv("JEZZ_PERMIT_HMAC_KEY", raising=False)
+    unkeyed_seal = compute_work_permit_seal(
+        WorkPermitSealSpec(
+            permit_id="PRM-R5-HMAC",
+            mandate=mandate,
+            head_sha=docs_permit.head_sha,
+            test_files=frozenset({"tests/test_calc.py"}),
+            impl_files=frozenset({"src/r5_demo/calc.py"}),
+            baseline_impl_digests=(("src/r5_demo/calc.py", "sha256:" + "0" * 64),),
+        )
+    )
+    assert unkeyed_seal.startswith("sha256:")
+
+    monkeypatch.setenv("JEZZ_PERMIT_HMAC_KEY", "test-supervisor-hmac-secret")
+    hmac_permit = open_work_permit(repo, mandate, require_red_first=True, permit_id="PRM-R5-HMAC")
+    assert hmac_permit.permit_seal.startswith("hmac-sha256:")
+
+    valid_test_edit = evaluate_pretool_hook(
+        PreToolHookInput(
+            tool_name="edit_file",
+            tool_args_json=json.dumps({"Path": "tests/test_calc.py"}),
+            workspace_paths=(str(repo),),
+        )
+    )
+    assert valid_test_edit.decision == PreToolDecisionKind.ALLOW
+
+    permit_path = ContainedPath.from_parts(repo, ACTIVE_WORK_PERMIT_RELPATH)
+    raw_obj = json.loads(read_bounded_text(permit_path))
+    raw_obj["permit_seal"] = "sha256:" + "a" * 64
+    permit_path.resolved_path.write_text(json.dumps(raw_obj), encoding="utf-8")
+    forged_edit = evaluate_pretool_hook(
+        PreToolHookInput(
+            tool_name="edit_file",
+            tool_args_json=json.dumps({"Path": "tests/test_calc.py"}),
+            workspace_paths=(str(repo),),
+        )
+    )
+    assert forged_edit.decision == PreToolDecisionKind.DENY
+    assert "CORRUPT_WORK_PERMIT" in (forged_edit.reason or "")
+    _assert_honest_permit_framing()

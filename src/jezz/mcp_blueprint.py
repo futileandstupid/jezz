@@ -854,7 +854,7 @@ def build_work_permit_mcp_tool_specs(
         (
             "pce_open_permit",
             "Open PCE WorkPermit Lease",
-            "Validate Mandate lot lines and write a signed .jezz/active_permit.json lease.",
+            "Validate Mandate lot lines and write an integrity-hashed .jezz/active_permit.json.",
             False,
             _make_open_permit_handler(anchor_root, sup),
         ),

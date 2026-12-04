@@ -6,10 +6,11 @@
   or Markdown task checklists (`- [ ]`). Express requirements as falsifiable `DomainInvariant`s
   and disjoint `ModuleWriteScope`s.
 - **Mandatory PreToolUse Permit Lease:** Governed source mutations are mechanically gated by
-  `jezz-pce-pretool-gate`. Before editing governed files, open a signed `ActiveWorkPermit` via
-  `pce_open_permit` (after `pce_start_intake` + `pce_seal_charter` on greenfield/multi-slice
-  visions), author failing reproduction/property tests in `test_files`, attest failure via
-  `pce_verify_red_test` to unlock `SYNTHESIZE_GREEN`, and seal via `pce_seal_permit`.
+  `jezz-pce-pretool-gate`. Before editing governed files, open an integrity-hashed
+  `ActiveWorkPermit` via `pce_open_permit` (after `pce_start_intake` + `pce_seal_charter` on
+  greenfield/multi-slice visions), author failing reproduction/property tests in `test_files`,
+  attest failure via `pce_verify_red_test` to unlock `SYNTHESIZE_GREEN`, and seal via
+  `pce_seal_permit`.
 - Never hardcode filesystem paths (`JBC-SEC-006`). Calculate every path dynamically from known
   file, package, or injected root anchors (`Path(__file__).resolve()`, `importlib.resources`,
   `tmp_path` / `tempfile`, or `ContainedPath.from_parts(anchor, rel)`).

@@ -1,40 +1,18 @@
 """Antigravity lifecycle hook engine enforcing PCE PreToolUse permits and JBC Stop gates."""
 
+import argparse
 import io
-import itertools
 import json
+import os
 import re
-import shlex
-from collections.abc import Callable, Mapping, Sequence
+import sys
+from collections.abc import Mapping, Sequence
 from datetime import date
 from pathlib import Path, PurePosixPath
-from types import MappingProxyType
-from typing import Annotated, Final
+from typing import TYPE_CHECKING, Annotated, Final
 
 from pydantic import TypeAdapter, ValidationError
 
-from jezz.agents import (
-    TelemetryEventKind,
-    format_self_healing_context,
-    load_workspace_learnings,
-    record_telemetry_event,
-)
-from jezz.codes.discovery import (
-    build_workspace_inspector,
-    discover_workspace_units,
-    load_contained_permit,
-    parse_optional_iso_date,
-)
-from jezz.codes.inspector import BuildingInspector
-from jezz.codes.permits import CodePermit, InspectionReport
-from jezz.codes.polyglot_ir import InspectedUnit, is_supported_source_path
-from jezz.codes.ratchet import (
-    DiffBaseMode,
-    DifferentialScope,
-    GitDiffError,
-    inspect_differential_rough_in,
-    resolve_git_changed_paths,
-)
 from jezz.guards import (
     BoundedText,
     BudgetExceededError,
@@ -42,6 +20,7 @@ from jezz.guards import (
     IdentifierStr,
     InstanceGuard,
     LoopBudget,
+    is_supported_source_path,
     jezz_callable,
     read_bounded_text,
 )
@@ -50,6 +29,7 @@ from jezz.methodology.mandate import (
     ActiveWorkPermit,
     HookWireJson,
     ImplDigestPairs,
+    PermitSealStr,
     PreToolDecisionKind,
     PreToolEnforcementMode,
     PreToolHookConfig,
@@ -69,6 +49,18 @@ from jezz.methodology.mandate import (
     resolve_git_head_sha,
     save_active_work_permit,
 )
+from jezz.plugin import (
+    COMMAND_TOOLS,
+    FILE_MUTATION_SUFFIXES,
+    FILE_MUTATION_TOOLS,
+    READONLY_TOOL_ALLOWLIST,
+    classify_shell_command,
+)
+
+if TYPE_CHECKING:
+    from jezz.codes.inspector import BuildingInspector
+    from jezz.codes.permits import CodePermit, InspectionReport
+    from jezz.codes.polyglot_ir import InspectedUnit
 
 _MAX_HOOK_STDIN_CHARS: Final[int] = 4_194_304
 _MAX_HOOK_FINDINGS: Final[int] = 10
@@ -79,24 +71,6 @@ _JEZZ_TOML_RELPATH: Final[str] = "jezz.toml"
 _PATCH_HEADER_RE: Final[re.Pattern[str]] = re.compile(
     r"^(?:\+\+\+|---)\s+(?:[ab]/)?([^\t\r\n]+)", re.MULTILINE
 )
-_SHELL_REDIRECT_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:^|[\s;|&])(?:\d?>>?|\|\s*tee(?:\s+-[A-Za-z0-9-]+)*)\s*"
-    r"(?:'([^']+)'|\"([^\"]+)\"|([^\s;|&'\"<>]+))"
-)
-_SHELL_COMPOUND_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r"(?:&&|\|\||[;|\n])")
-_INLINE_SCRIPT_WRITE_RE: Final[re.Pattern[str]] = re.compile(
-    r"\b(?:python3?(?:\.\d+)?|node|perl|ruby)\b.*?\s-(?:c|e|m)\s+.*"
-    r"(?:write_text|write_bytes|writeFileSync|appendFileSync|unlink|rmtree|"
-    r"open\s*\(|shutil\.|os\.(?:replace|rename|remove))",
-    re.DOTALL,
-)
-_SHELL_MUTATOR_BINARIES: Final[frozenset[str]] = frozenset(
-    {"cp", "mv", "rm", "install", "dd", "truncate", "ln", "rsync", "tar", "patch", "rustfmt"}
-)
-_GIT_MUTATOR_SUBCOMMANDS: Final[frozenset[str]] = frozenset(
-    {"apply", "checkout", "restore", "reset", "stash", "clean", "revert", "am", "cherry-pick"}
-)
-_PERMIT_SUBCOMMANDS: Final[frozenset[str]] = frozenset({"status", "open", "verify-red", "seal"})
 _GOVERNED_MANIFEST_NAMES: Final[frozenset[str]] = frozenset(
     {"pyproject.toml", "jezz.toml", "package.json", "Cargo.toml", "go.mod", "action.yml"}
 )
@@ -106,8 +80,6 @@ _EXEMPT_ARTIFACT_SEGMENTS: Final[frozenset[str]] = frozenset(
         "wave_21d_artifacts",
         "wave_21e_artifacts",
         "wave_35a_artifacts",
-        ".git",
-        ".venv",
         "node_modules",
         "target",
         "__pycache__",
@@ -115,29 +87,6 @@ _EXEMPT_ARTIFACT_SEGMENTS: Final[frozenset[str]] = frozenset(
         ".mypy_cache",
         ".ruff_cache",
     }
-)
-_FILE_MUTATION_TOOLS: Final[frozenset[str]] = frozenset(
-    {
-        "edit_file",
-        "write_file",
-        "multi_edit",
-        "replace_file_content",
-        "create_file",
-        "delete_file",
-        "apply_patch",
-        "rename_refactoring",
-        "reformat_file",
-        "optimize_imports",
-    }
-)
-_FILE_MUTATION_SUFFIXES: Final[tuple[str, ...]] = (
-    "apply_patch",
-    "rename_refactoring",
-    "reformat_file",
-    "optimize_imports",
-)
-_COMMAND_TOOLS: Final[frozenset[str]] = frozenset(
-    {"run_command", "execute_terminal_command", "bash"}
 )
 _PATH_ARG_KEYS: Final[tuple[str, ...]] = (
     "Path",
@@ -147,28 +96,12 @@ _PATH_ARG_KEYS: Final[tuple[str, ...]] = (
     "filePath",
     "pathInProject",
     "path",
+    "target",
 )
 _NESTED_EDIT_LIST_KEYS: Final[tuple[str, ...]] = ("edits", "files", "chunks", "replacements")
 _PATCH_TEXT_KEYS: Final[tuple[str, ...]] = ("patch", "diff", "patchText")
-
-_VERB_PREDICATES: Final[Mapping[str, Callable[[Sequence[str]], bool]]] = MappingProxyType(
-    {
-        "git": lambda tail: (
-            next((t for t in tail if not t.startswith("-")), "") in _GIT_MUTATOR_SUBCOMMANDS
-        ),
-        "sed": lambda tail: any(t == "-i" or t.startswith("-i") for t in tail),
-        "perl": lambda tail: any(t.startswith("-") and ("i" in t or "e" in t) for t in tail),
-        "sh": lambda tail: "-c" in tail,
-        "bash": lambda tail: "-c" in tail,
-        "zsh": lambda tail: "-c" in tail,
-        "gofmt": lambda tail: "-w" in tail,
-        "prettier": lambda tail: "-w" in tail or "--write" in tail,
-        "eslint": lambda tail: "--fix" in tail,
-        "ruff": lambda tail: (
-            (tail[:1] == ["format"] and "--check" not in tail)
-            or (tail[:1] == ["check"] and "--fix" in tail)
-        ),
-    }
+_GOVERNED_DIR_ROOTS: Final[frozenset[str]] = frozenset(
+    {"src", "tests", "packages", "crates", "cmd", "internal", "pkg", "templates"}
 )
 
 type GuardedHookStream = Annotated[io.TextIOBase, InstanceGuard(io.TextIOBase)]
@@ -297,11 +230,19 @@ def _reject_pretool(reason: str, mode: PreToolEnforcementMode) -> PreToolHookOut
     return PreToolHookOutput(decision=kind, reason=reason[:16_000])
 
 
+def _safe_resolve_dir(raw_dir: Path) -> Path | None:
+    try:
+        resolved = raw_dir.resolve()
+        return resolved if resolved.is_dir() else None
+    except OSError, ValueError:
+        return None
+
+
 @jezz_callable
 def has_jezz_workspace_marker(repo_root: Path) -> bool:
     """Return True iff ``repo_root`` has a plugin, permit, ``jezz.toml``, or ``[tool.jezz]``."""
-    resolved = repo_root.resolve()
-    if not resolved.is_dir():
+    resolved = _safe_resolve_dir(repo_root)
+    if resolved is None:
         return False
     for marker_rel in (_PLUGIN_MANIFEST_RELPATH, _DEFAULT_PERMIT_RELPATH, _JEZZ_TOML_RELPATH):
         if ContainedPath.from_parts(resolved, marker_rel).resolved_path.is_file():
@@ -318,57 +259,95 @@ def _resolve_workspace_from_paths(
     cwd: str | None,
 ) -> Path | None:
     if override is not None:
-        resolved_override = override.resolve()
-        return resolved_override if resolved_override.is_dir() else None
+        return _safe_resolve_dir(override)
     for raw_path in workspace_paths:
         stripped = raw_path.strip()
-        if stripped and (candidate := Path(stripped).resolve()).is_dir():
-            return candidate
-    if cwd is not None and cwd.strip():
-        cwd_candidate = Path(cwd.strip()).resolve()
-        return cwd_candidate if cwd_candidate.is_dir() else None
+        if stripped and "\x00" not in stripped:
+            cand = _safe_resolve_dir(Path(stripped))
+            if cand is not None:
+                return cand
+    if cwd is not None and cwd.strip() and "\x00" not in cwd:
+        return _safe_resolve_dir(Path(cwd.strip()))
     return None
 
 
 def _resolve_cwd_anchor(repo_root: Path, cwd: str | None) -> Path:
     resolved_root = repo_root.resolve()
-    if cwd is not None and cwd.strip():
-        cand = Path(cwd.strip()).resolve()
-        if cand.is_dir() and (cand == resolved_root or resolved_root in cand.parents):
+    if cwd is not None and cwd.strip() and "\x00" not in cwd:
+        cand = _safe_resolve_dir(Path(cwd.strip()))
+        if cand is not None and (cand == resolved_root or resolved_root in cand.parents):
             return cand
     return resolved_root
 
 
-def _to_repo_rel_posix(
-    repo_root: Path,
-    candidate_str: str,
-    base_dir: Path | None = None,
-) -> str | None:
-    cleaned = candidate_str.strip().strip("'\"")
-    if not cleaned or cleaned.startswith(("/dev/", "&", "-")):
-        return None
-    resolved_root = repo_root.resolve()
-    anchor = base_dir if base_dir is not None else resolved_root
-    raw_path = Path(cleaned)
-    full = raw_path.resolve() if raw_path.is_absolute() else (anchor / raw_path).resolve()
+def _rel_if_under_root(candidate_abs: Path, resolved_root: Path) -> str | None:
     try:
-        rel = full.relative_to(resolved_root).as_posix()
+        rel = candidate_abs.relative_to(resolved_root).as_posix()
     except ValueError:
         return None
     return rel if rel and rel != "." else None
 
 
+def _lexical_abs_preserving_leaf(raw_path: Path, anchor: Path) -> Path | None:
+    try:
+        joined = raw_path if raw_path.is_absolute() else (anchor / raw_path)
+        normed = Path(os.path.normpath(str(joined)))
+        parent_res = normed.parent.resolve()
+        return parent_res / normed.name if normed.name else parent_res
+    except OSError, ValueError:
+        return None
+
+
+def _to_repo_rel_candidates(
+    repo_root: Path,
+    candidate_str: str,
+    base_dir: Path | None = None,
+) -> tuple[str, ...]:
+    cleaned = candidate_str.strip().strip("'\"")
+    if not cleaned or "\x00" in cleaned or cleaned.startswith(("/dev/", "&", "-")):
+        return ()
+    resolved_root = repo_root.resolve()
+    anchor = base_dir.resolve() if base_dir is not None else resolved_root
+    raw_path = Path(cleaned)
+    found: list[str] = []
+    lex_abs = _lexical_abs_preserving_leaf(raw_path, anchor)
+    if lex_abs is not None and (lex_rel := _rel_if_under_root(lex_abs, resolved_root)) is not None:
+        found.append(lex_rel)
+    try:
+        res_abs = raw_path.resolve() if raw_path.is_absolute() else (anchor / raw_path).resolve()
+    except OSError, ValueError:
+        res_abs = None
+    if (
+        res_abs is not None
+        and (res_rel := _rel_if_under_root(res_abs, resolved_root)) is not None
+        and res_rel not in found
+    ):
+        found.append(res_rel)
+    return tuple(found)
+
+
+def _is_repo_root_token(repo_root: Path, cand: str, anchor: Path) -> bool:
+    cleaned = cand.strip().strip("'\"")
+    if not cleaned or "\x00" in cleaned or cleaned.startswith(("/dev/", "&", "-")):
+        return False
+    raw_path = Path(cleaned)
+    try:
+        full = raw_path.resolve() if raw_path.is_absolute() else (anchor / raw_path).resolve()
+    except OSError, ValueError:
+        return False
+    return full == repo_root.resolve()
+
+
 def _is_tamper_protected_path(rel_posix: str) -> bool:
-    return rel_posix in {
-        ACTIVE_WORK_PERMIT_RELPATH,
-        _DEFAULT_PERMIT_RELPATH,
-        _DOSSIERS_DIR_PREFIX,
-    } or rel_posix.startswith(f"{_DOSSIERS_DIR_PREFIX}/")
-
-
-_GOVERNED_DIR_ROOTS: Final[frozenset[str]] = frozenset(
-    {"src", "tests", "packages", "crates", "cmd", "internal", "pkg", "templates"}
-)
+    norm = rel_posix.strip("/")
+    top = PurePosixPath(norm).parts[0] if norm else ""
+    if top in {".venv", ".git"}:
+        return True
+    return (
+        norm in {ACTIVE_WORK_PERMIT_RELPATH, _DEFAULT_PERMIT_RELPATH, _DOSSIERS_DIR_PREFIX}
+        or norm.startswith(f"{ACTIVE_WORK_PERMIT_RELPATH}.")
+        or norm.startswith(f"{_DOSSIERS_DIR_PREFIX}/")
+    )
 
 
 @jezz_callable
@@ -378,6 +357,8 @@ def is_governed_workspace_path(rel_posix: IdentifierStr) -> bool:
     parts = PurePosixPath(norm).parts
     if not parts or any(seg in _EXEMPT_ARTIFACT_SEGMENTS for seg in parts):
         return False
+    if _is_tamper_protected_path(norm):
+        return True
     if is_supported_source_path(norm) or PurePosixPath(norm).name in _GOVERNED_MANIFEST_NAMES:
         return True
     if PurePosixPath(norm).suffix == "" and parts[0] in _GOVERNED_DIR_ROOTS:
@@ -385,125 +366,25 @@ def is_governed_workspace_path(rel_posix: IdentifierStr) -> bool:
     return parts[0] in {".agents", ".github", ".jezz"}
 
 
-def _is_standalone_jezz_permit_cli(tokens: Sequence[str], raw_cmd: str) -> bool:
-    if any(op in raw_cmd for op in ("&&", "||", ";", "|", "\n", "`", "$(", ">", "<")):
-        return False
-    cleaned = [PurePosixPath(t).name for t in tokens]
-    if len(cleaned) >= 3 and cleaned[:2] == ["jezz", "permit"]:
-        return cleaned[2] in _PERMIT_SUBCOMMANDS
-    if len(cleaned) >= 5 and cleaned[:4] == ["uv", "run", "jezz", "permit"]:
-        return cleaned[4] in _PERMIT_SUBCOMMANDS
-    return False
-
-
-def _segment_is_mutating(tokens: Sequence[str]) -> bool:
-    rem = list(itertools.dropwhile(lambda t: "=" in t and not t.startswith("-"), tokens))
-    if len(rem) >= 3 and PurePosixPath(rem[0]).name == "uv" and rem[1] == "run":
-        rem = rem[2:]
-    if not rem:
-        return False
-    verb = PurePosixPath(rem[0]).name
-    if verb in _SHELL_MUTATOR_BINARIES:
-        return True
-    checker = _VERB_PREDICATES.get(verb)
-    return checker(rem[1:]) if checker is not None else False
-
-
-def _references_tamper_ledger(repo_root: Path, base_dir: Path, tokens: Sequence[str]) -> bool:
-    for tok in tokens[:128]:
-        cand = tok.split("=", maxsplit=1)[-1] if tok.startswith(("of=", "--output=")) else tok
-        rel = _to_repo_rel_posix(repo_root, cand, base_dir=base_dir)
-        if rel is not None and _is_tamper_protected_path(rel):
-            return True
-    return False
-
-
-def _arg_tail_after_mutator(tokens: Sequence[str]) -> Sequence[str]:
-    rem = list(itertools.dropwhile(lambda t: "=" in t and not t.startswith("-"), tokens))
-    if len(rem) >= 3 and PurePosixPath(rem[0]).name == "uv" and rem[1] == "run":
-        rem = rem[2:]
-    if not rem:
-        return ()
-    verb = PurePosixPath(rem[0]).name
-    return rem[2:] if (verb in {"git", "ruff"} and len(rem) >= 2) else rem[1:]
-
-
-def _is_repo_root_token(repo_root: Path, cand: str, anchor: Path) -> bool:
-    cleaned = cand.strip().strip("'\"")
-    if not cleaned or cleaned.startswith(("/dev/", "&", "-")):
-        return False
-    raw_path = Path(cleaned)
-    full = raw_path.resolve() if raw_path.is_absolute() else (anchor / raw_path).resolve()
-    return full == repo_root.resolve()
-
-
-def _scan_mutating_segment(
-    repo_root: Path,
-    anchor: Path,
-    seg_tokens: Sequence[str],
-    targets: list[str],
-) -> tuple[bool, bool]:
-    if not _segment_is_mutating(seg_tokens):
-        return False, False
-    seg_rels: list[str] = []
-    hits_root = False
-    for tok in _arg_tail_after_mutator(seg_tokens)[:64]:
-        if tok.startswith("-"):
-            continue
-        cand = tok.removeprefix("of=") if tok.startswith("of=") else tok
-        if _is_repo_root_token(repo_root, cand, anchor):
-            hits_root = True
-            continue
-        rel = _to_repo_rel_posix(repo_root, cand, base_dir=anchor)
-        if rel is not None:
-            seg_rels.append(rel)
-    targets.extend(seg_rels)
-    return True, (hits_root or not seg_rels)
-
-
 def _extract_command_mutation_targets(
     repo_root: Path,
     cmd_line: str,
     base_dir: Path | None = None,
 ) -> tuple[bool, list[str], bool]:
-    stripped = cmd_line.strip()
-    if not stripped:
+    anchor = base_dir.resolve() if base_dir is not None else repo_root.resolve()
+    is_mutating, raw_targets, unscoped = classify_shell_command(cmd_line[:65_536])
+    if not is_mutating:
         return False, [], False
-    anchor = base_dir if base_dir is not None else repo_root.resolve()
-    try:
-        full_tokens = shlex.split(stripped, comments=True)
-    except ValueError:
-        return True, [], True
-    if _is_standalone_jezz_permit_cli(full_tokens, stripped):
-        return False, [], False
-    if _references_tamper_ledger(repo_root, anchor, full_tokens):
-        return True, [ACTIVE_WORK_PERMIT_RELPATH], True
-
-    targets = [
-        rel
-        for match in _SHELL_REDIRECT_RE.finditer(stripped)
-        if (
-            rel := _to_repo_rel_posix(
-                repo_root,
-                match.group(1) or match.group(2) or match.group(3) or "",
-                base_dir=anchor,
-            )
-        )
-        is not None
-    ]
-    unscoped = _INLINE_SCRIPT_WRITE_RE.search(stripped) is not None
-    is_inplace = unscoped
-    for seg in _SHELL_COMPOUND_SPLIT_RE.split(stripped)[:64]:
-        try:
-            seg_tokens = shlex.split(seg, comments=True)
-        except ValueError:
-            return True, targets, True
-        if _references_tamper_ledger(repo_root, anchor, seg_tokens):
-            return True, [ACTIVE_WORK_PERMIT_RELPATH], True
-        seg_mut, seg_unscoped = _scan_mutating_segment(repo_root, anchor, seg_tokens, targets)
-        is_inplace = is_inplace or seg_mut
-        unscoped = unscoped or seg_unscoped
-    return bool(targets or is_inplace), targets, unscoped
+    resolved_targets: list[str] = []
+    hits_root = False
+    for raw_tok in raw_targets:
+        if _is_repo_root_token(repo_root, raw_tok, anchor):
+            hits_root = True
+            continue
+        for rel in _to_repo_rel_candidates(repo_root, raw_tok, base_dir=anchor):
+            if rel not in resolved_targets:
+                resolved_targets.append(rel)
+    return True, resolved_targets, (unscoped or hits_root)
 
 
 def _validate_target_against_permit(rel_posix: str, permit: ActiveWorkPermit) -> str | None:
@@ -570,8 +451,7 @@ def _evaluate_governed_targets(
                 decision=PreToolDecisionKind.DENY,
                 reason=(
                     f"JBC/PCE PreToolUse Gate (TAMPER_GUARD on '{rel}'): Direct mutation of "
-                    "statutory permit/dossier ledgers is prohibited; use 'pce_open_permit', "
-                    "'pce_verify_red_test', or 'pce_seal_permit'."
+                    "protected runtime, Git, or statutory permit/dossier paths is prohibited."
                 ),
             )
     governed = [rel for rel in targets if is_governed_workspace_path(rel)]
@@ -582,19 +462,19 @@ def _evaluate_governed_targets(
     if isinstance(permit_or_err, PreToolHookOutput):
         return permit_or_err
 
-    if not governed and require_permit_even_without_path:
+    if require_permit_even_without_path:
         if (
             permit_or_err.require_red_first
             and permit_or_err.phase == WorkPermitPhase.INSTRUMENT_RED
         ):
             return _reject_pretool(
-                f"JBC/PCE PreToolUse Gate (PHASE_LOCK_VIOLATION): Unscoped mutating command "
+                f"JBC/PCE PreToolUse Gate (PHASE_LOCK_VIOLATION): Unscoped mutating tool/command "
                 f"blocked during phase 'instrument_red' on permit '{permit_or_err.permit_id}'.",
                 mode,
             )
         return _reject_pretool(
-            f"JBC/PCE PreToolUse Gate (OUT_OF_SCOPE_MUTATION): Mutating tool/command omitted "
-            f"explicit target file paths authorized by permit '{permit_or_err.permit_id}'.",
+            f"JBC/PCE PreToolUse Gate (OUT_OF_SCOPE_MUTATION): Unscoped mutating tool/command "
+            f"cannot be statically bounded to paths authorized by '{permit_or_err.permit_id}'.",
             mode,
         )
 
@@ -609,19 +489,26 @@ def _evaluate_governed_targets(
 
 def _safe_emit_hook_telemetry(
     repo_root: Path,
-    kind: TelemetryEventKind,
+    event_name: str,
     summary: str,
     code_ids: Sequence[str] = (),
 ) -> None:
     try:
-        record_telemetry_event(repo_root, kind, summary[:2_000], code_ids=tuple(code_ids[:16]))
-    except OSError, ValidationError, ValueError, BudgetExceededError:
+        from jezz.agents import TelemetryEventKind, record_telemetry_event
+
+        record_telemetry_event(
+            repo_root,
+            TelemetryEventKind(event_name),
+            summary[:2_000],
+            code_ids=tuple(code_ids[:16]),
+        )
+    except OSError, ValidationError, ValueError, BudgetExceededError, ImportError, SyntaxError:
         return
 
 
 def _record_and_return_pretool(repo_root: Path, decision: PreToolHookOutput) -> PreToolHookOutput:
     if decision.decision != PreToolDecisionKind.ALLOW and decision.reason:
-        _safe_emit_hook_telemetry(repo_root, TelemetryEventKind.HOOK_PRETOOL_DENY, decision.reason)
+        _safe_emit_hook_telemetry(repo_root, "hook_pretool_deny", decision.reason)
     return decision
 
 
@@ -630,16 +517,20 @@ def _resolve_file_tool_targets(
     cwd_anchor: Path,
     payload: PreToolHookInput,
     args_obj: Mapping[str, object],
-) -> tuple[bool, list[str]]:
+) -> tuple[bool, bool, list[str]]:
     raw_candidates = list(
         dict.fromkeys((*payload.extracted_targets, *_collect_raw_arg_paths(args_obj)))
     )
-    resolved = [
-        rel
-        for raw_p in raw_candidates
-        if (rel := _to_repo_rel_posix(repo_root, raw_p, base_dir=cwd_anchor)) is not None
-    ]
-    return bool(raw_candidates), resolved
+    resolved: list[str] = []
+    hit_root = False
+    for raw_p in raw_candidates:
+        if _is_repo_root_token(repo_root, raw_p, cwd_anchor):
+            hit_root = True
+            continue
+        for rel in _to_repo_rel_candidates(repo_root, raw_p, base_dir=cwd_anchor):
+            if rel not in resolved:
+                resolved.append(rel)
+    return bool(raw_candidates), hit_root, resolved
 
 
 def _parse_hook_args_map(payload: PreToolHookInput) -> tuple[Mapping[str, object], bool]:
@@ -649,6 +540,18 @@ def _parse_hook_args_map(payload: PreToolHookInput) -> tuple[Mapping[str, object
         return _RAW_HOOK_MAP_ADAPTER.validate_json(payload.tool_args_json), False
     except ValidationError, ValueError:
         return {}, True
+
+
+def _payload_has_nul_byte(payload: PreToolHookInput) -> bool:
+    scalars = (
+        payload.tool_name,
+        payload.tool_args_json,
+        payload.command_line,
+        payload.cwd or "",
+        *payload.extracted_targets,
+        *payload.workspace_paths,
+    )
+    return any("\x00" in item for item in scalars)
 
 
 def _evaluate_command_pretool(
@@ -679,7 +582,12 @@ def evaluate_pretool_hook(
     payload: PreToolHookInput,
     config: PreToolHookConfig | None = None,
 ) -> PreToolHookOutput:
-    """Evaluate Antigravity ``PreToolUse`` hook against active PCE WorkPermit & RED locks."""
+    """Evaluate Antigravity ``PreToolUse`` hook against default-deny allowlists & WorkPermits."""
+    if _payload_has_nul_byte(payload):
+        return PreToolHookOutput(
+            decision=PreToolDecisionKind.DENY,
+            reason="JBC/PCE PreToolUse Gate (NUL_BYTE_PAYLOAD): Embedded NUL byte prohibited.",
+        )
     cfg = config or PreToolHookConfig()
     repo_root = _resolve_workspace_from_paths(
         cfg.workspace_override, payload.workspace_paths, payload.cwd
@@ -691,26 +599,57 @@ def evaluate_pretool_hook(
     args_obj, args_parse_failed = _parse_hook_args_map(payload)
     norm_tool = payload.tool_name.rsplit(":", maxsplit=1)[-1].rsplit("__", maxsplit=1)[-1].lower()
 
+    if norm_tool in READONLY_TOOL_ALLOWLIST:
+        return _allow_pretool()
+
     if norm_tool.endswith("onboard_custom_code"):
         if payload.args_truncated or args_parse_failed or bool(args_obj.get("persist")):
             out = _evaluate_governed_targets(
-                repo_root, [".jezz/codes/onboarded.toml"], True, cfg.mode
+                repo_root, [".jezz/codes/onboarded.toml"], False, cfg.mode
             )
             return _record_and_return_pretool(repo_root, out)
         return _allow_pretool()
 
-    if norm_tool in _FILE_MUTATION_TOOLS or norm_tool.endswith(_FILE_MUTATION_SUFFIXES):
-        had_raw, targets = _resolve_file_tool_targets(repo_root, cwd_anchor, payload, args_obj)
+    if norm_tool in FILE_MUTATION_TOOLS or norm_tool.endswith(FILE_MUTATION_SUFFIXES):
+        had_raw, hit_root, targets = _resolve_file_tool_targets(
+            repo_root, cwd_anchor, payload, args_obj
+        )
         out = _evaluate_governed_targets(
-            repo_root, targets, (not had_raw) or args_parse_failed, cfg.mode
+            repo_root, targets, (not had_raw) or hit_root or args_parse_failed, cfg.mode
         )
         return _record_and_return_pretool(repo_root, out)
 
-    if norm_tool in _COMMAND_TOOLS:
+    if norm_tool in COMMAND_TOOLS:
         return _evaluate_command_pretool(
             repo_root, cwd_anchor, payload, args_obj, args_parse_failed, cfg.mode
         )
-    return _allow_pretool()
+
+    _, _, unk_targets = _resolve_file_tool_targets(repo_root, cwd_anchor, payload, args_obj)
+    out = _evaluate_governed_targets(repo_root, unk_targets, True, cfg.mode)
+    return _record_and_return_pretool(repo_root, out)
+
+
+def _decide_pretool_stdio(raw_chunk: str, cfg: PreToolHookConfig) -> PreToolHookOutput:
+    if len(raw_chunk) > _MAX_HOOK_STDIN_CHARS:
+        return PreToolHookOutput(
+            decision=PreToolDecisionKind.DENY,
+            reason="JBC/PCE PreToolUse Gate (OVERSIZED_HOOK_PAYLOAD): PreToolUse stdin > 4 MiB.",
+        )
+    if "\x00" in raw_chunk:
+        return PreToolHookOutput(
+            decision=PreToolDecisionKind.DENY,
+            reason="JBC/PCE PreToolUse Gate (NUL_BYTE_PAYLOAD): Embedded NUL byte in stdin.",
+        )
+    if not raw_chunk.strip():
+        return _allow_pretool()
+    try:
+        parsed = parse_pretool_hook_json(raw_chunk.strip())
+        return evaluate_pretool_hook(parsed, config=cfg)
+    except ValidationError, ValueError, OSError, BudgetExceededError:
+        return PreToolHookOutput(
+            decision=PreToolDecisionKind.DENY,
+            reason="JBC/PCE PreToolUse Gate (MALFORMED_HOOK_PAYLOAD): Invalid stdin JSON.",
+        )
 
 
 @jezz_callable
@@ -721,30 +660,15 @@ def run_pretool_hook_stdio(
 ) -> PreToolHookOutput:
     """Read Antigravity ``PreToolUse`` JSON from ``stdin`` and emit the statutory decision."""
     cfg = config or PreToolHookConfig()
-    raw_chunk = stdin.read(_MAX_HOOK_STDIN_CHARS + 1)
-    if len(raw_chunk) > _MAX_HOOK_STDIN_CHARS:
-        decision = _reject_pretool(
-            "JBC/PCE PreToolUse Gate (OVERSIZED_HOOK_PAYLOAD): PreToolUse stdin exceeded 4 MiB.",
-            cfg.mode,
-        )
-    elif not raw_chunk.strip():
-        decision = _allow_pretool()
-    else:
-        try:
-            parsed = parse_pretool_hook_json(raw_chunk.strip())
-        except ValidationError, ValueError:
-            decision = _reject_pretool(
-                "JBC/PCE PreToolUse Gate (MALFORMED_HOOK_PAYLOAD): Invalid PreToolUse stdin JSON.",
-                cfg.mode,
-            )
-        else:
-            decision = evaluate_pretool_hook(parsed, config=cfg)
+    decision = _decide_pretool_stdio(stdin.read(_MAX_HOOK_STDIN_CHARS + 1), cfg)
     stdout.write(f"{decision.to_wire_json()}\n")
     stdout.flush()
     return decision
 
 
 def _load_hook_permit(repo_root: Path, explicit_permit: Path | None) -> CodePermit | None:
+    from jezz.codes.discovery import load_contained_permit
+
     if explicit_permit is not None:
         resolved = explicit_permit.resolve()
         contained = ContainedPath.from_parts(resolved.parent, resolved.name)
@@ -762,6 +686,14 @@ def _inspect_workspace_changes(
     permit: CodePermit | None,
     reference_date: date | None,
 ) -> InspectionReport | None:
+    from jezz.codes.ratchet import (
+        DiffBaseMode,
+        DifferentialScope,
+        GitDiffError,
+        inspect_differential_rough_in,
+        resolve_git_changed_paths,
+    )
+
     try:
         changed = resolve_git_changed_paths(repo_root, base_ref="HEAD", include_untracked=True)
     except GitDiffError:
@@ -794,10 +726,12 @@ def _format_stop_remediation(report: InspectionReport, repo_root: Path) -> str:
         lines.append(f"- ... (+{extra} additional violation(s))")
     cited_codes = tuple(dict.fromkeys(f.code_id for f in violations))
     try:
+        from jezz.agents import format_self_healing_context, load_workspace_learnings
+
         healing = format_self_healing_context(
             load_workspace_learnings(repo_root), code_ids=cited_codes[:16]
         )
-    except OSError, ValidationError, ValueError, BudgetExceededError:
+    except OSError, ValidationError, ValueError, BudgetExceededError, ImportError, SyntaxError:
         healing = ""
     if healing:
         lines.append(healing)
@@ -809,6 +743,8 @@ def _format_stop_remediation(report: InspectionReport, repo_root: Path) -> str:
 
 
 def _discover_or_block_syntax(repo_root: Path) -> tuple[InspectedUnit, ...] | StopHookOutput:
+    from jezz.codes.discovery import discover_workspace_units
+
     try:
         return discover_workspace_units(repo_root)
     except SyntaxError as exc:
@@ -836,12 +772,21 @@ def _check_unsealed_active_permit(repo_root: Path) -> StopHookOutput | None:
     )
 
 
+def _stop_payload_has_nul(payload: StopHookInput) -> bool:
+    return any(
+        "\x00" in item
+        for item in (payload.termination_reason, payload.cwd or "", *payload.workspace_paths)
+    )
+
+
 @jezz_callable
 def evaluate_stop_hook(
     payload: StopHookInput,
     config: StopHookConfig | None = None,
 ) -> StopHookOutput:
     """Evaluate Antigravity ``Stop`` hook against the Differential Occupancy Ratchet."""
+    if _stop_payload_has_nul(payload):
+        return _block_stop("JBC/PCE Statutory Stop Gate (NUL_BYTE_PAYLOAD): Embedded NUL byte.")
     cfg = config or StopHookConfig()
     if (
         payload.termination_reason != "NO_TOOL_CALL"
@@ -860,6 +805,8 @@ def evaluate_stop_hook(
     if not discovered:
         return _allow_stop()
 
+    from jezz.codes.discovery import build_workspace_inspector, parse_optional_iso_date
+
     permit = _load_hook_permit(repo_root, cfg.permit_path)
     ref_date = parse_optional_iso_date(cfg.as_of)
     inspector = build_workspace_inspector(repo_root, discovered)
@@ -867,18 +814,29 @@ def evaluate_stop_hook(
     if report is not None and not report.is_occupiable:
         cited_codes = tuple(dict.fromkeys(f.code_id for f in report.unwaived_violations()))
         reason = _format_stop_remediation(report, repo_root)
-        _safe_emit_hook_telemetry(
-            repo_root, TelemetryEventKind.HOOK_STOP_BLOCK, reason, cited_codes
-        )
+        _safe_emit_hook_telemetry(repo_root, "hook_stop_block", reason, cited_codes)
         return _block_stop(reason)
     if report is not None:
         unsealed = _check_unsealed_active_permit(repo_root)
         if unsealed is not None:
-            _safe_emit_hook_telemetry(
-                repo_root, TelemetryEventKind.HOOK_STOP_BLOCK, unsealed.reason or ""
-            )
+            _safe_emit_hook_telemetry(repo_root, "hook_stop_block", unsealed.reason or "")
             return unsealed
     return _allow_stop()
+
+
+def _decide_stop_stdio(raw_chunk: str, config: StopHookConfig | None) -> StopHookOutput:
+    if len(raw_chunk) > _MAX_HOOK_STDIN_CHARS or not raw_chunk.strip():
+        return _allow_stop()
+    try:
+        parsed = parse_stop_hook_json(raw_chunk.strip())
+    except ValidationError, ValueError:
+        return _allow_stop()
+    try:
+        return evaluate_stop_hook(parsed, config=config)
+    except ValidationError, ValueError, OSError, BudgetExceededError:
+        return _block_stop(
+            "JBC/PCE Statutory Stop Gate (MALFORMED_HOOK_PAYLOAD): Invalid Stop workspace payload."
+        )
 
 
 @jezz_callable
@@ -888,25 +846,70 @@ def run_stop_hook_stdio(
     config: StopHookConfig | None = None,
 ) -> StopHookOutput:
     """Read Antigravity ``Stop`` JSON from ``stdin`` and emit the statutory decision."""
-    raw = stdin.read(_MAX_HOOK_STDIN_CHARS).strip()
-    if not raw:
-        decision = _allow_stop()
-    else:
-        try:
-            parsed = parse_stop_hook_json(raw)
-        except ValidationError, ValueError:
-            decision = _allow_stop()
-        else:
-            decision = evaluate_stop_hook(parsed, config=config)
+    decision = _decide_stop_stdio(stdin.read(_MAX_HOOK_STDIN_CHARS + 1), config)
     stdout.write(f"{decision.to_wire_json()}\n")
     stdout.flush()
     return decision
+
+
+def _build_isolated_hook_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m jezz.hooks")
+    sub = parser.add_subparsers(dest="hook_event", required=True)
+    p_pre = sub.add_parser("pre-tool")
+    p_pre.add_argument("--root", dest="workspace_root", type=Path, default=None)
+    p_pre.add_argument(
+        "--mode",
+        dest="enforcement_mode",
+        choices=tuple(m.value for m in PreToolEnforcementMode),
+        default=PreToolEnforcementMode.DENY.value,
+    )
+    p_pre.add_argument(
+        "--require-marker", dest="require_marker", action="store_true", default=False
+    )
+
+    p_stop = sub.add_parser("stop")
+    p_stop.add_argument("--root", dest="workspace_root", type=Path, default=None)
+    p_stop.add_argument("--max-continuations", dest="max_continuations", type=int, default=3)
+    p_stop.add_argument(
+        "--require-marker", dest="require_marker", action="store_true", default=False
+    )
+    p_stop.add_argument("--permit", type=Path, default=None)
+    p_stop.add_argument("--as-of", dest="as_of", default=None)
+    return parser
+
+
+def _run_hooks_module_main(argv: Sequence[str] | None = None) -> int:
+    ns = _build_isolated_hook_parser().parse_args(list(sys.argv[1:] if argv is None else argv))
+    in_s = sys.stdin if isinstance(sys.stdin, io.TextIOBase) else io.StringIO("")
+    out_s = sys.stdout if isinstance(sys.stdout, io.TextIOBase) else io.StringIO()
+    if str(ns.hook_event) == "pre-tool":
+        pre_cfg = PreToolHookConfig(
+            workspace_override=ns.workspace_root,
+            mode=PreToolEnforcementMode(str(ns.enforcement_mode)),
+            require_jezz_marker=bool(ns.require_marker),
+        )
+        run_pretool_hook_stdio(in_s, out_s, config=pre_cfg)
+        return 0
+    stop_cfg = StopHookConfig(
+        workspace_override=ns.workspace_root,
+        max_continuations=int(ns.max_continuations),
+        require_jezz_marker=bool(ns.require_marker),
+        permit_path=ns.permit,
+        as_of=str(ns.as_of) if ns.as_of is not None else None,
+    )
+    run_stop_hook_stdio(in_s, out_s, config=stop_cfg)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_run_hooks_module_main())
 
 
 __all__ = [
     "ACTIVE_WORK_PERMIT_RELPATH",
     "ActiveWorkPermit",
     "ImplDigestPairs",
+    "PermitSealStr",
     "PreToolDecisionKind",
     "PreToolEnforcementMode",
     "PreToolHookConfig",

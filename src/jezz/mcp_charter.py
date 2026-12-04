@@ -46,6 +46,7 @@ from jezz.guards import (
     IdentifierStr,
     InstanceGuard,
     ShortText,
+    is_supported_source_path,
     jezz_callable,
     read_bounded_text,
 )
@@ -256,6 +257,27 @@ def _check_clean_impl_before_open(
         raise ValueError(msg)
 
 
+def _assert_permit_red_policy(
+    mandate_id: str,
+    require_red_first: bool,
+    test_files: frozenset[str],
+    impl_files: frozenset[str],
+) -> None:
+    prod_impls = sorted(rel for rel in impl_files if is_supported_source_path(rel))
+    if not require_red_first and prod_impls:
+        msg = (
+            f"Mandate '{mandate_id}' forbids require_red_first=False when impl_files "
+            f"contains production source modules {prod_impls[:5]}."
+        )
+        raise ValueError(msg)
+    if require_red_first and not test_files:
+        msg = (
+            f"Mandate '{mandate_id}' omits test modules in write_scopes, "
+            "which is required when require_red_first=True."
+        )
+        raise ValueError(msg)
+
+
 @jezz_callable
 def open_work_permit(
     repo_root: Path,
@@ -266,7 +288,7 @@ def open_work_permit(
     permit_id: IdentifierStr | None = None,
     profile: PermitProfile = PermitProfile.STANDARD,
 ) -> ActiveWorkPermit:
-    """Validate ``mandate`` lot lines and persist a signed ``ActiveWorkPermit`` lease."""
+    """Validate ``mandate`` lot lines and persist an integrity-hashed ``ActiveWorkPermit``."""
     resolved = repo_root.resolve()
     if mandate.requires_elicitation:
         msg = (
@@ -275,12 +297,7 @@ def open_work_permit(
         )
         raise ValueError(msg)
     test_files, impl_files = partition_permit_paths(tuple(sorted(mandate.authorized_files())))
-    if require_red_first and not test_files:
-        msg = (
-            f"Mandate '{mandate.mandate_id}' omits test modules in write_scopes, "
-            "which is required when require_red_first=True."
-        )
-        raise ValueError(msg)
+    _assert_permit_red_policy(mandate.mandate_id, require_red_first, test_files, impl_files)
 
     units = discover_workspace_units(resolved)
     inspector = BuildingInspector.from_workspace(resolved)
@@ -799,7 +816,7 @@ def run_mcp_seal_charter(anchor_root: Path, args: CharterSealToolArgs) -> Projec
 
 @jezz_callable
 def run_mcp_open_permit(anchor_root: Path, args: OpenPermitToolArgs) -> ActiveWorkPermit:
-    """Open a signed ``ActiveWorkPermit`` jailed under ``anchor_root``."""
+    """Open an integrity-hashed ``ActiveWorkPermit`` jailed under ``anchor_root``."""
 
     def _op() -> ActiveWorkPermit:
         target_repo = _resolve_target_repo(anchor_root, args.workspace_subpath)

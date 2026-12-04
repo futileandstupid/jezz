@@ -25,6 +25,7 @@ from pydantic_ai import FunctionToolset, ModelRetry, RunContext
 
 from jezz.agents.env_introspect import inspect_installed_package_api
 from jezz.agents.overlay_staging import find_type_alias_misuse as find_type_alias_misuse
+from jezz.agents.overlay_staging import preview_unit_smt_contracts
 from jezz.agents.polyglot_prompts import is_polyglot_test_path
 from jezz.agents.schemas import FilePatchArtifact
 from jezz.codes.adapters import parse_any_source_unit
@@ -931,7 +932,11 @@ def _tool_preview_rough_in(
                 f"APPROVED JBC rough-in for '{rel_path}', Note: mandated verification_symbol(s) "
                 f"not yet defined across test files: {missing_verif}."
             )
-    return f"APPROVED: 0 unwaived JBC violations in '{rel_path}'."
+        return f"APPROVED: 0 unwaived JBC violations in '{rel_path}'."
+    smt_err, smt_summary = preview_unit_smt_contracts(unit, others)
+    if smt_err is not None:
+        return smt_err
+    return f"APPROVED: 0 unwaived JBC violations in '{rel_path}'{smt_summary}."
 
 
 @jezz_callable
