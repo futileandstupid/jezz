@@ -22,6 +22,11 @@ from jezz.guards import (
 )
 
 JEZZ_REPO_URL: Final[str] = "https://github.com/futileandstupid/jezz"
+PRETOOL_HOOK_MATCHER: Final[str] = (
+    "edit_file|write_file|multi_edit|replace_file_content|create_file|delete_file|"
+    "run_command|execute_terminal_command|bash|call_mcp_tool|"
+    ".*apply_patch.*|.*rename.*|.*reformat_file.*|.*optimize_imports.*|.*onboard_custom_code.*"
+)
 
 _SCAFFOLD_SKIP_DIRS: Final[frozenset[str]] = frozenset(
     {
@@ -40,15 +45,16 @@ _SCAFFOLD_SKIP_DIRS: Final[frozenset[str]] = frozenset(
 
 _RULES_AGENTS_MD: Final[str] = """# Jezz Statutory Engineering Rules (JBC v1.3 & PCE)
 
-## Methodology & Framing
+## Methodology & Mechanical Permit Enforcement
 - Govern engineering work via **Permit-and-Contract Engineering (`PCE`)**.
 - Never frame deliverables around Agile ceremonies, persona user stories (`As a ..., I want ...`),
   or Markdown task checklists (`- [ ]`). Express requirements as falsifiable `DomainInvariant`s
   and disjoint `ModuleWriteScope`s.
-- For greenfield or multi-slice project visions, execute Phase 0/I intake via `pce_start_intake`
-  (empirical reality probe + 3-axis elicitation across `domain_ontology`,
-  `hazard_mutation_policy`, and `scope_and_exclusions`) and seal a phased `ProjectCharter` via
-  `pce_seal_charter` prior to mutating governed source files.
+- **Mandatory PreToolUse Permit Lease:** Governed source mutations are mechanically gated by
+  `jezz-pce-pretool-gate`. Before editing governed files, open a signed `ActiveWorkPermit` via
+  `pce_open_permit` (after `pce_start_intake` + `pce_seal_charter` on greenfield/multi-slice
+  visions), author failing reproduction/property tests in `test_files`, attest failure via
+  `pce_verify_red_test` to unlock `SYNTHESIZE_GREEN`, and seal via `pce_seal_permit`.
 - Never hardcode filesystem paths (`JBC-SEC-006`). Calculate every path dynamically from known
   file, package, or injected root anchors (`Path(__file__).resolve()`, `importlib.resources`,
   `tmp_path` / `tempfile`, or `ContainedPath.from_parts(anchor, rel)`).
@@ -57,25 +63,26 @@ _RULES_AGENTS_MD: Final[str] = """# Jezz Statutory Engineering Rules (JBC v1.3 &
 - Before writing or editing non-trivial source modules (`.py`, `.ts`, `.tsx`, `.rs`, `.go`),
   dry-run candidate source buffers in memory via MCP tool `jbc_preview_source` (`0` unwaived
   `RED_TAG` violations, including whole-workspace `JBC-COG-003` / `JBC-COG-006` topology,
-  encapsulation, and inter-procedural call-flow checks) and verify contract non-vacuity and
-  deductive postconditions via `jbc_prove_contracts`.
-- Use `jbc_get_code`, `jbc_list_codes`, `jbc_assess_lot_line`, `jbc_extract_blueprint`,
-  `jbc_verify_blueprint_lvs`, `jbc_prove_contracts`, or `jbc_query_ast_graph` to inspect normative
-  **Jezz Software Building Code (`JBC` Edition 1.3)** requirements, lot-line shear, blueprint
-  `LVS` equivalence, Z3 symbolic contract proofs, and AST/CST symbol maps.
-- Before ending any turn that modifies governed source files, verify clean occupancy via
-  `jbc_inspect_differential` and run workspace dynamic gates (e.g., `uv run pytest`,
-  `uv run mypy .`, `uv run ruff check .` for Python; `tsc`/`vitest`, `cargo test`, or `go test`
-  for polyglot modules).
+  encapsulation, custom codes, and inter-procedural call-flow checks) and verify contract
+  non-vacuity and deductive postconditions via `jbc_prove_contracts`.
+- Use `jbc_get_code`, `jbc_list_codes`, `jbc_verify_custom_code`, `jbc_onboard_custom_code`,
+  `jbc_assess_lot_line`, `jbc_extract_blueprint`, `jbc_verify_blueprint_lvs`, `jbc_prove_contracts`,
+  `pce_record_observation`, or `jbc_query_ast_graph` to inspect normative and custom building
+  codes, lot-line shear, blueprint `LVS` equivalence, Z3 contract proofs, and orchestrator
+  learnings.
+- Before ending any turn that modifies governed source files, seal the active permit via
+  `pce_seal_permit`, verify clean occupancy via `jbc_inspect_differential`, and run workspace
+  dynamic gates (`uv run pytest`, `uv run mypy .`, `uv run ruff check .` for Python;
+  `tsc`/`vitest`, `cargo test`, or `go test` for polyglot modules).
 """
 
 _PCE_SKILL_MD: Final[str] = """---
 name: pce
 description: >-
   Executes the 5-phase Permit-and-Contract Engineering (PCE) workflow and enforces Jezz Software
-  Building Code (JBC Edition 1.3) occupancy gates across Python, TypeScript, Rust, and Go.
-  Activate when eliciting project charters, planning features, writing or renovating code under
-  JBC governance, or auditing PCE engineering dossiers.
+  Building Code (JBC Edition 1.3 + custom codes) occupancy gates across Python, TypeScript, Rust,
+  and Go. Activate when eliciting project charters, opening work permits, authoring custom codes,
+  writing or renovating code under JBC governance, or auditing PCE engineering dossiers.
 ---
 
 # Permit-and-Contract Engineering (`PCE`) Runbook
@@ -93,62 +100,42 @@ specifications.
    - Establish falsifiable invariants (`INV-001`, ...) mapped to concrete AST/CST verification
      symbols and pairwise-disjoint `ModuleWriteScope`s; evaluate package/compartment placement
      with `jbc_assess_lot_line` when introducing new capabilities.
-2. **Phase II — Permit (`BHV-03 BIND_CODES` / `BHV-04 INSPECT_CODE`):**
-   - Inspect baseline compliance and architectural schematic with `jbc_inspect_workspace`,
+2. **Phase II — WorkPermit Lease (`BHV-03 BIND_CODES` / `BHV-04 INSPECT_CODE`):**
+   - Open an `ActiveWorkPermit` via `pce_open_permit` (`jezz permit open`) to unlock `test_files`
+     under `PreToolUse` enforcement. Inspect baseline compliance with `jbc_inspect_workspace`,
      `jbc_inspect_differential`, `jbc_extract_blueprint`, or `jbc_query_ast_graph`.
-   - Verify any multi-step behavior topology with `jbc_verify_behavior_graph`.
-3. **Phase III — Contract & Instrumentation (`BHV-14 SPECIFY` / `BHV-15 INSTRUMENT`):**
-   - **Defect Repair (`build_abductive_bugfix_graph` — Mandatory `RED -> GREEN`):** Author a
-     deterministic reproduction test and execute it against unmodified `HEAD` (`BHV-19`) to
-     confirm failure prior to mutating implementation (`BHV-16`), proving non-vacuity.
-   - **Greenfield & Renovation (`build_greenfield_contract_first_graph` — Property-First):**
-     Author closed schemas (`extra="forbid"` / `.strict()` / `deny_unknown_fields`), runtime
-     signature guards (`@jezz_callable` / `@icontract` / `.Validate()`), and universally
-     quantified property/falsification suites upfront—never baby-step Red-Green stub cycles.
+3. **Phase III — Contract & `RED` Instrumentation (`BHV-14 SPECIFY` / `BHV-15 INSTRUMENT`):**
+   - Follow archetype bifurcation (`build_abductive_bugfix_graph` reproduction-first `RED` proof on
+     defects vs. `build_greenfield_contract_first_graph` contract + property-suite synthesis).
+   - Author deterministic reproduction or property tests inside permitted `test_files` and call
+     `pce_verify_red_test` (`jezz permit verify-red`) to attest `RED` failure against unmodified
+     `HEAD` prior to mutating implementation files (`impl_files`).
    - Validate candidate `.py`, `.ts`, `.tsx`, `.rs`, and `.go` buffers in memory with
-     `jbc_preview_source` and verify Z3 contract non-vacuity via `jbc_prove_contracts` prior to
-     writing to disk.
+     `jbc_preview_source` and verify Z3 contract non-vacuity via `jbc_prove_contracts`.
 4. **Phase IV — Scoped Construction (`BHV-16 SYNTHESIZE` / `BHV-17 REFACTOR`):**
-   - Implement or refactor strictly within authorized `ModuleWriteScope`s; preview each module
-     via `jbc_preview_source`.
-5. **Phase V — Occupancy Verification (`BHV-18` / `BHV-19` / `BHV-21`):**
-   - Confirm zero unwaived `JBC` violations via `jbc_inspect_differential`, deductive Z3 contract
-     proofs via `jbc_prove_contracts`, and coarse-grained schematic equivalence via
-     `jbc_verify_blueprint_lvs` when a target `BlueprintGraph` applies.
-   - Execute dynamic gates (`uv run pytest`, `uv run mypy .`, `uv run ruff check .` for Python, or
-     the target ecosystem's typecheck/test suite).
-   - When an `EngineeringDossier` JSON is produced, verify seal integrity via `jbc_audit_dossier`.
+   - Implement or refactor strictly within authorized `ModuleWriteScope`s; record orchestrator
+     observations or subagent prompt drift via `pce_record_observation`.
+5. **Phase V — Occupancy Seal (`BHV-18` / `BHV-19` / `BHV-21`):**
+   - Seal the active permit via `pce_seal_permit` (`jezz permit seal`), confirm zero unwaived
+     `JBC` + custom code violations via `jbc_inspect_differential`, deductive Z3 contract proofs
+     via `jbc_prove_contracts`, and dynamic ecosystem gates.
 
 ## Mode 2: Autonomous `jezz` CLI Delegation
 
 - **Workspace Bootstrap & Polyglot Starter Scaffolds:**
   `uv run jezz init <repo> [--scaffold python|typescript|rust|go] [--pre-commit]`
-
+- **Stateful WorkPermit Lifecycle:**
+  `uv run jezz permit status|open|verify-red|seal <repo>`
+- **Custom Building Codes (Authoring, Verification, & Onboarding):**
+  `uv run jezz codes list|verify|create|onboard <repo>`
+- **Orchestrator Telemetry & Self-Healing Learnings:**
+  `uv run jezz learn record|triage|promote|export <repo>`
 - **Polyglot Z3 Symbolic Contract Discharge:**
   `uv run jezz prove <repo> [--target-dir <subpath>] [--symbol <name>] [--require-deductive]`
-
 - **Blueprint CAD Viewer & Coarse-Grained LVS Gate:**
   `uv run jezz blueprint <repo> [--write-html blueprint.html] [--write-json blueprint.json]`
-  `[--redlines redlines.json] [--verify-target target_blueprint.json]`
-
-- **Project Charter Intake & Phased Permit Sealing:**
-  `uv run jezz charter <repo> --title "..." --vision "..." [--interactive]`
-  `[--package-slug <pkg>] [--write-charter charter.json] [--write-mandates-dir permits/]`
-- **Plan & Mandate Preview (No Workspace Mutation):**
-  `uv run jezz run <repo> [--model antigravity:<slug>] [--profile standard|strict_internal]`
-  `--prompt "..." --plan-only`
-- **Greenfield Synthesis from Prompt or Mandate:**
-  `uv run jezz run <repo> [--model antigravity:<slug>] [--secret-uri <scheme>://...]`
-  `[--gate-timeout 120] --mandate mandate.json`
-- **Brownfield JBC Renovation (Full or Scoped `--ratchet`):**
-  `uv run jezz renovate <repo> [--ratchet] [--profile standard|strict_internal]`
-  `[--permit permit.json] [--gate-timeout 120] --prompt "..."`
-- **Polyglot Differential Occupancy Ratchet:**
-  `uv run jezz inspect <repo> [--profile standard|strict_internal] --changed-since HEAD`
-  (or `--staged`)
-- **Polyglot Controlled SDD-vs-PCE Benchmark:**
-  `uv run jezz benchmark <work_dir> [--language python|typescript|rust|go|all]`
-  `[--model <provider:model>]`
+- **Controlled Benchmark & Weighted Rubric Matrix:**
+  `uv run jezz benchmark <work_dir> [--language python|typescript|rust|go|all] [--rubric]`
 """
 
 
@@ -292,21 +279,40 @@ def _build_mcp_config_json(scope: PluginInstallScope) -> str:
 
 
 def _build_hooks_json(scope: PluginInstallScope) -> str:
-    hook_cmd = (
+    stop_cmd = (
         f'{_DYNAMIC_PLUGIN_WORKSPACE_PREFIX}exec "$JEZZ_BIN" hook stop --root "$REPO_ROOT"'
         if scope == PluginInstallScope.WORKSPACE
         else "exec jezz hook stop --require-marker"
     )
+    pretool_cmd = (
+        f'{_DYNAMIC_PLUGIN_WORKSPACE_PREFIX}exec "$JEZZ_BIN" hook pre-tool --root "$REPO_ROOT"'
+        if scope == PluginInstallScope.WORKSPACE
+        else "exec jezz hook pre-tool --require-marker"
+    )
     payload = {
+        "jezz-pce-pretool-gate": {
+            "PreToolUse": [
+                {
+                    "matcher": PRETOOL_HOOK_MATCHER,
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": pretool_cmd,
+                            "timeout": 10,
+                        }
+                    ],
+                }
+            ]
+        },
         "jezz-jbc-stop-gate": {
             "Stop": [
                 {
                     "type": "command",
-                    "command": hook_cmd,
+                    "command": stop_cmd,
                     "timeout": 15,
                 }
             ]
-        }
+        },
     }
     return json.dumps(payload, indent=2) + "\n"
 

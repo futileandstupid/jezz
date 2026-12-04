@@ -55,6 +55,7 @@ nav:
       - Getting Started: getting-started.md
       - CLI, MCP, & Action Reference: cli-and-mcp-reference.md
       - JBC v1.3 Codebook (32 Rules): jbc-codebook-reference.md
+      - Agent Testing Matrix & Rubric: agent-testing-matrix.md
       - Interactive CAD Blueprint (A-1 / E-1): interactive-blueprint.md
       - Ecosystem Landscape Comparison: landscape-comparison.md
       - Primary-Source Bibliography: references.md

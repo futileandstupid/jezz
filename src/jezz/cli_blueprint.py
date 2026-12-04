@@ -3,14 +3,22 @@
 import argparse
 import html
 import io
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 from typing import Annotated, Final
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 
+from jezz.agents import (
+    OrchestratorObservationInput,
+    TelemetryEventKind,
+    export_improvement_candidates,
+    record_orchestrator_observation,
+    triage_telemetry_events,
+)
 from jezz.cli_interactive import CliExitCode, CliIoStreams, GuardedArgParser
 from jezz.codes.blueprint import (
     WALL_THICKNESS_PX,
@@ -32,7 +40,14 @@ from jezz.codes.blueprint_lvs import (
 from jezz.codes.complexity import PermitProfile
 from jezz.codes.discovery import discover_workspace_units, read_contained_json
 from jezz.codes.smt import SmtProofReport, prove_workspace_contracts
-from jezz.guards import ContainedPath, InstanceGuard, SourceCodeText, jezz_callable
+from jezz.guards import (
+    STRICT_FROZEN_CONFIG,
+    ContainedPath,
+    IdentifierStr,
+    InstanceGuard,
+    SourceCodeText,
+    jezz_callable,
+)
 
 _REDLINE_SEQ_ADAPTER: Final[TypeAdapter[tuple[RedlineDelta, ...]]] = TypeAdapter(
     tuple[RedlineDelta, ...]
@@ -826,9 +841,118 @@ def handle_prove_command(
     return 0
 
 
+class _ObservationCliResult(BaseModel):
+    model_config = STRICT_FROZEN_CONFIG
+
+    event_id: IdentifierStr
+    occurrence_fingerprint: IdentifierStr
+    promoted_learning_id: IdentifierStr | None = None
+
+
+def _require_repo_dir(raw_repo: Path) -> Path:
+    resolved = raw_repo.resolve()
+    if not resolved.is_dir():
+        msg = f"Workspace directory does not exist: '{raw_repo}'."
+        raise FileNotFoundError(msg)
+    return resolved
+
+
+def _emit_learn_output(
+    streams: CliIoStreams, model: BaseModel, fmt: str, md_fn: Callable[[], str]
+) -> None:
+    _write_out_line(streams.stdout, model.model_dump_json(indent=2) if fmt == "json" else md_fn())
+
+
+def _learn_record_sub(ns: argparse.Namespace, streams: CliIoStreams) -> CliExitCode:
+    repo = _require_repo_dir(ns.repo_path)
+    obs = OrchestratorObservationInput(
+        kind=TelemetryEventKind(str(ns.kind)),
+        summary=str(ns.summary),
+        remediation_hint=str(ns.remediation or ""),
+        code_ids=tuple(str(c) for c in (ns.code_ids or ())),
+        subagent_role=str(ns.subagent_role) if ns.subagent_role is not None else None,
+    )
+    ev, promoted = record_orchestrator_observation(repo, obs, promote_immediately=bool(ns.promote))
+    res = _ObservationCliResult(
+        event_id=ev.event_id,
+        occurrence_fingerprint=ev.occurrence_fingerprint,
+        promoted_learning_id=promoted.learning_id if promoted is not None else None,
+    )
+    _emit_learn_output(
+        streams,
+        res,
+        str(ns.output_format),
+        lambda: f"# Recorded Telemetry Observation `{res.event_id}`",
+    )
+    return 0
+
+
+def _learn_triage_sub(ns: argparse.Namespace, streams: CliIoStreams) -> CliExitCode:
+    repo = _require_repo_dir(ns.repo_path)
+    report = triage_telemetry_events(
+        repo, min_occurrences=int(ns.min_occurrences), promote_to_workspace=bool(ns.promote)
+    )
+    _emit_learn_output(
+        streams,
+        report,
+        str(ns.output_format),
+        lambda: (
+            f"# Telemetry Triage (`{report.total_raw_events}` events -> "
+            f"`{len(report.candidate_learnings)}` candidate(s), `{report.promoted_count}` promoted)"
+        ),
+    )
+    return 0
+
+
+def _learn_export_sub(ns: argparse.Namespace, streams: CliIoStreams) -> CliExitCode:
+    repo = _require_repo_dir(ns.repo_path)
+    bundle = export_improvement_candidates(repo)
+    if isinstance(ns.output_path, Path):
+        out_p = ns.output_path
+        target = (
+            ContainedPath.from_parts(repo, out_p.as_posix())
+            if not out_p.is_absolute()
+            else ContainedPath.from_parts(out_p.resolve().parent, out_p.name)
+        )
+        target.resolved_path.parent.mkdir(parents=True, exist_ok=True)
+        target.resolved_path.write_text(bundle.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    _emit_learn_output(
+        streams,
+        bundle,
+        str(ns.output_format),
+        lambda: (
+            f"# Exported Improvement Bundle (`{len(bundle.sanitized_learnings)}` learning(s), "
+            f"seal `{bundle.bundle_digest}`)"
+        ),
+    )
+    return 0
+
+
+_LEARN_SUB_DISPATCH: Final[
+    Mapping[str, Callable[[argparse.Namespace, CliIoStreams], CliExitCode]]
+] = MappingProxyType(
+    {
+        "record": _learn_record_sub,
+        "triage": _learn_triage_sub,
+        "promote": _learn_triage_sub,
+        "export": _learn_export_sub,
+    }
+)
+
+
+@jezz_callable
+def handle_learn_command(
+    ns: Annotated[argparse.Namespace, InstanceGuard(argparse.Namespace)],
+    streams: Annotated[CliIoStreams, InstanceGuard(CliIoStreams)],
+) -> CliExitCode:
+    """Execute ``jezz learn {record,triage,promote,export}``."""
+    return _LEARN_SUB_DISPATCH[str(ns.learn_action)](ns, streams)
+
+
 __all__ = [
     "BlueprintOutputFormat",
     "handle_blueprint_command",
+    "handle_learn_command",
     "handle_prove_command",
     "register_blueprint_parser",
     "register_prove_parser",

@@ -1,17 +1,26 @@
-"""Canonical polyglot workspace source discovery, manifest enrichment, and permit helpers."""
+"""Canonical polyglot workspace source discovery, custom code TOML I/O, and rule onboarding."""
 
 import functools
-from collections.abc import Sequence
+import re
+from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import date
 from pathlib import Path, PurePosixPath
+from types import MappingProxyType
 from typing import Annotated, Final
 
 from pydantic import Field
 
-from jezz.codes.adapters import parse_any_source_unit
+from jezz.codes.adapters import (
+    evaluate_custom_code_spec,
+    parse_any_source_unit,
+    verify_custom_code_fixtures,
+)
 from jezz.codes.ast_utils import SourceUnit
-from jezz.codes.inspector import BuildingInspector, ManifestDependencies
+from jezz.codes.inspector import (
+    BuildingInspector,
+    ManifestDependencies,
+)
 from jezz.codes.permits import CodePermit
 from jezz.codes.polyglot_ir import (
     EcosystemManifest,
@@ -22,10 +31,29 @@ from jezz.codes.polyglot_ir import (
     detect_language_for_path,
     is_supported_source_path,
 )
+from jezz.codes.taxonomy import (
+    AstCallOrAttrMatcher,
+    CallableContractMatcher,
+    CodeOnboardingReport,
+    CodeSeverity,
+    CustomBuildingCodeSpec,
+    CustomCodeDefinition,
+    CustomCodeFixture,
+    CustomCodeIdStr,
+    ImportBoundaryMatcher,
+    InspectionMethod,
+    LexicalMatchScope,
+    LexicalPatternMatcher,
+    PinnedPythonPluginMatcher,
+    load_workspace_custom_registry,
+    parse_custom_code_toml,
+)
 from jezz.guards import (
     WIRE_FROZENSET_VALIDATOR,
+    BoundedText,
     ContainedPath,
     IdentifierStr,
+    LoopBudget,
     SourceCodeText,
     jezz_callable,
     read_bounded_text,
@@ -62,6 +90,34 @@ _PRIMARY_LAYOUT_DIRS: Final[tuple[str, ...]] = (
 )
 
 _AUX_TEST_DIRS: Final[tuple[str, ...]] = ("tests", "test", "benches", "__tests__")
+
+_TOML_CHAR_ESCAPES: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "\\": "\\\\",
+        '"': '\\"',
+        "\n": "\\n",
+        "\r": "\\r",
+        "\t": "\\t",
+    }
+)
+_BACKTICK_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"`([^`\n]{1,128})`")
+_GLOB_HINT_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:`|\b)((?:src|packages|crates|apps|internal|cmd|pkg)/[A-Za-z0-9_.*?-]+(?:/[A-Za-z0-9_.*?-]+)*)(?:`|\b)"
+)
+_DOTTED_CALL_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)\s*(?:\(\))?"
+)
+_UPPER_MARKER_RE: Final[re.Pattern[str]] = re.compile(r"\b([A-Z][A-Z0-9_]{3,63})\b")
+_BULLET_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+(.+?)\s*$")
+_IMPORT_CLAUSE_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:never\s+import|forbid\s+import(?:ing)?|do\s+not\s+import|ban\s+import(?:ing)?|"
+    r"must\s+not\s+import|shall\s+not\s+import)\s+(.+?)(?:[.;]|$)",
+    re.IGNORECASE,
+)
+_IDENT_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"`?([A-Za-z_][A-Za-z0-9_./:-]{1,64})`?")
+_STOP_WORDS: Final[frozenset[str]] = frozenset(
+    {"or", "and", "in", "from", "into", "within", "inside", "outside", "modules", "files"}
+)
 
 
 def _is_pruned_relative_path(rel_parts: Sequence[str]) -> bool:
@@ -249,9 +305,14 @@ def _enrich_eco(base_eco: EcosystemManifest, extra_roots: set[str]) -> Ecosystem
 def build_workspace_inspector(
     resolved_repo: Path,
     units: Annotated[Sequence[InspectedUnit], Field(max_length=100_000)],
+    *,
+    allow_custom_plugins: bool | None = None,
 ) -> BuildingInspector:
-    """Build a ``BuildingInspector`` enriched with local Python, TS, Rust, and Go roots."""
-    base = BuildingInspector.from_workspace(resolved_repo)
+    """Build a ``BuildingInspector`` enriched with local roots and ``.jezz/codes`` provisions."""
+    base = BuildingInspector.from_workspace(
+        resolved_repo,
+        allow_custom_plugins=allow_custom_plugins,
+    )
     local_py = _extract_local_python_roots(units)
     py_manifest = ManifestDependencies(
         runtime_roots=base.manifest.runtime_roots,
@@ -274,7 +335,12 @@ def build_workspace_inspector(
             _extract_local_polyglot_roots(units, SupportedLanguage.GO),
         ),
     )
-    return BuildingInspector(manifest=py_manifest, polyglot_manifest=poly_manifest)
+    return BuildingInspector(
+        manifest=py_manifest,
+        polyglot_manifest=poly_manifest,
+        custom_registry=base.custom_registry,
+        workspace_root=base.workspace_root,
+    )
 
 
 @jezz_callable
@@ -300,3 +366,466 @@ def parse_optional_iso_date(raw_date: IdentifierStr | None) -> date | None:
     if raw_date is None:
         return None
     return date.fromisoformat(raw_date)
+
+
+def _toml_quote_str(value: str) -> str:
+    escaped: list[str] = []
+    for ch in value:
+        mapped = _TOML_CHAR_ESCAPES.get(ch)
+        if mapped is not None:
+            escaped.append(mapped)
+            continue
+        code = ord(ch)
+        escaped.append(f"\\u{code:04x}" if (code < 0x20 or code == 0x7F) else ch)
+    return '"' + "".join(escaped) + '"'
+
+
+def _format_toml_value(raw: object) -> str | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return "true" if raw else "false"
+    if isinstance(raw, int):
+        return str(raw)
+    if isinstance(raw, str):
+        return _toml_quote_str(raw)
+    if isinstance(raw, list | tuple | set | frozenset):
+        items = sorted(raw, key=str) if isinstance(raw, set | frozenset) else list(raw)
+        rendered = ", ".join(_toml_quote_str(str(item)) for item in items)
+        return f"[{rendered}]"
+    return _toml_quote_str(str(raw))
+
+
+@jezz_callable
+def render_custom_code_toml(spec: CustomBuildingCodeSpec) -> SourceCodeText:
+    """Serialize a ``CustomBuildingCodeSpec`` into canonical, lossless TOML v1.0 text."""
+    lines: list[str] = ["[definition]"]
+    def_dump = spec.definition.model_dump(mode="python")
+    for key, val in def_dump.items():
+        formatted = _format_toml_value(val)
+        if formatted is not None:
+            lines.append(f"{key} = {formatted}")
+    lines.extend(["", "[matcher]"])
+    matcher_dump = spec.matcher.model_dump(mode="python")
+    for key, val in matcher_dump.items():
+        formatted = _format_toml_value(val)
+        if formatted is not None:
+            lines.append(f"{key} = {formatted}")
+    for bad in spec.invalid_fixtures:
+        lines.extend(
+            [
+                "",
+                "[[invalid_fixtures]]",
+                f"file_path = {_toml_quote_str(bad.file_path)}",
+                f"source_code = {_toml_quote_str(bad.source_code)}",
+            ]
+        )
+    for good in spec.valid_fixtures:
+        lines.extend(
+            [
+                "",
+                "[[valid_fixtures]]",
+                f"file_path = {_toml_quote_str(good.file_path)}",
+                f"source_code = {_toml_quote_str(good.source_code)}",
+            ]
+        )
+    return "\n".join(lines) + "\n"
+
+
+@jezz_callable
+def save_custom_code_toml(
+    repo_root: Path,
+    spec: CustomBuildingCodeSpec,
+    *,
+    allow_custom_plugins: bool = False,
+) -> Path:
+    """Verify declarative/pinned fixtures and write ``spec`` to ``.jezz/codes/<code_id>.toml``."""
+    resolved = repo_root.resolve()
+    if not isinstance(spec.matcher, PinnedPythonPluginMatcher) or allow_custom_plugins:
+        pins = (
+            {
+                p.module_relpath: p.sha256_digest
+                for p in load_workspace_custom_registry(resolved).pinned_plugins
+            }
+            if isinstance(spec.matcher, PinnedPythonPluginMatcher)
+            else None
+        )
+        verdict = verify_custom_code_fixtures(
+            spec,
+            workspace_root=resolved,
+            opt_in_plugins=allow_custom_plugins,
+            allowed_plugin_pins=pins,
+        )
+        if not verdict.passed:
+            msg = (
+                f"Cannot persist unverified custom code '{spec.definition.code_id}': "
+                f"missed={verdict.missed_invalid_fixtures}, "
+                f"false_positives={verdict.false_positives}."
+            )
+            raise ValueError(msg)
+    slug = spec.definition.code_id.lower().replace("-", "_")
+    contained = ContainedPath.from_parts(resolved, f".jezz/codes/{slug}.toml")
+    contained.resolved_path.parent.mkdir(parents=True, exist_ok=True)
+    toml_payload = render_custom_code_toml(spec)
+    with contained.resolved_path.open("w", encoding="utf-8") as fh:
+        fh.write(toml_payload)
+    return contained.resolved_path
+
+
+def _extract_source_globs(prompt: str) -> tuple[str, ...]:
+    globs: list[str] = []
+    for m in _GLOB_HINT_RE.finditer(prompt):
+        raw = m.group(1).rstrip(".,;:")
+        normalized = raw if "*" in raw else f"{raw.rstrip('/')}/**"
+        if normalized not in globs:
+            globs.append(normalized)
+    return tuple(globs)
+
+
+def _sample_fixture_path_for_globs(globs: Sequence[str], suffix: str = ".py") -> str:
+    if not globs:
+        return f"src/app/sample{suffix}"
+    first = globs[0]
+    prefix = first.split("*", maxsplit=1)[0].rstrip("/") or "src/app"
+    return f"{prefix}/sample{suffix}"
+
+
+def _try_compile_import_rule(
+    prompt: str,
+    code_id: CustomCodeIdStr,
+    severity: CodeSeverity,
+    remediation: str | None,
+) -> CustomBuildingCodeSpec | None:
+    clause = _IMPORT_CLAUSE_RE.search(prompt)
+    if clause is None:
+        return None
+    tail = clause.group(1)
+    backticked = [t.strip() for t in _BACKTICK_TOKEN_RE.findall(tail) if "/" not in t]
+    candidates = backticked or [
+        m.group(1)
+        for m in _IDENT_TOKEN_RE.finditer(tail)
+        if m.group(1).lower() not in _STOP_WORDS and "/" not in m.group(1)
+    ]
+    forbidden = tuple(dict.fromkeys(c for c in candidates if c.replace(".", "_").isidentifier()))
+    if not forbidden:
+        return None
+    globs = _extract_source_globs(prompt)
+    bad_path = _sample_fixture_path_for_globs(globs)
+    defn = CustomCodeDefinition(
+        code_id=code_id,
+        title=f"Forbid Import of {', '.join(forbidden[:3])}"[:160],
+        normative_rule=(
+            f"Governed modules SHALL NOT import forbidden dependencies ({', '.join(forbidden)})."
+        )[:1024],
+        hazard="Architectural boundary violation and unauthorized coupling.",
+        pass_criteria=f"Zero imports of {', '.join(forbidden)} within governed scope.",
+        remediation=(remediation or f"Remove {', '.join(forbidden)} imports and depend on ports.")[
+            :512
+        ],
+        severity=severity,
+        variance_permitted=(severity != CodeSeverity.LIFE_SAFETY),
+        inspection_method=InspectionMethod.MODULE_GRAPH,
+    )
+    return CustomBuildingCodeSpec(
+        definition=defn,
+        matcher=ImportBoundaryMatcher(forbidden_imports=forbidden, source_globs=globs),
+        invalid_fixtures=(
+            CustomCodeFixture(file_path=bad_path, source_code=f"import {forbidden[0]}\n"),
+        ),
+        valid_fixtures=(CustomCodeFixture(file_path=bad_path, source_code="VALUE: int = 1\n"),),
+    )
+
+
+def _try_compile_comment_rule(
+    prompt: str,
+    code_id: CustomCodeIdStr,
+    severity: CodeSeverity,
+    remediation: str | None,
+) -> CustomBuildingCodeSpec | None:
+    if "comment" not in prompt.lower():
+        return None
+    tokens = [t.strip() for t in _BACKTICK_TOKEN_RE.findall(prompt) if len(t.strip()) >= 3]
+    if not tokens:
+        tokens = [
+            m.group(1)
+            for m in _UPPER_MARKER_RE.finditer(prompt)
+            if m.group(1) not in {"SHALL", "NOT", "JBC", "PCE", "AST", "CST"}
+        ]
+    if not tokens:
+        return None
+    marker = tokens[0]
+    globs = _extract_source_globs(prompt)
+    fpath = _sample_fixture_path_for_globs(globs)
+    defn = CustomCodeDefinition(
+        code_id=code_id,
+        title=f"Forbid '{marker}' Comment Markers"[:160],
+        normative_rule=f"Source modules SHALL NOT retain '{marker}' markers in comments.",
+        hazard="Stale migration shims or unresolved technical debt markers.",
+        pass_criteria=f"Zero comment tokens matching '{marker}'.",
+        remediation=(remediation or f"Resolve and delete '{marker}' comment annotations.")[:512],
+        severity=severity,
+        variance_permitted=(severity != CodeSeverity.LIFE_SAFETY),
+        inspection_method=InspectionMethod.TOKEN_LEXICAL,
+    )
+    return CustomBuildingCodeSpec(
+        definition=defn,
+        matcher=LexicalPatternMatcher(
+            pattern=re.escape(marker),
+            match_scope=LexicalMatchScope.COMMENTS,
+            source_globs=globs,
+        ),
+        invalid_fixtures=(
+            CustomCodeFixture(file_path=fpath, source_code=f"# {marker} cleanup\nx: int = 1\n"),
+        ),
+        valid_fixtures=(CustomCodeFixture(file_path=fpath, source_code="x: int = 1\n"),),
+    )
+
+
+def _extract_banned_callees_from_prompt(prompt: str) -> tuple[str, ...]:
+    dotted = [
+        m.group(1)
+        for m in _DOTTED_CALL_RE.finditer(prompt)
+        if not m.group(1).endswith((".py", ".ts", ".rs", ".go", ".toml", ".json", ".md"))
+    ]
+    if dotted:
+        return tuple(dict.fromkeys(dotted))
+    lowered = prompt.lower()
+    if any(k in lowered for k in ("call ", "calls ", "invoke ", "forbid ", "never use ", "ban ")):
+        ticks = [
+            t.strip().removesuffix("()")
+            for t in _BACKTICK_TOKEN_RE.findall(prompt)
+            if "/" not in t and "*" not in t
+        ]
+        valid = [t for t in ticks if t.replace(".", "_").isidentifier()]
+        if valid:
+            return tuple(dict.fromkeys(valid))
+    plain_hits = [
+        grp
+        for m in re.finditer(
+            r"(?:\bcalls?\s+to\s+([A-Za-z_][A-Za-z0-9_]*)\b|\b([A-Za-z_][A-Za-z0-9_]*)\(\))",
+            prompt,
+            re.IGNORECASE,
+        )
+        for grp in (m.group(1), m.group(2))
+        if grp and grp.lower() not in _STOP_WORDS and grp.isidentifier()
+    ]
+    if plain_hits:
+        return tuple(dict.fromkeys(plain_hits))
+    return ()
+
+
+def _build_callee_fixture_snippet(callee: str) -> str:
+    if "." in callee:
+        root = callee.split(".", maxsplit=1)[0]
+        return f"import {root}\n\ndef run_bad() -> object:\n    return {callee}()\n"
+    return f"def run_bad() -> object:\n    return {callee}()\n"
+
+
+def _try_compile_call_rule(
+    prompt: str,
+    code_id: CustomCodeIdStr,
+    severity: CodeSeverity,
+    remediation: str | None,
+) -> CustomBuildingCodeSpec | None:
+    callees = _extract_banned_callees_from_prompt(prompt)
+    if not callees:
+        return None
+    globs = _extract_source_globs(prompt)
+    fpath = _sample_fixture_path_for_globs(globs)
+    defn = CustomCodeDefinition(
+        code_id=code_id,
+        title=f"Forbid Direct '{callees[0]}' Calls"[:160],
+        normative_rule=(f"Governed modules SHALL NOT invoke {', '.join(callees)} directly.")[:1024],
+        hazard="Bypassed statutory gateway, timeout budget, or safety wrapper.",
+        pass_criteria=f"Zero direct or aliased {', '.join(callees)} invocations.",
+        remediation=(remediation or f"Replace {', '.join(callees)} with approved adapter.")[:512],
+        severity=severity,
+        variance_permitted=(severity != CodeSeverity.LIFE_SAFETY),
+        inspection_method=InspectionMethod.AST_STATIC,
+    )
+    return CustomBuildingCodeSpec(
+        definition=defn,
+        matcher=AstCallOrAttrMatcher(banned_callees=callees, source_globs=globs),
+        invalid_fixtures=(
+            CustomCodeFixture(
+                file_path=fpath,
+                source_code=_build_callee_fixture_snippet(callees[0]),
+            ),
+        ),
+        valid_fixtures=(
+            CustomCodeFixture(
+                file_path=fpath,
+                source_code="def run_good() -> int:\n    return 1\n",
+            ),
+        ),
+    )
+
+
+def _try_compile_decorator_rule(
+    prompt: str,
+    code_id: CustomCodeIdStr,
+    severity: CodeSeverity,
+    remediation: str | None,
+) -> CustomBuildingCodeSpec | None:
+    if "decorator" not in prompt.lower() and "@" not in prompt:
+        return None
+    ticks = [t.strip().lstrip("@") for t in _BACKTICK_TOKEN_RE.findall(prompt)]
+    decs = tuple(d for d in ticks if d.replace(".", "_").isidentifier())
+    if not decs:
+        return None
+    globs = _extract_source_globs(prompt)
+    fpath = _sample_fixture_path_for_globs(globs)
+    defn = CustomCodeDefinition(
+        code_id=code_id,
+        title=f"Require '@{decs[0]}' on Public Callables"[:160],
+        normative_rule=f"Public callables SHALL carry the '@{decs[0]}' contract decorator.",
+        hazard="Unvalidated runtime boundary parameters and outputs.",
+        pass_criteria=f"Every matching public callable carries '@{decs[0]}'.",
+        remediation=(remediation or f"Decorate public callables with @{decs[0]}.")[:512],
+        severity=severity,
+        variance_permitted=(severity != CodeSeverity.LIFE_SAFETY),
+    )
+    return CustomBuildingCodeSpec(
+        definition=defn,
+        matcher=CallableContractMatcher(
+            required_decorators=decs,
+            languages=frozenset({"python"}),
+            source_globs=globs,
+        ),
+        invalid_fixtures=(
+            CustomCodeFixture(
+                file_path=fpath, source_code="def pub_fn(x: int) -> int:\n    return x\n"
+            ),
+        ),
+        valid_fixtures=(
+            CustomCodeFixture(
+                file_path=fpath,
+                source_code=f"@{decs[0]}\ndef pub_fn(x: int) -> int:\n    return x\n",
+            ),
+        ),
+    )
+
+
+@jezz_callable
+def compile_prompt_to_custom_code(
+    prompt: BoundedText,
+    *,
+    code_id: CustomCodeIdStr = "LOC-GEN-001",
+    severity: CodeSeverity = CodeSeverity.STRUCTURAL,
+    remediation: BoundedText | None = None,
+) -> CustomBuildingCodeSpec:
+    """Compile a natural-language engineering rule prompt into a fixture-verified custom code."""
+    cleaned = prompt.strip()
+    compilers = (
+        _try_compile_import_rule,
+        _try_compile_comment_rule,
+        _try_compile_decorator_rule,
+        _try_compile_call_rule,
+    )
+    for compiler_fn in compilers:
+        candidate = compiler_fn(cleaned, code_id, severity, remediation)
+        if candidate is not None:
+            verdict = verify_custom_code_fixtures(candidate)
+            if verdict.passed:
+                return candidate
+    msg = (
+        "Convention cannot be compiled into a deterministic AST/CST/lexical rule: "
+        f"'{cleaned[:120]}'."
+    )
+    raise ValueError(msg)
+
+
+def _normalize_onboard_prefix(raw_prefix: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9]", "", raw_prefix).upper()[:8]
+    if not cleaned or cleaned == "JBC" or not cleaned[0].isalpha():
+        return "LOC"
+    return cleaned
+
+
+@jezz_callable
+def onboard_conventions_from_text(
+    repo_root: Path,
+    prose_text: SourceCodeText,
+    *,
+    prefix: IdentifierStr = "LOC",
+    source_label: IdentifierStr = "AGENTS.md",
+    write_to_workspace: bool = False,
+) -> CodeOnboardingReport:
+    """Extract, compile, fixture-verify, and optionally save enforceable rules from prose."""
+    resolved_root = repo_root.resolve()
+    clean_prefix = _normalize_onboard_prefix(prefix)
+    units = discover_workspace_units(resolved_root) if resolved_root.is_dir() else ()
+    compiled: list[CustomBuildingCodeSpec] = []
+    written: list[str] = []
+    non_mech: list[str] = []
+    hit_counts: list[tuple[str, int]] = []
+    seq = 1
+    budget = LoopBudget(max_steps=512)
+    for raw_line in prose_text.splitlines():
+        match = _BULLET_LINE_RE.match(raw_line)
+        if match is None:
+            continue
+        budget.tick()
+        item_text = match.group(1).strip()
+        if len(item_text) < 10:
+            continue
+        cid = f"{clean_prefix}-CUS-{seq:03d}"
+        try:
+            spec = compile_prompt_to_custom_code(item_text, code_id=cid)
+        except ValueError:
+            non_mech.append(item_text[:512])
+            continue
+        seq += 1
+        compiled.append(spec)
+        hits = sum(
+            len(evaluate_custom_code_spec(spec, u, workspace_root=resolved_root)) for u in units
+        )
+        hit_counts.append((cid, hits))
+        if write_to_workspace:
+            saved = save_custom_code_toml(resolved_root, spec)
+            written.append(saved.relative_to(resolved_root).as_posix())
+    return CodeOnboardingReport(
+        source_label=source_label,
+        compiled_codes=tuple(compiled),
+        written_paths=tuple(written),
+        non_mechanical_items=tuple(non_mech),
+        workspace_hit_counts=tuple(hit_counts),
+    )
+
+
+@jezz_callable
+def onboard_conventions_from_file(
+    repo_root: Path,
+    conventions_relpath: IdentifierStr,
+    *,
+    prefix: IdentifierStr = "LOC",
+    write_to_workspace: bool = False,
+) -> CodeOnboardingReport:
+    """Read a workspace Markdown/text conventions file and onboard mechanical rules."""
+    resolved_root = repo_root.resolve()
+    contained = ContainedPath.from_parts(resolved_root, conventions_relpath)
+    text = read_bounded_text(contained, max_bytes=524_288)
+    return onboard_conventions_from_text(
+        resolved_root,
+        text,
+        prefix=prefix,
+        source_label=contained.relative_posix,
+        write_to_workspace=write_to_workspace,
+    )
+
+
+__all__ = [
+    "build_workspace_inspector",
+    "compile_prompt_to_custom_code",
+    "discover_workspace_units",
+    "load_contained_permit",
+    "load_workspace_custom_registry",
+    "onboard_conventions_from_file",
+    "onboard_conventions_from_text",
+    "parse_custom_code_toml",
+    "parse_optional_iso_date",
+    "read_contained_json",
+    "render_custom_code_toml",
+    "require_workspace_units",
+    "save_custom_code_toml",
+]

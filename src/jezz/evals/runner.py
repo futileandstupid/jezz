@@ -19,8 +19,10 @@ from jezz.agents.schemas import PceRunStatus, PceRuntimeBudget
 from jezz.agents.specialists import GuardedModel, PceModelSuite, uniform_model_suite
 from jezz.agents.workspace import DynamicGatePort, InProcessGateRunner
 from jezz.behaviors.taxonomy import BehaviorKind
+from jezz.codes.discovery import discover_workspace_units
 from jezz.codes.inspector import BuildingInspector, ManifestDependencies
 from jezz.codes.polyglot_ir import EcosystemManifest, PolyglotManifest, SupportedLanguage
+from jezz.codes.smt import prove_workspace_contracts
 from jezz.evals.evaluators import (
     ArtifactBundleRequest,
     GuardedDataset,
@@ -266,6 +268,53 @@ def _wrap_pce_suite_transcript(suite: PceModelSuite, sink: TranscriptSink) -> Pc
     )
 
 
+def _seed_challenge_workspace(ws_path: Path, task: BenchmarkTaskSpec) -> None:
+    for patch in task.seed_workspace_files:
+        target = ContainedPath.from_parts(ws_path, patch.file_path)
+        target.resolved_path.parent.mkdir(parents=True, exist_ok=True)
+        target.resolved_path.write_text(patch.source_code, encoding="utf-8")
+
+
+def _enrich_matrix_outcome(
+    ws_path: Path,
+    task: BenchmarkTaskSpec,
+    outcome: ArmRunOutcome,
+    verifier: WorkspaceVerifierPort,
+    halted_for_elicit: bool,
+) -> ArmRunOutcome:
+    if task.requires_elicit_halt and halted_for_elicit and outcome.emitted_code_lines == 0:
+        return outcome.model_copy(
+            update={
+                "completed_cleanly": True,
+                "jbc_occupiable": True,
+                "life_safety_violations": 0,
+                "structural_violations": 0,
+                "maintainability_violations": 0,
+                "total_jbc_violations": 0,
+                "violated_code_ids": (),
+                "archetype": task.archetype,
+                "halted_for_elicit": True,
+                "gold_baseline": task.gold_baseline,
+                "failure_note": "",
+            }
+        )
+    prod_units = tuple(u for u in discover_workspace_units(ws_path) if not u.is_test_file)
+    smt_proved = prove_workspace_contracts(prod_units).proved_deductive_count if prod_units else 0
+    cousin_rate: float | None = None
+    if task.cousin_oracle_source.strip() and outcome.emitted_code_lines > 0:
+        cousin_task = task.model_copy(update={"oracle_test_source": task.cousin_oracle_source})
+        cousin_rate = round(verifier.verify_workspace(ws_path, cousin_task).survival_rate, 4)
+    return outcome.model_copy(
+        update={
+            "archetype": task.archetype,
+            "halted_for_elicit": halted_for_elicit,
+            "smt_deductive_proved": smt_proved,
+            "cousin_survival_rate": cousin_rate,
+            "gold_baseline": task.gold_baseline,
+        }
+    )
+
+
 @jezz_callable
 async def run_sdd_control_case(
     task: BenchmarkTaskSpec,
@@ -281,6 +330,7 @@ async def run_sdd_control_case(
         sync_venv=deps.config.sync_workspace_venv,
         language=task.language,
     )
+    _seed_challenge_workspace(ws.resolved_path, task)
     arch_model, impl_model = _resolve_sdd_arm_models(model, deps)
     sink = TranscriptSink()
     arch_model = wrap_model_with_transcript(arch_model, sink)
@@ -333,7 +383,8 @@ async def run_sdd_control_case(
     art_dir, sha = _maybe_persist_bundle(deps, BenchmarkArm.SDD_PROSE, task, ws.resolved_path, sink)
     if art_dir or sha:
         metrics = metrics.model_copy(update={"artifact_rel_dir": art_dir, "transcript_sha256": sha})
-    outcome = grade_workspace_artifacts(ws.resolved_path, task, metrics, deps.verifier)
+    raw_outcome = grade_workspace_artifacts(ws.resolved_path, task, metrics, deps.verifier)
+    outcome = _enrich_matrix_outcome(ws.resolved_path, task, raw_outcome, deps.verifier, False)
     _record_outcome_telemetry(outcome)
     return outcome
 
@@ -359,7 +410,11 @@ def _build_pce_inspector(
             dev_roots=base.manifest.dev_roots,
             workspace_roots=frozenset(base.manifest.workspace_roots | {package_name, "tests"}),
         )
-        return BuildingInspector(manifest=manifest)
+        return BuildingInspector(
+            manifest=manifest,
+            custom_registry=base.custom_registry,
+            workspace_root=base.workspace_root,
+        )
     poly = base.polyglot_manifest
     enriched = PolyglotManifest(
         python=poly.python,
@@ -379,7 +434,12 @@ def _build_pce_inspector(
             else poly.go
         ),
     )
-    return BuildingInspector(manifest=base.manifest, polyglot_manifest=enriched)
+    return BuildingInspector(
+        manifest=base.manifest,
+        polyglot_manifest=enriched,
+        custom_registry=base.custom_registry,
+        workspace_root=base.workspace_root,
+    )
 
 
 def _build_isolated_model_suite(
@@ -421,6 +481,8 @@ async def run_pce_treatment_case(
         sync_venv=deps.config.sync_workspace_venv,
         language=task.language,
     )
+    _seed_challenge_workspace(ws.resolved_path, task)
+    halted_for_elicit = False
     mandate_lines = len(task.mandate.model_dump_json(indent=2).splitlines())
     synth_cap = (
         min(64, max(deps.config.request_limit_per_step, 36))
@@ -453,6 +515,7 @@ async def run_pce_treatment_case(
     try:
         res = await orchestrator.execute_mandate(ws.resolved_path, task.mandate)
         elapsed = time.perf_counter() - t0
+        halted_for_elicit = res.status == PceRunStatus.HALTED_FOR_ELICITATION
         certified = res.status == PceRunStatus.OCCUPANCY_CERTIFIED
         metrics = ArmExecutionMetrics(
             arm=BenchmarkArm.JEZZ_PCE,
@@ -493,7 +556,10 @@ async def run_pce_treatment_case(
     art_dir, sha = _maybe_persist_bundle(deps, BenchmarkArm.JEZZ_PCE, task, ws.resolved_path, sink)
     if art_dir or sha:
         metrics = metrics.model_copy(update={"artifact_rel_dir": art_dir, "transcript_sha256": sha})
-    outcome = grade_workspace_artifacts(ws.resolved_path, task, metrics, deps.verifier)
+    raw_outcome = grade_workspace_artifacts(ws.resolved_path, task, metrics, deps.verifier)
+    outcome = _enrich_matrix_outcome(
+        ws.resolved_path, task, raw_outcome, deps.verifier, halted_for_elicit
+    )
     _record_outcome_telemetry(outcome)
     return outcome
 

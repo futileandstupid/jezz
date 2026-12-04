@@ -11,13 +11,13 @@ from typing import Annotated, Final, Self
 import icontract
 from pydantic import BaseModel, Field, model_validator
 
+from jezz.codes.adapters import evaluate_custom_registry
 from jezz.codes.ast_utils import RawDiscrepancy, SourceUnit
 from jezz.codes.call_flow import refine_discrepancies_with_call_flow
 from jezz.codes.codebook import CODE_BOOK, codes_for_triggers
 from jezz.codes.compartment import check_cog_006_for_paths
 from jezz.codes.inspector import (
     BuildingInspector,
-    assemble_inspection_report,
     collect_per_unit_discrepancies,
     detect_hazard_triggers,
 )
@@ -306,22 +306,29 @@ def _collect_differential_discrepancies(
     if not touched_units:
         return []
     touched_paths = frozenset(u.file_path for u in touched_units)
+    statutory_ids = frozenset(cid for cid in static_ids if cid in CODE_BOOK)
     per_unit = refine_discrepancies_with_call_flow(
         all_units,
         collect_per_unit_discrepancies(
             inspector.manifest,
             touched_units,
-            static_ids,
+            statutory_ids,
             polyglot_manifest=inspector.polyglot_manifest,
             limits=active_permit.effective_complexity_limits(),
         ),
-        static_ids,
+        statutory_ids,
         target_paths=touched_paths,
+    )
+    custom_hits = evaluate_custom_registry(
+        inspector.custom_registry,
+        touched_units,
+        static_ids,
+        workspace_root=inspector.workspace_root,
     )
     graph_findings = _collect_graph_discrepancies(
         all_units, touched_paths, static_ids, active_permit
     )
-    combined = [*per_unit, *graph_findings]
+    combined = [*per_unit, *custom_hits, *graph_findings]
     combined.sort(key=lambda item: (item.code_id, item.location.file_path, item.location.line))
     return combined
 
@@ -343,11 +350,17 @@ def _run_differential_inspection(
 
     detected = detect_hazard_triggers(touched_units)
     triggered_ids = {c.code_id for c in codes_for_triggers(detected)}
-    candidate_ids = frozenset(active_permit.bound_code_ids | triggered_ids)
+    custom_ids = {
+        s.definition.code_id
+        for s in inspector.custom_registry.codes
+        if s.definition.triggers & detected
+    }
+    candidate_ids = frozenset(active_permit.bound_code_ids | triggered_ids | custom_ids)
     static_ids = frozenset(
         cid
         for cid in candidate_ids
-        if CODE_BOOK[cid].inspection_method != InspectionMethod.GATE_ATTESTATION
+        if cid not in CODE_BOOK
+        or CODE_BOOK[cid].inspection_method != InspectionMethod.GATE_ATTESTATION
     )
     raw = _collect_differential_discrepancies(
         inspector,
@@ -361,7 +374,7 @@ def _run_differential_inspection(
         raw.extend(check_vrf_005(attestations))
     if include_gates and "JBC-VRF-006" in effective_ids:
         raw.extend(check_vrf_006(attestations))
-    report = assemble_inspection_report(
+    report = inspector.assemble_report(
         active_permit,
         detected,
         effective_ids,

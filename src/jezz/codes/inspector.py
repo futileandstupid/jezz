@@ -6,6 +6,7 @@ import re
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import MappingProxyType
@@ -15,7 +16,7 @@ import icontract
 from pydantic import BaseModel, Field
 
 from jezz.behaviors.runtime import AgentExecutionState
-from jezz.codes.adapters import detect_unit_triggers
+from jezz.codes.adapters import detect_unit_triggers, evaluate_custom_registry
 from jezz.codes.ast_utils import RawDiscrepancy, SourceUnit, parse_source_unit
 from jezz.codes.call_flow import refine_discrepancies_with_call_flow
 from jezz.codes.codebook import CODE_BOOK, codes_for_triggers
@@ -88,7 +89,14 @@ from jezz.codes.rules_vrf import (
     check_vrf_005,
     check_vrf_006,
 )
-from jezz.codes.taxonomy import CodeTrigger, InspectionMethod
+from jezz.codes.taxonomy import (
+    CodeSeverity,
+    CodeTrigger,
+    CustomCodeDefinition,
+    InspectionMethod,
+    WorkspaceCustomCodeRegistry,
+    load_workspace_custom_registry,
+)
 from jezz.guards import (
     STRICT_FROZEN_CONFIG,
     BoundedText,
@@ -126,6 +134,17 @@ _DEV_EXTRA_GROUP_NAMES: Final[frozenset[str]] = frozenset(
 )
 
 type _RuleFn = Callable[[SourceUnit], list[RawDiscrepancy]]
+
+
+@dataclass(frozen=True)
+class _ReportAssemblyCtx:
+    """Cohesive inspection report assembly context across statutory and custom codes."""
+
+    detected_triggers: frozenset[CodeTrigger]
+    effective_ids: frozenset[str]
+    unit_count: int
+    reference_date: date
+    custom_defs: Mapping[str, CustomCodeDefinition]
 
 
 def _build_per_unit_rules() -> Mapping[str, _RuleFn]:
@@ -379,16 +398,46 @@ def _format_expired_variance_message(base_message: str, expired_var: CodeVarianc
     return combined if len(combined) <= 1024 else f"{combined[:1021]}..."
 
 
+def _resolve_code_meta(
+    code_id: str,
+    custom_defs: Mapping[str, CustomCodeDefinition],
+) -> tuple[CodeSeverity, InspectionMethod, bool]:
+    builtin = CODE_BOOK.get(code_id)
+    if builtin is not None:
+        return builtin.severity, builtin.inspection_method, builtin.variance_permitted
+    custom = custom_defs.get(code_id)
+    if custom is not None:
+        return custom.severity, custom.inspection_method, custom.variance_permitted
+    return CodeSeverity.LIFE_SAFETY, InspectionMethod.AST_STATIC, False
+
+
+def _validate_declared_custom_variances(
+    permit: CodePermit,
+    custom_defs: Mapping[str, CustomCodeDefinition],
+) -> None:
+    for var in permit.variances:
+        if var.code_id in CODE_BOOK:
+            continue
+        custom = custom_defs.get(var.code_id)
+        if custom is not None and not custom.variance_permitted:
+            msg = (
+                f"Code '{var.code_id}' ({custom.severity}) is non-waivable; "
+                f"variance '{var.variance_id}' denied."
+            )
+            raise ValueError(msg)
+
+
 def _apply_permit_variances(
     discrepancies: Sequence[RawDiscrepancy],
     permit: CodePermit,
     reference_date: date,
+    custom_defs: Mapping[str, CustomCodeDefinition],
 ) -> list[InspectionFinding]:
     if not permit.variances:
         return [
             InspectionFinding.model_construct(
                 code_id=raw.code_id,
-                severity=CODE_BOOK[raw.code_id].severity,
+                severity=_resolve_code_meta(raw.code_id, custom_defs)[0],
                 disposition=FindingDisposition.VIOLATION,
                 location=raw.location,
                 message=raw.message,
@@ -397,15 +446,19 @@ def _apply_permit_variances(
             )
             for raw in discrepancies
         ]
+    _validate_declared_custom_variances(permit, custom_defs)
     findings: list[InspectionFinding] = []
     for raw in discrepancies:
-        code = CODE_BOOK[raw.code_id]
+        severity, _method, waivable = _resolve_code_meta(raw.code_id, custom_defs)
         matched_var = permit.find_variance(raw.code_id, raw.location, reference_date=reference_date)
         if matched_var is not None:
+            if not waivable:
+                msg = f"Code '{raw.code_id}' ({severity}) is non-waivable; variance denied."
+                raise ValueError(msg)
             findings.append(
                 InspectionFinding(
                     code_id=raw.code_id,
-                    severity=code.severity,
+                    severity=severity,
                     disposition=FindingDisposition.VARIANCE_WAIVED,
                     location=raw.location,
                     message=raw.message,
@@ -425,7 +478,7 @@ def _apply_permit_variances(
         findings.append(
             InspectionFinding(
                 code_id=raw.code_id,
-                severity=code.severity,
+                severity=severity,
                 disposition=FindingDisposition.VIOLATION,
                 location=raw.location,
                 message=message,
@@ -436,23 +489,22 @@ def _apply_permit_variances(
 
 
 def _build_section_verdicts(
-    effective_ids: AbstractSet[str],
     findings: Sequence[InspectionFinding],
-    unit_count: int,
+    ctx: _ReportAssemblyCtx,
 ) -> tuple[CodeSectionVerdict, ...]:
-    by_code: dict[str, list[InspectionFinding]] = {cid: [] for cid in effective_ids}
+    by_code: dict[str, list[InspectionFinding]] = {cid: [] for cid in ctx.effective_ids}
     for finding in findings:
         if finding.code_id in by_code:
             by_code[finding.code_id].append(finding)
 
     verdicts: list[CodeSectionVerdict] = []
-    for cid in sorted(effective_ids):
+    for cid in sorted(ctx.effective_ids):
         items = by_code[cid]
         violations = sum(1 for f in items if f.disposition == FindingDisposition.VIOLATION)
         waived = sum(1 for f in items if f.disposition == FindingDisposition.VARIANCE_WAIVED)
-        code = CODE_BOOK[cid]
+        _sev, method, _waivable = _resolve_code_meta(cid, ctx.custom_defs)
         summary = (
-            f"Inspected {unit_count} unit(s) via {code.inspection_method}: "
+            f"Inspected {ctx.unit_count} unit(s) via {method}: "
             f"{violations} violation(s), {waived} waived."
         )
         verdicts.append(
@@ -477,29 +529,28 @@ def _derive_ruling(verdicts: Sequence[CodeSectionVerdict]) -> OccupancyRuling:
 
 def _assemble_report_internal(
     permit: CodePermit,
-    detected_triggers: frozenset[CodeTrigger],
-    effective_ids: frozenset[str],
     raw_discrepancies: Sequence[RawDiscrepancy],
-    unit_count: int,
-    reference_date: date,
+    ctx: _ReportAssemblyCtx,
 ) -> InspectionReport:
-    findings = _apply_permit_variances(raw_discrepancies, permit, reference_date)
-    verdicts = _build_section_verdicts(effective_ids, findings, unit_count)
+    findings = _apply_permit_variances(
+        raw_discrepancies, permit, ctx.reference_date, ctx.custom_defs
+    )
+    verdicts = _build_section_verdicts(findings, ctx)
     ruling = _derive_ruling(verdicts)
     if not permit.variances:
         return InspectionReport.model_construct(
             permit_id=permit.permit_id,
             ruling=ruling,
-            auto_detected_triggers=detected_triggers,
-            effective_code_ids=effective_ids,
+            auto_detected_triggers=ctx.detected_triggers,
+            effective_code_ids=ctx.effective_ids,
             section_verdicts=verdicts,
             findings=tuple(findings),
         )
     return InspectionReport(
         permit_id=permit.permit_id,
         ruling=ruling,
-        auto_detected_triggers=detected_triggers,
-        effective_code_ids=effective_ids,
+        auto_detected_triggers=ctx.detected_triggers,
+        effective_code_ids=ctx.effective_ids,
         section_verdicts=verdicts,
         findings=tuple(findings),
     )
@@ -515,9 +566,14 @@ def assemble_inspection_report(
     reference_date: date,
 ) -> InspectionReport:
     """Apply active/expired variances and assemble a canonical ``InspectionReport``."""
-    return _assemble_report_internal(
-        permit, detected_triggers, effective_ids, raw_discrepancies, unit_count, reference_date
+    ctx = _ReportAssemblyCtx(
+        detected_triggers=detected_triggers,
+        effective_ids=effective_ids,
+        unit_count=unit_count,
+        reference_date=reference_date,
+        custom_defs=MappingProxyType({}),
     )
+    return _assemble_report_internal(permit, raw_discrepancies, ctx)
 
 
 def _partition_inspected_units(
@@ -609,6 +665,24 @@ def collect_per_unit_discrepancies(
     return discrepancies
 
 
+def _collect_whole_graph_statutory_discrepancies(
+    units: Sequence[InspectedUnit],
+    py_units: Sequence[SourceUnit],
+    poly_units: Sequence[PolyglotUnit],
+    active_code_ids: AbstractSet[str],
+    profile: PermitProfile,
+) -> list[RawDiscrepancy]:
+    out: list[RawDiscrepancy] = []
+    if "JBC-COG-003" in active_code_ids:
+        if py_units:
+            out.extend(check_cog_003(py_units))
+        if poly_units:
+            out.extend(check_polyglot_cog_003(poly_units))
+    if "JBC-COG-006" in active_code_ids:
+        out.extend(check_cog_006(units, profile=profile))
+    return out
+
+
 def _load_python_manifest_for_repo(repo_root: Path) -> ManifestDependencies:
     pyproject = ContainedPath.from_parts(repo_root, "pyproject.toml")
     base = (
@@ -641,6 +715,8 @@ class BuildingInspector:
         manifest: ManifestDependencies | None = None,
         *,
         polyglot_manifest: PolyglotManifest | None = None,
+        custom_registry: WorkspaceCustomCodeRegistry | None = None,
+        workspace_root: Path | None = None,
     ) -> None:
         py_manifest = manifest or ManifestDependencies(workspace_roots=frozenset({"jezz"}))
         self.manifest = py_manifest
@@ -651,23 +727,67 @@ class BuildingInspector:
                 workspace_roots=py_manifest.workspace_roots,
             )
         )
+        self.custom_registry = custom_registry or WorkspaceCustomCodeRegistry()
+        self.workspace_root = workspace_root.resolve() if workspace_root is not None else None
 
     @classmethod
     @jezz_callable
-    def from_workspace(cls, repo_root: Path) -> BuildingInspector:
-        """Create a ``BuildingInspector`` grounded in Python, npm, Cargo, and Go manifests."""
-        py_manifest = _load_python_manifest_for_repo(repo_root)
+    def from_workspace(
+        cls,
+        repo_root: Path,
+        *,
+        allow_custom_plugins: bool | None = None,
+    ) -> BuildingInspector:
+        """Create a ``BuildingInspector`` grounded in manifests and ``.jezz/codes`` provisions."""
+        resolved_root = repo_root.resolve()
+        py_manifest = _load_python_manifest_for_repo(resolved_root)
         poly_manifest = PolyglotManifest(
             python=EcosystemManifest(
                 runtime_roots=py_manifest.runtime_roots,
                 dev_roots=py_manifest.dev_roots,
                 workspace_roots=py_manifest.workspace_roots,
             ),
-            typescript=load_package_json_manifest(repo_root),
-            rust=load_cargo_toml_manifest(repo_root),
-            go=load_go_mod_manifest(repo_root),
+            typescript=load_package_json_manifest(resolved_root),
+            rust=load_cargo_toml_manifest(resolved_root),
+            go=load_go_mod_manifest(resolved_root),
         )
-        return BuildingInspector(manifest=py_manifest, polyglot_manifest=poly_manifest)
+        custom_reg = load_workspace_custom_registry(
+            resolved_root,
+            allow_custom_plugins=allow_custom_plugins,
+        )
+        return BuildingInspector(
+            manifest=py_manifest,
+            polyglot_manifest=poly_manifest,
+            custom_registry=custom_reg,
+            workspace_root=resolved_root,
+        )
+
+    @jezz_callable
+    def custom_definitions(self) -> Mapping[IdentifierStr, CustomCodeDefinition]:
+        """Return an immutable mapping of loaded custom code IDs to ``CustomCodeDefinition``s."""
+        return MappingProxyType(
+            {s.definition.code_id: s.definition for s in self.custom_registry.codes}
+        )
+
+    @jezz_callable
+    def assemble_report(
+        self,
+        permit: CodePermit,
+        detected_triggers: frozenset[CodeTrigger],
+        effective_ids: frozenset[IdentifierStr],
+        raw_discrepancies: Annotated[Sequence[RawDiscrepancy], InstanceGuard(Sequence)],
+        unit_count: NonNegativeInt,
+        reference_date: date,
+    ) -> InspectionReport:
+        """Assemble an ``InspectionReport`` across bound statutory and custom definitions."""
+        ctx = _ReportAssemblyCtx(
+            detected_triggers=detected_triggers,
+            effective_ids=effective_ids,
+            unit_count=unit_count,
+            reference_date=reference_date,
+            custom_defs=self.custom_definitions(),
+        )
+        return _assemble_report_internal(permit, raw_discrepancies, ctx)
 
     def _collect_static_discrepancies(
         self,
@@ -677,30 +797,35 @@ class BuildingInspector:
         profile: PermitProfile = PermitProfile.STANDARD,
     ) -> list[RawDiscrepancy]:
         py_units, poly_units = _partition_inspected_units(units)
-        discrepancies: list[RawDiscrepancy] = []
-        for code_id in sorted(active_code_ids):
-            if code_id == "JBC-COG-003":
-                if py_units:
-                    discrepancies.extend(check_cog_003(py_units))
-                if poly_units:
-                    discrepancies.extend(check_polyglot_cog_003(poly_units))
-                continue
-            if code_id == "JBC-COG-006":
-                discrepancies.extend(check_cog_006(units, profile=profile))
-                continue
-            if py_units:
-                discrepancies.extend(
-                    _run_python_per_unit_code(self.manifest, code_id, py_units, limits)
-                )
-            if poly_units:
-                discrepancies.extend(
-                    _run_polyglot_per_unit_code(self.polyglot_manifest, code_id, poly_units, limits)
-                )
-        return refine_discrepancies_with_call_flow(
+        per_unit_ids = frozenset(
+            cid
+            for cid in active_code_ids
+            if cid in CODE_BOOK and cid not in {"JBC-COG-003", "JBC-COG-006"}
+        )
+        discrepancies = [
+            *_collect_whole_graph_statutory_discrepancies(
+                units, py_units, poly_units, active_code_ids, profile
+            ),
+            *collect_per_unit_discrepancies(
+                self.manifest,
+                units,
+                per_unit_ids,
+                polyglot_manifest=self.polyglot_manifest,
+                limits=limits,
+            ),
+        ]
+        refined = refine_discrepancies_with_call_flow(
             units,
             discrepancies,
             frozenset(active_code_ids),
         )
+        custom_hits = evaluate_custom_registry(
+            self.custom_registry,
+            units,
+            frozenset(active_code_ids),
+            workspace_root=self.workspace_root,
+        )
+        return [*refined, *custom_hits]
 
     @jezz_callable
     def inspect_rough_in(
@@ -715,11 +840,17 @@ class BuildingInspector:
         active_date = reference_date if reference_date is not None else datetime.now(UTC).date()
         detected = detect_hazard_triggers(units)
         triggered_ids = {c.code_id for c in codes_for_triggers(detected)}
-        candidate_ids = active_permit.bound_code_ids | triggered_ids
+        custom_ids = {
+            s.definition.code_id
+            for s in self.custom_registry.codes
+            if s.definition.triggers & detected
+        }
+        candidate_ids = active_permit.bound_code_ids | triggered_ids | custom_ids
         static_ids = frozenset(
             cid
             for cid in candidate_ids
-            if CODE_BOOK[cid].inspection_method != InspectionMethod.GATE_ATTESTATION
+            if cid not in CODE_BOOK
+            or CODE_BOOK[cid].inspection_method != InspectionMethod.GATE_ATTESTATION
         )
         raw = self._collect_static_discrepancies(
             units,
@@ -727,7 +858,7 @@ class BuildingInspector:
             limits=active_permit.effective_complexity_limits(),
             profile=active_permit.profile,
         )
-        return assemble_inspection_report(
+        return self.assemble_report(
             active_permit, detected, static_ids, raw, len(units), active_date
         )
 
@@ -745,7 +876,12 @@ class BuildingInspector:
         active_date = reference_date if reference_date is not None else datetime.now(UTC).date()
         detected = detect_hazard_triggers(units)
         triggered_ids = {c.code_id for c in codes_for_triggers(detected)}
-        effective_ids = frozenset(active_permit.bound_code_ids | triggered_ids)
+        custom_ids = {
+            s.definition.code_id
+            for s in self.custom_registry.codes
+            if s.definition.triggers & detected
+        }
+        effective_ids = frozenset(active_permit.bound_code_ids | triggered_ids | custom_ids)
 
         raw = self._collect_static_discrepancies(
             units,
@@ -758,7 +894,7 @@ class BuildingInspector:
         if "JBC-VRF-006" in effective_ids:
             raw.extend(check_vrf_006(attestations))
 
-        return assemble_inspection_report(
+        return self.assemble_report(
             active_permit, detected, effective_ids, raw, len(units), active_date
         )
 

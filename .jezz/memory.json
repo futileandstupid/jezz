@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "sealed_mandates": [
+    {
+      "mandate_id": "MND-CANONICAL-SEAL-AND-SKILL",
+      "title": "Enforce PYTHONHASHSEED-invariant WorkPermit seals and SKILL bifurcation sync",
+      "artifact_digest": "e4dc6c2bb942aca6c513ea248a1df87aed30490db57307e82dd0f016b13ac7f6",
+      "invariants": [
+        "INV-3299 (tests.test_methodology.test_track23_tdd_bifurcation_and_plugin_skill_sync): ActiveWorkPermit seals remain identical across distinct PYTHONHASHSEED subprocesses and SKILL.md retains Track 23 graph names."
+      ],
+      "contract_symbols": [
+        "jezz.methodology.mandate.compute_work_permit_seal",
+        "jezz.plugin.initialize_jezz_workspace",
+        "jezz.plugin.initialize_jezz_workspace",
+        "tests.test_track32_pretool_permit_gate.test_redteam_pretool_64kb_truncation_tamper_and_vacuous_red"
+      ]
+    }
+  ],
+  "architectural_notes": [],
+  "falsified_paths": []
+}

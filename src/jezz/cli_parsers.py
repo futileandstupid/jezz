@@ -4,7 +4,7 @@ import argparse
 from pathlib import Path
 from typing import Annotated
 
-from jezz.agents.caching import PromptCacheMode
+from jezz.agents import PromptCacheMode, TelemetryEventKind
 from jezz.cli_blueprint import register_blueprint_parser, register_prove_parser
 from jezz.cli_interactive import (
     register_charter_parser,
@@ -14,12 +14,29 @@ from jezz.cli_interactive import (
 )
 from jezz.codes.complexity import PermitProfile
 from jezz.codes.polyglot_ir import SupportedLanguage
+from jezz.codes.taxonomy import CodeSeverity
 from jezz.guards import InstanceGuard, jezz_callable
 
 type GuardedArgParser = Annotated[
     argparse.ArgumentParser,
     InstanceGuard(argparse.ArgumentParser),
 ]
+
+
+def _add_repo_and_format_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "repo_path",
+        nargs="?",
+        type=Path,
+        default=None,
+        help="Target workspace root directory (defaults to current directory).",
+    )
+    parser.add_argument(
+        "--format",
+        dest="output_format",
+        choices=("markdown", "json"),
+        default="markdown",
+    )
 
 
 def _register_model_routing_flags(parser: argparse.ArgumentParser) -> None:
@@ -141,7 +158,7 @@ def _register_benchmark_subparser(
 ) -> None:
     p_bmk = sub.add_parser(
         "benchmark",
-        help="Run Track 4/7 pydantic-evals A/B benchmark (Prose SDD vs. Jezz PCE).",
+        help="Run Track 4/7/35 pydantic-evals A/B & testing-matrix benchmark.",
     )
     p_bmk.add_argument("work_dir", type=Path, help="Scratch directory for isolated workspaces.")
     _register_model_routing_flags(p_bmk)
@@ -161,6 +178,27 @@ def _register_benchmark_subparser(
         help="Target benchmark language ('python', 'typescript', 'rust', 'go', or 'all').",
     )
     p_bmk.add_argument("--case-id", dest="case_ids", action="append", default=None)
+    p_bmk.add_argument(
+        "--matrix",
+        dest="use_testing_matrix",
+        action="store_true",
+        default=False,
+        help="Execute the 5-archetype Agent Testing Matrix dataset (Track 35).",
+    )
+    p_bmk.add_argument(
+        "--matrix-catalog",
+        dest="matrix_catalog",
+        action="store_true",
+        default=False,
+        help="Emit 5-archetype Agent Testing Matrix catalog and rubric weights without LLM runs.",
+    )
+    p_bmk.add_argument(
+        "--rubric",
+        dest="emit_rubric",
+        action="store_true",
+        default=False,
+        help="Append weighted rubric grade cards (45/30/15/10 + hard veto) to Markdown output.",
+    )
     p_bmk.add_argument("--trials", type=int, default=1, help="Independent trials per case (1..16).")
     p_bmk.add_argument(
         "--seed", type=int, default=20261202, help="Base deterministic seed for property oracles."
@@ -219,6 +257,13 @@ def _register_inspect_subparser(
         help="Optional JBC threshold profile ('standard' or 'strict_internal').",
     )
     p_ins.add_argument(
+        "--allow-custom-plugins",
+        dest="allow_custom_plugins",
+        action="store_true",
+        default=False,
+        help="Opt into executing SHA-256-pinned custom Python rule plugins (.jezz/plugins/*.py).",
+    )
+    p_ins.add_argument(
         "--final",
         dest="final",
         action="store_true",
@@ -265,15 +310,101 @@ def _register_mcp_subparser(
 ) -> None:
     p_mcp = sub.add_parser(
         "mcp",
-        help="Run the read-only JBC v1.3 & PCE statutory MCP server over stdio.",
+        help="Run the JBC v1.3 & PCE statutory MCP server over stdio.",
     )
     p_mcp.add_argument(
         "--root",
         dest="workspace_root",
         type=Path,
         default=None,
-        help="Workspace root directory confining MCP reads (defaults to current directory).",
+        help="Workspace root directory confining MCP operations (defaults to current directory).",
     )
+
+
+def _register_permit_subparser(p_permit: argparse.ArgumentParser) -> None:
+    sub = p_permit.add_subparsers(dest="permit_action", required=True)
+    _add_repo_and_format_flags(
+        sub.add_parser("status", help="Inspect active .jezz/active_permit.json lease.")
+    )
+    p_open = sub.add_parser("open", help="Open a signed ActiveWorkPermit lease from a Mandate.")
+    _add_repo_and_format_flags(p_open)
+    p_open.add_argument("--mandate", type=Path, required=True, help="EngineeringMandate JSON file.")
+    p_open.add_argument("--no-red-first", dest="no_red_first", action="store_true", default=False)
+    p_open.add_argument("--permit-id", dest="permit_id", default=None)
+
+    p_red = sub.add_parser("verify-red", help="Verify failing RED baseline test to unlock src/.")
+    _add_repo_and_format_flags(p_red)
+    p_red.add_argument("--timeout-sec", dest="timeout_sec", type=int, default=120)
+
+    p_seal = sub.add_parser("seal", help="Verify GREEN gates, JBC, & Z3 to seal WorkPermit.")
+    _add_repo_and_format_flags(p_seal)
+    p_seal.add_argument("--timeout-sec", dest="timeout_sec", type=int, default=120)
+    p_seal.add_argument("--permit", type=Path, default=None, help="Optional CodePermit JSON file.")
+
+
+def _register_codes_subparser(p_codes: argparse.ArgumentParser) -> None:
+    sub = p_codes.add_subparsers(dest="codes_action", required=True)
+    p_list = sub.add_parser("list", help="List workspace custom building codes (.jezz/codes).")
+    _add_repo_and_format_flags(p_list)
+    p_list.add_argument(
+        "--allow-custom-plugins", dest="allow_custom_plugins", action="store_true", default=False
+    )
+
+    p_ver = sub.add_parser("verify", help="Verify a custom code TOML/JSON file against fixtures.")
+    _add_repo_and_format_flags(p_ver)
+    p_ver.add_argument("--code", dest="code_path", type=Path, required=True)
+
+    p_crt = sub.add_parser("create", help="Compile & verify a custom building code from a prompt.")
+    _add_repo_and_format_flags(p_crt)
+    p_crt.add_argument("--code-id", dest="code_id", default="LOC-GEN-001")
+    p_crt.add_argument("--prompt", required=True, help="Natural-language rule description.")
+    p_crt.add_argument(
+        "--severity",
+        choices=tuple(s.value for s in CodeSeverity),
+        default=CodeSeverity.STRUCTURAL.value,
+    )
+    p_crt.add_argument("--remediation", default=None)
+    p_crt.add_argument("--write", action="store_true", default=False)
+
+    p_onb = sub.add_parser("onboard", help="Onboard enforceable rules from AGENTS.md or prose.")
+    _add_repo_and_format_flags(p_onb)
+    grp = p_onb.add_mutually_exclusive_group(required=True)
+    grp.add_argument("--from-file", dest="from_file", default=None)
+    grp.add_argument("--text", dest="prose_text", default=None)
+    p_onb.add_argument("--prefix", default="LOC")
+    p_onb.add_argument("--write", action="store_true", default=False)
+
+
+def _register_learn_subparser(p_learn: argparse.ArgumentParser) -> None:
+    sub = p_learn.add_subparsers(dest="learn_action", required=True)
+    p_rec = sub.add_parser("record", help="Record an orchestrator subagent/runtime observation.")
+    _add_repo_and_format_flags(p_rec)
+    p_rec.add_argument(
+        "--kind",
+        choices=tuple(k.value for k in TelemetryEventKind),
+        required=True,
+    )
+    p_rec.add_argument("--summary", required=True)
+    p_rec.add_argument("--remediation", default="")
+    p_rec.add_argument("--code-id", dest="code_ids", action="append", default=None)
+    p_rec.add_argument("--subagent-role", dest="subagent_role", default=None)
+    p_rec.add_argument("--promote", action="store_true", default=False)
+
+    p_tri = sub.add_parser("triage", help="Cluster Tier-1 telemetry and promote recurring recipes.")
+    _add_repo_and_format_flags(p_tri)
+    p_tri.add_argument("--min-occurrences", dest="min_occurrences", type=int, default=2)
+    p_tri.add_argument("--promote", action="store_true", default=False)
+
+    p_pro = sub.add_parser(
+        "promote", help="Promote clustered Tier-1 telemetry into .jezz/learnings.json."
+    )
+    _add_repo_and_format_flags(p_pro)
+    p_pro.add_argument("--min-occurrences", dest="min_occurrences", type=int, default=2)
+    p_pro.set_defaults(promote=True)
+
+    p_exp = sub.add_parser("export", help="Export sanitized SHA-256 ImprovementCandidateBundle.")
+    _add_repo_and_format_flags(p_exp)
+    p_exp.add_argument("--output", dest="output_path", type=Path, default=None)
 
 
 @jezz_callable
@@ -310,7 +441,7 @@ def build_cli_parser() -> GuardedArgParser:
     register_init_parser(
         sub.add_parser(
             "init",
-            help="Install the Antigravity jezz plugin (MCP + Stop hook + PCE skill) and config.",
+            help="Install the Antigravity jezz plugin (MCP + hooks + PCE skill) and config.",
         )
     )
     register_hook_parser(
@@ -333,5 +464,14 @@ def build_cli_parser() -> GuardedArgParser:
             "prove",
             help="Verify polyglot contract non-vacuity and deductive WP obligations via Z3 SMT.",
         )
+    )
+    _register_permit_subparser(
+        sub.add_parser("permit", help="Manage stateful PCE WorkPermit leases and RED->GREEN locks.")
+    )
+    _register_codes_subparser(
+        sub.add_parser("codes", help="Manage, create, verify, and onboard custom building codes.")
+    )
+    _register_learn_subparser(
+        sub.add_parser("learn", help="Record, triage, promote, and export orchestrator learnings.")
     )
     return parser

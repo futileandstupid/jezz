@@ -649,6 +649,7 @@ def _load_module_from_contained(module_name: str, target: ContainedPath) -> Modu
 
 _INPROCESS_TEST_ERRORS = (
     AssertionError,
+    ExceptionGroup,
     ImportError,
     SyntaxError,
     ValueError,
@@ -916,7 +917,11 @@ def _inspect_workspace_full_jbc(
             dev_roots=base.manifest.dev_roots,
             workspace_roots=frozenset(base.manifest.workspace_roots | {task.package_name, "tests"}),
         )
-        inspector = BuildingInspector(manifest=manifest)
+        inspector = BuildingInspector(
+            manifest=manifest,
+            custom_registry=base.custom_registry,
+            workspace_root=base.workspace_root,
+        )
     else:
         inspector = build_workspace_inspector(resolved_ws, units)
     attestations = _build_eval_attestations(len(units), oracle)

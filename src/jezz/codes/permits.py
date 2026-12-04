@@ -18,7 +18,7 @@ from jezz.codes.complexity import (
     ResolvedComplexityLimits,
     resolve_complexity_limits,
 )
-from jezz.codes.taxonomy import CodeSeverity, CodeTrigger
+from jezz.codes.taxonomy import CodeSeverity, CodeTrigger, is_valid_custom_code_id
 from jezz.guards import (
     STRICT_FROZEN_CONFIG,
     BoundedInt,
@@ -41,6 +41,10 @@ type SealDigestStr = Annotated[
 ]
 
 
+def _is_known_or_custom_code_id(code_id: str) -> bool:
+    return code_id in CODE_BOOK or is_valid_custom_code_id(code_id)
+
+
 class CodeVariance(BaseModel):
     """Authority-signed permit waiving a non-LIFE_SAFETY code on a bounded file/symbol scope."""
 
@@ -57,16 +61,18 @@ class CodeVariance(BaseModel):
     @model_validator(mode="after")
     def _validate_waivable_code(self) -> Self:
         code = CODE_BOOK.get(self.code_id)
-        if code is None:
-            msg = f"Unknown BuildingCode '{self.code_id}' in CodeVariance '{self.variance_id}'."
-            raise ValueError(msg)
-        if not code.variance_permitted:
-            msg = (
-                f"Code '{self.code_id}' ({code.severity}) is non-waivable; "
-                "no CodeVariance may be granted."
-            )
-            raise ValueError(msg)
-        return self
+        if code is not None:
+            if not code.variance_permitted:
+                msg = (
+                    f"Code '{self.code_id}' ({code.severity}) is non-waivable; "
+                    "no CodeVariance may be granted."
+                )
+                raise ValueError(msg)
+            return self
+        if is_valid_custom_code_id(self.code_id):
+            return self
+        msg = f"Unknown BuildingCode '{self.code_id}' in CodeVariance '{self.variance_id}'."
+        raise ValueError(msg)
 
     @jezz_callable
     def covers_span(self, code_id: IdentifierStr, span: SourceSpan) -> bool:
@@ -112,7 +118,7 @@ class CodePermit(BaseModel):
             msg = "CodePermit.active_triggers must always include CodeTrigger.UNIVERSAL."
             raise ValueError(msg)
 
-        unknown = self.bound_code_ids - set(CODE_BOOK)
+        unknown = [cid for cid in self.bound_code_ids if not _is_known_or_custom_code_id(cid)]
         if unknown:
             msg = f"CodePermit references unknown BuildingCode IDs: {sorted(unknown)}"
             raise ValueError(msg)
@@ -262,7 +268,7 @@ class InspectionFinding(BaseModel):
 
     @model_validator(mode="after")
     def _enforce_variance_pairing(self) -> Self:
-        if self.code_id not in CODE_BOOK:
+        if not _is_known_or_custom_code_id(self.code_id):
             msg = f"Unknown BuildingCode '{self.code_id}' in InspectionFinding."
             raise ValueError(msg)
         is_waived = self.disposition == FindingDisposition.VARIANCE_WAIVED
@@ -286,7 +292,7 @@ class CodeSectionVerdict(BaseModel):
 
     @model_validator(mode="after")
     def _validate_pass_consistency(self) -> Self:
-        if self.code_id not in CODE_BOOK:
+        if not _is_known_or_custom_code_id(self.code_id):
             msg = f"Unknown BuildingCode '{self.code_id}' in CodeSectionVerdict."
             raise ValueError(msg)
         if self.passed != (self.violation_count == 0):

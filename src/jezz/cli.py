@@ -14,39 +14,43 @@ from typing import Annotated, Final
 from pydantic import Field, ValidationError
 from pydantic_ai.exceptions import AgentRunError, ModelAPIError, UserError
 
-from jezz.agents.caching import PromptCacheMode
-from jezz.agents.nodes import ElicitationCallback
-from jezz.agents.orchestrator import PceWorkflowOrchestrator
-from jezz.agents.polyglot_gates import PolyglotSubprocessGateRunner
-from jezz.agents.providers import TlsResilientModel
-from jezz.agents.provision import (
-    InProcessProvisionRunner,
-    PolyglotSubprocessProvisionRunner,
-    ProvisionPort,
-)
-from jezz.agents.routing import (
+from jezz.agents import (
     CliModelOverrides,
+    DynamicGatePort,
+    ElicitationCallback,
+    ElicitationTicket,
+    InProcessGateRunner,
+    InProcessProvisionRunner,
+    PceRunStatus,
+    PceRuntimeBudget,
+    PceWorkflowMode,
+    PceWorkflowOrchestrator,
+    PceWorkflowResult,
+    PolyglotSubprocessGateRunner,
+    PolyglotSubprocessProvisionRunner,
+    PromptCacheMode,
+    ProvisionPort,
     ResolvedModelRouting,
+    TlsResilientModel,
+    WorkspaceSandbox,
     discover_gates_config,
     discover_models_config,
     resolve_gate_timeout_sec,
     resolve_specialist_routing,
 )
-from jezz.agents.schemas import (
-    ElicitationTicket,
-    PceRunStatus,
-    PceRuntimeBudget,
-    PceWorkflowMode,
-    PceWorkflowResult,
-)
 from jezz.agents.specialists import GuardedModel
-from jezz.agents.workspace import DynamicGatePort, InProcessGateRunner, WorkspaceSandbox
-from jezz.cli_blueprint import handle_blueprint_command, handle_prove_command
+from jezz.cli_blueprint import (
+    handle_blueprint_command,
+    handle_learn_command,
+    handle_prove_command,
+)
 from jezz.cli_interactive import (
     CliIoStreams,
     handle_charter_command,
+    handle_codes_command,
     handle_hook_command,
     handle_init_command,
+    handle_permit_command,
     persist_mandate_json,
     resolve_workflow_interaction_hooks,
 )
@@ -76,14 +80,31 @@ from jezz.evals.cross_provider import (
     parse_provider_suite_spec,
     run_provider_matrix_benchmark,
 )
-from jezz.evals.evaluators import GuardedDataset, build_polyglot_dataset, build_track4_dataset
+from jezz.evals.evaluators import (
+    GuardedDataset,
+    build_polyglot_dataset,
+    build_testing_matrix_dataset,
+    build_track4_dataset,
+    format_grade_cards_markdown,
+    format_matrix_catalog_markdown,
+    score_arm_outcome_rubric,
+)
 from jezz.evals.runner import (
     default_harness_deps,
     format_ab_benchmark_markdown,
     run_ab_benchmark,
 )
-from jezz.evals.schemas import AbBenchmarkComparison, BenchmarkRunConfig
-from jezz.evals.tasks import BenchmarkLanguageSelector, build_polyglot_benchmark_cases
+from jezz.evals.schemas import (
+    AbBenchmarkComparison,
+    BenchmarkRunConfig,
+    RubricWeights,
+    TestingMatrixCatalogPayload,
+)
+from jezz.evals.tasks import (
+    BenchmarkLanguageSelector,
+    build_agent_testing_matrix,
+    build_polyglot_benchmark_cases,
+)
 from jezz.guards import (
     BoundedText,
     BudgetExceededError,
@@ -276,7 +297,12 @@ def _handle_inspect(ns: argparse.Namespace, streams: CliIoStreams) -> CliExitCod
     final_mode = bool(getattr(ns, "final", False))
     default_id = _default_inspect_permit_id(is_diff=is_diff, final_mode=final_mode)
     permit = _resolve_cli_permit(ns.permit, getattr(ns, "profile", None), default_id=default_id)
-    inspector = build_workspace_inspector(resolved_repo, units)
+    allow_plugins = True if bool(getattr(ns, "allow_custom_plugins", False)) else None
+    inspector = build_workspace_inspector(
+        resolved_repo,
+        units,
+        allow_custom_plugins=allow_plugins,
+    )
     if is_diff:
         rendered_diff, ok_diff = _handle_differential_inspect(
             ns, resolved_repo, units, inspector, permit
@@ -601,7 +627,11 @@ def _normalize_benchmark_language(raw_language: str | None) -> BenchmarkLanguage
 def _select_benchmark_dataset(
     case_ids: Sequence[str] | None,
     raw_language: str | None = None,
+    *,
+    use_matrix: bool = False,
 ) -> GuardedDataset:
+    if use_matrix:
+        return build_testing_matrix_dataset()
     if not case_ids:
         lang = _normalize_benchmark_language(raw_language)
         if lang == SupportedLanguage.PYTHON:
@@ -665,7 +695,11 @@ def _execute_cli_benchmark(ns: argparse.Namespace, work_dir: Path) -> AbBenchmar
         ),
         artifacts_dir=_resolve_benchmark_artifacts_dir(ns, work_dir),
     )
-    ds = _select_benchmark_dataset(ns.case_ids, getattr(ns, "benchmark_language", None))
+    ds = _select_benchmark_dataset(
+        ns.case_ids,
+        getattr(ns, "benchmark_language", None),
+        use_matrix=bool(getattr(ns, "use_testing_matrix", False)),
+    )
     coro = run_ab_benchmark(ctrl_model, deps, model_label=routing.summary_label(), dataset=ds)
     return asyncio.run(_await_with_deadline(coro, timeout_sec))
 
@@ -700,7 +734,11 @@ def _execute_cli_matrix_benchmark(
         sdd_require_verify_tool=bool(getattr(ns, "sdd_require_verify", False)),
         artifacts_rel_dir=str(art_dir) if art_dir is not None else "",
     )
-    ds = _select_benchmark_dataset(ns.case_ids, getattr(ns, "benchmark_language", None))
+    ds = _select_benchmark_dataset(
+        ns.case_ids,
+        getattr(ns, "benchmark_language", None),
+        use_matrix=bool(getattr(ns, "use_testing_matrix", False)),
+    )
     coro = run_provider_matrix_benchmark(
         suites,
         work_dir,
@@ -723,9 +761,27 @@ def _comparison_passed(comparison: AbBenchmarkComparison) -> bool:
     return t.cases_jbc_occupiable == t.cases_total and t.cases_oracle_passed == t.cases_total
 
 
+def _emit_benchmark_catalog(ns: argparse.Namespace, streams: CliIoStreams, work_dir: Path) -> None:
+    catalog = TestingMatrixCatalogPayload(
+        weights=RubricWeights(),
+        challenges=build_agent_testing_matrix(),
+    )
+    if ns.write_json is not None:
+        _persist_benchmark_json(work_dir, str(ns.write_json), catalog.model_dump_json(indent=2))
+    rendered = (
+        catalog.model_dump_json(indent=2)
+        if ns.output_format == OutputFormat.JSON
+        else format_matrix_catalog_markdown(catalog)
+    )
+    _write_line(streams.stdout, rendered)
+
+
 def _handle_benchmark(ns: argparse.Namespace, streams: CliIoStreams) -> CliExitCode:
     resolved_work = ns.work_dir.resolve()
     resolved_work.mkdir(parents=True, exist_ok=True)
+    if bool(getattr(ns, "matrix_catalog", False)):
+        _emit_benchmark_catalog(ns, streams, resolved_work)
+        return 0
     if ns.suites:
         matrix = _execute_cli_matrix_benchmark(ns, resolved_work, tuple(ns.suites))
         if ns.write_json is not None:
@@ -750,6 +806,10 @@ def _handle_benchmark(ns: argparse.Namespace, streams: CliIoStreams) -> CliExitC
         if ns.output_format == OutputFormat.JSON
         else format_ab_benchmark_markdown(comparison)
     )
+    if ns.output_format != OutputFormat.JSON and bool(getattr(ns, "emit_rubric", False)):
+        all_outcomes = (*comparison.control_outcomes, *comparison.treatment_outcomes)
+        cards = tuple(score_arm_outcome_rubric(o) for o in all_outcomes)
+        rendered = f"{rendered}\n\n{format_grade_cards_markdown(cards)}"
     _write_line(streams.stdout, rendered)
     return 0 if _comparison_passed(comparison) else 1
 
@@ -774,6 +834,9 @@ _COMMAND_HANDLERS: Final[Mapping[str, _CommandHandler]] = MappingProxyType(
         "charter": handle_charter_command,
         "blueprint": handle_blueprint_command,
         "prove": handle_prove_command,
+        "permit": handle_permit_command,
+        "codes": handle_codes_command,
+        "learn": handle_learn_command,
     }
 )
 

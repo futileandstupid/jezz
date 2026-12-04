@@ -1,4 +1,18 @@
 {
+  "jezz-pce-pretool-gate": {
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file|multi_edit|replace_file_content|create_file|delete_file|run_command|execute_terminal_command|bash|call_mcp_tool|.*apply_patch.*|.*rename.*|.*reformat_file.*|.*optimize_imports.*|.*onboard_custom_code.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "REPO_ROOT=\"$(CDPATH= cd -- \"${PLUGIN_ROOT:-.}/../../..\" && pwd)\"; JEZZ_BIN=\"$REPO_ROOT/.venv/bin/jezz\"; [ -x \"$JEZZ_BIN\" ] || JEZZ_BIN=jezz; exec \"$JEZZ_BIN\" hook pre-tool --root \"$REPO_ROOT\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
   "jezz-jbc-stop-gate": {
     "Stop": [
       {

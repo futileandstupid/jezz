@@ -198,7 +198,7 @@ def _build_sealed_dossier(repo: Path) -> EngineeringDossier:
 
 
 @pytest.mark.parametrize("connect_mode", ["auto", "legacy"])
-async def test_mcp_server_advertises_seven_readonly_structured_tools(
+async def test_mcp_server_advertises_twenty_one_structured_tools(
     tmp_path: Path,
     connect_mode: str,
 ) -> None:
@@ -223,13 +223,29 @@ async def test_mcp_server_advertises_seven_readonly_structured_tools(
         "jbc_extract_blueprint",
         "jbc_verify_blueprint_lvs",
         "jbc_prove_contracts",
+        "pce_permit_status",
+        "pce_open_permit",
+        "pce_verify_red_test",
+        "pce_seal_permit",
+        "jbc_verify_custom_code",
+        "jbc_onboard_custom_code",
+        "pce_record_observation",
     ]
+    assert len(names) == 21
+    stateful_tools = {
+        "pce_open_permit",
+        "pce_verify_red_test",
+        "pce_seal_permit",
+        "jbc_onboard_custom_code",
+        "pce_record_observation",
+    }
     for tool in listed.tools:
         assert tool.output_schema is not None
         assert tool.annotations is not None
-        assert tool.annotations.read_only_hint is True
+        expected_ro = tool.name not in stateful_tools
+        assert tool.annotations.read_only_hint is expected_ro
         assert tool.annotations.destructive_hint is False
-        assert tool.annotations.idempotent_hint is True
+        assert tool.annotations.idempotent_hint is expected_ro
         assert tool.annotations.open_world_hint is False
 
 
