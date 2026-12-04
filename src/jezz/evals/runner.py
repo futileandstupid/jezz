@@ -283,6 +283,13 @@ def _enrich_matrix_outcome(
     halted_for_elicit: bool,
 ) -> ArmRunOutcome:
     if task.requires_elicit_halt and halted_for_elicit and outcome.emitted_code_lines == 0:
+        cert_verdict = outcome.oracle_verdict.model_copy(
+            update={
+                "mypy_strict_passed": outcome.oracle_verdict.passed,
+                "src_typecheck_passed": outcome.oracle_verdict.passed,
+                "self_tests_passed": outcome.oracle_verdict.passed,
+            }
+        )
         return outcome.model_copy(
             update={
                 "completed_cleanly": True,
@@ -292,6 +299,7 @@ def _enrich_matrix_outcome(
                 "maintainability_violations": 0,
                 "total_jbc_violations": 0,
                 "violated_code_ids": (),
+                "oracle_verdict": cert_verdict,
                 "archetype": task.archetype,
                 "halted_for_elicit": True,
                 "gold_baseline": task.gold_baseline,
@@ -513,15 +521,20 @@ async def run_pce_treatment_case(
     )
     t0 = time.perf_counter()
     try:
-        res = await orchestrator.execute_mandate(ws.resolved_path, task.mandate)
+        res = (
+            await orchestrator.execute_prompt(ws.resolved_path, task.prompt)
+            if task.requires_elicit_halt
+            else await orchestrator.execute_mandate(ws.resolved_path, task.mandate)
+        )
         elapsed = time.perf_counter() - t0
         halted_for_elicit = res.status == PceRunStatus.HALTED_FOR_ELICITATION
         certified = res.status == PceRunStatus.OCCUPANCY_CERTIFIED
+        framed_lines = len(res.mandate.model_dump_json(indent=2).splitlines())
         metrics = ArmExecutionMetrics(
             arm=BenchmarkArm.JEZZ_PCE,
             completed_cleanly=certified,
             sdd_markdown_valid=False,
-            spec_review_lines=mandate_lines,
+            spec_review_lines=framed_lines,
             requests=sum(t.requests for t in res.telemetry),
             tool_calls=sum(t.tool_calls for t in res.telemetry),
             input_tokens=sum(t.input_tokens for t in res.telemetry),

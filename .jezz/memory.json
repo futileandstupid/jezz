@@ -14,6 +14,45 @@
         "jezz.plugin.initialize_jezz_workspace",
         "tests.test_track32_pretool_permit_gate.test_redteam_pretool_64kb_truncation_tamper_and_vacuous_red"
       ]
+    },
+    {
+      "mandate_id": "MND-TRACK35-PREFLIGHT-HARNESS",
+      "title": "Pre-flight Track 35 matrix harness symmetry, elicit-trap oracle, and suite rubric output",
+      "artifact_digest": "06e058a2989840cf37479709f0f0096cd71e1a8fc8ecc21e8cc7007f80191699",
+      "invariants": [
+        "INV-3510 (test_preflight_matrix_harness_seed_visibility_elicit_and_suite_rubric): Control SDD Stages 1 and 4 receive seeded workspace files whenever task.seed_workspace_files is non-empty so abductive bugfix and brownfield renovation runs are unconfounded.",
+        "INV-3511 (test_preflight_matrix_harness_seed_visibility_elicit_and_suite_rubric): matrix_04_ambiguity_fx_trap oracle rejects unauthorized src/fx_settle/*.py synthesis and certifies clean zero-code BHV-02 ELICIT halts across summary and rubric tables."
+      ],
+      "contract_symbols": [
+        "execute_sdd_prose_pipeline",
+        "refresh_local_workspace_roots",
+        "build_agent_testing_matrix",
+        "test_preflight_matrix_harness_seed_visibility_elicit_and_suite_rubric"
+      ]
+    },
+    {
+      "mandate_id": "MND-TRACK35-WAVE35A-DOSSIER",
+      "title": "Persist Wave 35A live 5-archetype matrix benchmark artifacts, learnings, and audit suite",
+      "artifact_digest": "b14cb48f7190dc8ecd545a206778d79171881801cfba220f9c1c396ac89df906",
+      "invariants": [
+        "INV-3520 (test_wave35a_live_matrix_claims_and_transcript_sha256_digests): All 20 Wave 35A ArmRunOutcomes match their persisted transcript.json SHA-256 digests with zero host-path leakage and reproduce 10/10 GOLD JEZZ_PCE vs 0/10 GOLD/SILVER SDD_PROSE grade cards."
+      ],
+      "contract_symbols": [
+        "is_governed_workspace_path",
+        "test_wave35a_live_matrix_claims_and_transcript_sha256_digests"
+      ]
+    },
+    {
+      "mandate_id": "MND-TRACK32-RUFF-DOT-GUARD",
+      "title": "Preserve whole-repo '.' denial on subcommand mutators while permitting explicit ungoverned paths",
+      "artifact_digest": "2561298f198a5f777ef8108769d79a9ad0e856e21b9e21830a31d70c64ac438e",
+      "invariants": [
+        "INV-3210 (test_redteam_pretool_64kb_truncation_tamper_and_vacuous_red): ruff format . and git reset --hard are rejected as unscoped while explicit ungoverned artifact targets are permitted."
+      ],
+      "contract_symbols": [
+        "evaluate_pretool_hook",
+        "test_redteam_pretool_64kb_truncation_tamper_and_vacuous_red"
+      ]
     }
   ],
   "architectural_notes": [],

@@ -344,6 +344,16 @@ def _render_sdd_verify_guidance(*, has_verify: bool, require_verify: bool) -> st
     )
 
 
+def _format_seeded_workspace_block(task: BenchmarkTaskSpec) -> str:
+    if not task.seed_workspace_files:
+        return ""
+    blocks = [
+        f"### `{patch.file_path}`\n```\n{patch.source_code.rstrip()}\n```"
+        for patch in task.seed_workspace_files
+    ]
+    return "\n\nExisting Workspace Files (Seeded Baseline):\n" + "\n\n".join(blocks)
+
+
 @jezz_callable
 def build_sdd_implement_agent(
     model: GuardedModel,
@@ -440,10 +450,11 @@ async def execute_sdd_prose_pipeline(
     lang = task.language
     spec_model = architect_model if architect_model is not None else model
     _write_contained_file(resolved_ws, "specs/constitution.md", render_sdd_constitution(lang))
+    seeded_block = _format_seeded_workspace_block(task)
 
     s1, u1 = await _run_sdd_stage(
         build_sdd_specify_agent(spec_model, language=lang),
-        f"Feature Request:\n{task.prompt}",
+        f"Feature Request:\n{task.prompt}{seeded_block}",
         config,
     )
     _write_contained_file(resolved_ws, "specs/spec.md", s1.spec_markdown)
@@ -465,7 +476,7 @@ async def execute_sdd_prose_pipeline(
     impl_prompt = (
         f"# spec.md\n{s1.spec_markdown}\n\n"
         f"# design.md\n{s2.design_markdown}\n\n"
-        f"# tasks.md\n{s3.tasks_markdown}"
+        f"# tasks.md\n{s3.tasks_markdown}{seeded_block}"
     )
     active_gate = gate_runner if config.sdd_enable_verify_tool else None
     s4, u4 = await _run_sdd_stage(

@@ -130,7 +130,12 @@ def refresh_local_workspace_roots(deps: GuardedPceDeps) -> None:
         rust=_union_eco_workspace_roots(poly_cur.rust, poly_disc.rust),
         go=_union_eco_workspace_roots(poly_cur.go, poly_disc.go),
     )
-    deps.inspector = BuildingInspector(manifest=py_manifest, polyglot_manifest=poly_manifest)
+    deps.inspector = BuildingInspector(
+        manifest=py_manifest,
+        polyglot_manifest=poly_manifest,
+        custom_registry=cur.custom_registry,
+        workspace_root=cur.workspace_root,
+    )
 
 
 def _test_owning_scopes(mandate: EngineeringMandate) -> tuple[ModuleWriteScope, ...]:

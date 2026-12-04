@@ -393,6 +393,15 @@ def test_redteam_pretool_64kb_truncation_tamper_and_vacuous_red(tmp_path: Path) 
     )
     assert unscoped_fmt.decision == PreToolDecisionKind.DENY
 
+    ungoverned_cp = evaluate_pretool_hook(
+        PreToolHookInput(
+            tool_name="run_command",
+            command_line="cp /tmp/out.json benchmarks/results/wave_35a_matrix.json",
+            workspace_paths=(str(repo),),
+        )
+    )
+    assert ungoverned_cp.decision == PreToolDecisionKind.ALLOW
+
     ContainedPath.from_parts(repo, "tests/test_calc.py").resolved_path.write_text(
         '"""Empty suite."""\n', encoding="utf-8"
     )

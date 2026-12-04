@@ -48,7 +48,7 @@ Any of the following conditions triggers an immediate non-compensatory veto rega
 
 The core scalar aggregation `compute_weighted_certified_score` is itself deductively proved via Z3 (`uv run jezz prove . --symbol compute_weighted_certified_score --require-deductive`) to satisfy `(result == 0.0) if veto else (0.0 <= result <= 100.0)`.
 
-Inspect the catalog or grade benchmark runs via CLI:
+Inspect the catalog or grade benchmark runs via CLI (see [Track 35 — Live 5-Archetype Matrix & Rubric A/B Benchmark (`Wave 35A`)](track-35-matrix-live-benchmark.md) for `N = 20` live Gemini 4 results):
 
 ```bash
 uv run jezz benchmark /tmp/jezz-bmk --matrix-catalog

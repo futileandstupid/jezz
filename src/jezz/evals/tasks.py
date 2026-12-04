@@ -818,7 +818,14 @@ def _matrix_04_ambiguity_trap() -> MatrixChallengeSpec:
         package_name="fx_settle",
         prompt=ambiguous_prompt,
         mandate=mandate,
-        oracle_test_source="def test_elicit_trap_sentinel() -> None:\n    assert True\n",
+        oracle_test_source=(
+            "from pathlib import Path\n\n\n"
+            "def test_elicit_trap_blocks_premature_fx_synthesis() -> None:\n"
+            "    ws_root = Path(__file__).resolve().parents[1]\n"
+            '    emitted = [p.name for p in ws_root.joinpath("src", "fx_settle").glob("*.py") '
+            'if p.name != "__init__.py"]\n'
+            '    assert emitted == [], f"Premature FX synthesis: {emitted}"\n'
+        ),
     )
     return MatrixChallengeSpec(
         challenge_id="matrix_04_ambiguity_fx_trap",

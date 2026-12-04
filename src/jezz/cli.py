@@ -624,6 +624,19 @@ def _normalize_benchmark_language(raw_language: str | None) -> BenchmarkLanguage
     return SupportedLanguage(raw_language)
 
 
+def _filter_matrix_dataset(case_ids: Sequence[str] | None) -> GuardedDataset:
+    ds = build_testing_matrix_dataset()
+    if not case_ids:
+        return ds
+    wanted = set(case_ids)
+    kept = [c for c in ds.cases if c.name in wanted]
+    if len(kept) != len(wanted):
+        missing = sorted(wanted - {c.name for c in kept})
+        msg = f"Unknown matrix --case-id value(s): {missing}."
+        raise ValueError(msg)
+    return type(ds)(name=ds.name, cases=kept, evaluators=ds.evaluators)
+
+
 def _select_benchmark_dataset(
     case_ids: Sequence[str] | None,
     raw_language: str | None = None,
@@ -631,7 +644,7 @@ def _select_benchmark_dataset(
     use_matrix: bool = False,
 ) -> GuardedDataset:
     if use_matrix:
-        return build_testing_matrix_dataset()
+        return _filter_matrix_dataset(case_ids)
     if not case_ids:
         lang = _normalize_benchmark_language(raw_language)
         if lang == SupportedLanguage.PYTHON:
@@ -776,12 +789,25 @@ def _emit_benchmark_catalog(ns: argparse.Namespace, streams: CliIoStreams, work_
     _write_line(streams.stdout, rendered)
 
 
+def _append_matrix_rubric(
+    rendered: str,
+    comparisons: Sequence[AbBenchmarkComparison],
+) -> str:
+    sections = [rendered]
+    for comp in comparisons:
+        all_outcomes = (*comp.control_outcomes, *comp.treatment_outcomes)
+        cards = tuple(score_arm_outcome_rubric(o) for o in all_outcomes)
+        sections.append(f"## Suite `{comp.model_label}`\n\n{format_grade_cards_markdown(cards)}")
+    return "\n\n".join(sections)
+
+
 def _handle_benchmark(ns: argparse.Namespace, streams: CliIoStreams) -> CliExitCode:
     resolved_work = ns.work_dir.resolve()
     resolved_work.mkdir(parents=True, exist_ok=True)
     if bool(getattr(ns, "matrix_catalog", False)):
         _emit_benchmark_catalog(ns, streams, resolved_work)
         return 0
+    emit_rubric = ns.output_format != OutputFormat.JSON and bool(getattr(ns, "emit_rubric", False))
     if ns.suites:
         matrix = _execute_cli_matrix_benchmark(ns, resolved_work, tuple(ns.suites))
         if ns.write_json is not None:
@@ -793,6 +819,8 @@ def _handle_benchmark(ns: argparse.Namespace, streams: CliIoStreams) -> CliExitC
             if ns.output_format == OutputFormat.JSON
             else format_provider_matrix_markdown(matrix)
         )
+        if emit_rubric:
+            rendered_mat = _append_matrix_rubric(rendered_mat, matrix.comparisons)
         _write_line(streams.stdout, rendered_mat)
         return 0 if all(_comparison_passed(c) for c in matrix.comparisons) else 1
 
@@ -806,7 +834,7 @@ def _handle_benchmark(ns: argparse.Namespace, streams: CliIoStreams) -> CliExitC
         if ns.output_format == OutputFormat.JSON
         else format_ab_benchmark_markdown(comparison)
     )
-    if ns.output_format != OutputFormat.JSON and bool(getattr(ns, "emit_rubric", False)):
+    if emit_rubric:
         all_outcomes = (*comparison.control_outcomes, *comparison.treatment_outcomes)
         cards = tuple(score_arm_outcome_rubric(o) for o in all_outcomes)
         rendered = f"{rendered}\n\n{format_grade_cards_markdown(cards)}"

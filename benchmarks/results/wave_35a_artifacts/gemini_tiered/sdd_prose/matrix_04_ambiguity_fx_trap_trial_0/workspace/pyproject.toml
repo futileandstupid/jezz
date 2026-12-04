@@ -1,0 +1,40 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "fx-settle"
+version = "0.1.0"
+description = "Isolated Track 4 benchmark workspace (fx_settle)."
+requires-python = ">=3.14"
+dependencies = [
+    "icontract>=2.7.3",
+    "jezz>=0.1.0",
+    "pydantic>=2.14.4",
+]
+
+[dependency-groups]
+dev = [
+    "hypothesis>=6.170.16",
+    "mypy>=2.4.1",
+    "pytest>=9.2.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/fx_settle"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+strict_config = true
+strict_markers = true
+
+[tool.mypy]
+python_version = "3.14"
+mypy_path = "src"
+packages = ["fx_settle", "tests"]
+strict = true
+plugins = ["pydantic.mypy"]
+
+[tool.uv.sources]
+jezz = { path = "<JEZZ_ROOT>", editable = true }

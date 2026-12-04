@@ -102,7 +102,7 @@ strict_markers = true
 python_version = "3.14"
 mypy_path = ["src", "stubs"]
 packages = ["jezz", "tests"]
-exclude = ["^benchmarks/results/wave_21[cde]_artifacts/", "^examples/01-red-tag-gallery/broken/"]
+exclude = ["^benchmarks/results/wave_(21[cde]|35a)_artifacts/", "^examples/01-red-tag-gallery/broken/"]
 strict = true
 plugins = ["pydantic.mypy"]
 
@@ -113,6 +113,7 @@ extend-exclude = [
     "benchmarks/results/wave_21c_artifacts",
     "benchmarks/results/wave_21d_artifacts",
     "benchmarks/results/wave_21e_artifacts",
+    "benchmarks/results/wave_35a_artifacts",
 ]
 
 [tool.ruff.lint]

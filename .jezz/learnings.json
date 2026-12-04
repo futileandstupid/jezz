@@ -1,0 +1,33 @@
+{
+  "schema_version": "1.0",
+  "entries": [
+    {
+      "learning_id": "LRN-1e7a210fccb5",
+      "category": "subagent_brief_guardrail",
+      "title": "Subagent Brief Guardrail: JBC-DBC-001",
+      "trigger_codes": [
+        "JBC-DBC-001"
+      ],
+      "subagent_role": "pce_specify_and_synthesize",
+      "recipe": "Wave 35A live matrix benchmark showed SpecifyNode/SynthesizeNode attach icontract decorators only to BaseModel/tuple top-level callables (earning 80/100 Statutory/Z3 via non-vacuity without Z3 WP body proofs). -> Action: Factor pure decidable scalar int/bool helper functions with icontract.require and icontract.ensure alongside BaseModel adapters so Z3 WP VCGen proves postconditions deductively.",
+      "evidence_count": 1,
+      "source_fingerprints": [
+        "1e7a210fccb5ac9543d5849e"
+      ]
+    },
+    {
+      "learning_id": "LRN-b832fcef6a71",
+      "category": "subagent_brief_guardrail",
+      "title": "Subagent Brief Guardrail: JBC-VRF-005",
+      "trigger_codes": [
+        "JBC-VRF-005"
+      ],
+      "subagent_role": "pce_delegate_worker",
+      "recipe": "Wave 35A matrix_03_brownfield_escrow_fsm gemini_tiered incurred extra preview_rough_in turns when parallel Wave 0 workers imported unrenovated legacy sibling modules before ReconcileNode. -> Action: Declare explicit depends_on edges between brownfield renovation ModuleWriteScopes when downstream scopes import symbols from legacy upstream modules.",
+      "evidence_count": 1,
+      "source_fingerprints": [
+        "b832fcef6a71502b86ececf5"
+      ]
+    }
+  ]
+}

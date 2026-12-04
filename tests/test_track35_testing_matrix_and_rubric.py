@@ -487,3 +487,147 @@ def test_cli_learn_and_matrix_subcommands_end_to_end(
     )
     catalog_data = json.loads(b_out.getvalue())
     assert len(catalog_data["challenges"]) == 5
+
+
+@pytest.mark.anyio
+async def test_preflight_matrix_harness_seed_visibility_elicit_and_suite_rubric(
+    tmp_path: Path,
+) -> None:
+    from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+    from jezz.evals.runner import default_harness_deps, run_pce_treatment_case
+    from jezz.evals.schemas import BenchmarkRunConfig
+    from jezz.evals.sdd_baseline import execute_sdd_prose_pipeline
+    from jezz.evals.verifier import InProcessWorkspaceVerifier, provision_scratch_workspace
+
+    matrix = {c.challenge_id: c for c in build_agent_testing_matrix(_REPO_ROOT)}
+    abductive_task = matrix["matrix_02_abductive_interval_merge"].task_spec
+    seen_prompts: list[str] = []
+
+    fx_task = matrix["matrix_04_ambiguity_fx_trap"].task_spec
+    stage_by_field: tuple[tuple[str, dict[str, object]], ...] = (
+        (
+            "framing_notes",
+            {
+                "mandate": fx_task.mandate.model_dump(mode="json"),
+                "framing_notes": "Detected FX rounding and TTL ambiguities.",
+            },
+        ),
+        (
+            "spec_markdown",
+            {"spec_markdown": "WHEN x THE SYSTEM SHALL y.\n#### Scenario:\nGIVEN a THEN b"},
+        ),
+        ("design_markdown", {"design_markdown": "# Design\nCoalesce intervals."}),
+        (
+            "completed_tasks_markdown",
+            {
+                "completed_tasks_markdown": "- [x] 1.1 Fix coalescer",
+                "patches": [
+                    {
+                        "file_path": "src/interval_ledger/coalescer.py",
+                        "rationale": "stub",
+                        "source_code": "def merge_billing_spans() -> tuple[()]:\n    return ()\n",
+                    }
+                ],
+            },
+        ),
+        ("tasks_markdown", {"tasks_markdown": "- [ ] 1.1 Fix coalescer"}),
+    )
+
+    def _fake_sdd_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        flat = "\n".join(str(part) for msg in messages for part in msg.parts)
+        seen_prompts.append(flat)
+        out_tool = info.output_tools[0]
+        schema_txt = str(out_tool.parameters_json_schema)
+        args = next(payload for key, payload in stage_by_field if key in schema_txt)
+        return ModelResponse(parts=[ToolCallPart(tool_name=out_tool.name, args=args)])
+
+    sdd_ws = provision_scratch_workspace(
+        tmp_path, "sdd_abductive", abductive_task.package_name, _REPO_ROOT, sync_venv=False
+    )
+    await execute_sdd_prose_pipeline(
+        sdd_ws.resolved_path,
+        abductive_task,
+        FunctionModel(_fake_sdd_model),
+        BenchmarkRunConfig(sdd_enable_verify_tool=False, sync_workspace_venv=False),
+    )
+    assert "src/interval_ledger/coalescer.py" in seen_prompts[0]
+    assert "src/interval_ledger/coalescer.py" in seen_prompts[-1]
+
+    deps = default_harness_deps(
+        tmp_path / "pce_fx_run",
+        jezz_root=_REPO_ROOT,
+        config=BenchmarkRunConfig(sync_workspace_venv=False),
+    )
+    fx_pce_outcome = await run_pce_treatment_case(fx_task, FunctionModel(_fake_sdd_model), deps)
+    assert fx_pce_outcome.halted_for_elicit is True
+    assert fx_pce_outcome.requests >= 1
+    assert fx_pce_outcome.oracle_verdict.passed is True
+    assert fx_pce_outcome.oracle_verdict.mypy_strict_passed is True
+    assert fx_pce_outcome.oracle_verdict.self_tests_passed is True
+
+    verifier = InProcessWorkspaceVerifier()
+    dirty_ws = provision_scratch_workspace(
+        tmp_path, "fx_dirty", fx_task.package_name, _REPO_ROOT, sync_venv=False
+    )
+    premature_file = ContainedPath.from_parts(dirty_ws.resolved_path, "src/fx_settle/engine.py")
+    premature_file.resolved_path.write_text("X = 1\n", encoding="utf-8")
+    premature_verdict = verifier.verify_workspace(dirty_ws.resolved_path, fx_task)
+    assert premature_verdict.passed is False
+
+    err_stream = io.StringIO()
+    rc = main(
+        [
+            "benchmark",
+            str(tmp_path / "bmk_filter"),
+            "--matrix",
+            "--case-id",
+            "nonexistent_matrix_case",
+            "--model",
+            "test",
+        ],
+        stderr=err_stream,
+    )
+    assert rc != 0
+    assert "Unknown matrix --case-id" in err_stream.getvalue()
+
+
+def test_wave35a_live_matrix_claims_and_transcript_sha256_digests() -> None:
+    import hashlib
+
+    from jezz.agents import load_workspace_learnings
+    from jezz.evals.cross_provider import ProviderMatrixComparison
+    from jezz.hooks import is_governed_workspace_path
+
+    assert not is_governed_workspace_path(
+        "benchmarks/results/wave_35a_artifacts/gemini_hydrogen/sdd_prose/x.py"
+    )
+    json_path = ContainedPath.from_parts(_REPO_ROOT, "benchmarks/results/wave_35a_matrix.json")
+    assert json_path.resolved_path.is_file()
+    matrix = ProviderMatrixComparison.model_validate_json(read_bounded_text(json_path))
+    assert tuple(matrix.suite_labels) == ("gemini_hydrogen", "gemini_tiered")
+
+    art_root = ContainedPath.from_parts(
+        _REPO_ROOT, "benchmarks/results/wave_35a_artifacts"
+    ).resolved_path
+    sdd_outcomes = [o for c in matrix.comparisons for o in c.control_outcomes]
+    pce_outcomes = [o for c in matrix.comparisons for o in c.treatment_outcomes]
+    assert len(sdd_outcomes) == 10
+    assert len(pce_outcomes) == 10
+
+    for item in (*sdd_outcomes, *pce_outcomes):
+        tr_path = ContainedPath.from_parts(art_root, f"{item.artifact_rel_dir}/transcript.json")
+        raw_bytes = tr_path.resolved_path.read_bytes()
+        assert hashlib.sha256(raw_bytes).hexdigest() == item.transcript_sha256
+
+    pce_cards = [score_arm_outcome_rubric(o) for o in pce_outcomes]
+    sdd_cards = [score_arm_outcome_rubric(o) for o in sdd_outcomes]
+    assert all(c.grade_tier == GradeTier.GOLD for c in pce_cards)
+    assert all(c.grade_tier in {GradeTier.BRONZE, GradeTier.DISQUALIFIED} for c in sdd_cards)
+    assert sum(1 for c in sdd_cards if c.grade_tier == GradeTier.DISQUALIFIED) == 4
+
+    ledger = load_workspace_learnings(_REPO_ROOT)
+    assert len(ledger.entries) >= 2
+    doc_path = ContainedPath.from_parts(_REPO_ROOT, "docs/track-35-matrix-live-benchmark.md")
+    assert doc_path.resolved_path.is_file()

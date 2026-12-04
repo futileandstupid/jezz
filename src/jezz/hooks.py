@@ -105,6 +105,7 @@ _EXEMPT_ARTIFACT_SEGMENTS: Final[frozenset[str]] = frozenset(
         "wave_21c_artifacts",
         "wave_21d_artifacts",
         "wave_21e_artifacts",
+        "wave_35a_artifacts",
         ".git",
         ".venv",
         "node_modules",
@@ -365,6 +366,11 @@ def _is_tamper_protected_path(rel_posix: str) -> bool:
     } or rel_posix.startswith(f"{_DOSSIERS_DIR_PREFIX}/")
 
 
+_GOVERNED_DIR_ROOTS: Final[frozenset[str]] = frozenset(
+    {"src", "tests", "packages", "crates", "cmd", "internal", "pkg", "templates"}
+)
+
+
 @jezz_callable
 def is_governed_workspace_path(rel_posix: IdentifierStr) -> bool:
     """Return True iff repo-relative ``rel_posix`` requires an ``ActiveWorkPermit`` to mutate."""
@@ -373,6 +379,8 @@ def is_governed_workspace_path(rel_posix: IdentifierStr) -> bool:
     if not parts or any(seg in _EXEMPT_ARTIFACT_SEGMENTS for seg in parts):
         return False
     if is_supported_source_path(norm) or PurePosixPath(norm).name in _GOVERNED_MANIFEST_NAMES:
+        return True
+    if PurePosixPath(norm).suffix == "" and parts[0] in _GOVERNED_DIR_ROOTS:
         return True
     return parts[0] in {".agents", ".github", ".jezz"}
 
@@ -410,39 +418,66 @@ def _references_tamper_ledger(repo_root: Path, base_dir: Path, tokens: Sequence[
     return False
 
 
+def _arg_tail_after_mutator(tokens: Sequence[str]) -> Sequence[str]:
+    rem = list(itertools.dropwhile(lambda t: "=" in t and not t.startswith("-"), tokens))
+    if len(rem) >= 3 and PurePosixPath(rem[0]).name == "uv" and rem[1] == "run":
+        rem = rem[2:]
+    if not rem:
+        return ()
+    verb = PurePosixPath(rem[0]).name
+    return rem[2:] if (verb in {"git", "ruff"} and len(rem) >= 2) else rem[1:]
+
+
+def _is_repo_root_token(repo_root: Path, cand: str, anchor: Path) -> bool:
+    cleaned = cand.strip().strip("'\"")
+    if not cleaned or cleaned.startswith(("/dev/", "&", "-")):
+        return False
+    raw_path = Path(cleaned)
+    full = raw_path.resolve() if raw_path.is_absolute() else (anchor / raw_path).resolve()
+    return full == repo_root.resolve()
+
+
 def _scan_mutating_segment(
     repo_root: Path,
     anchor: Path,
     seg_tokens: Sequence[str],
     targets: list[str],
-) -> bool:
+) -> tuple[bool, bool]:
     if not _segment_is_mutating(seg_tokens):
-        return False
-    for tok in seg_tokens[1:64]:
+        return False, False
+    seg_rels: list[str] = []
+    hits_root = False
+    for tok in _arg_tail_after_mutator(seg_tokens)[:64]:
+        if tok.startswith("-"):
+            continue
         cand = tok.removeprefix("of=") if tok.startswith("of=") else tok
+        if _is_repo_root_token(repo_root, cand, anchor):
+            hits_root = True
+            continue
         rel = _to_repo_rel_posix(repo_root, cand, base_dir=anchor)
-        if rel is not None and (is_governed_workspace_path(rel) or _is_tamper_protected_path(rel)):
-            targets.append(rel)
-    return True
+        if rel is not None:
+            seg_rels.append(rel)
+    targets.extend(seg_rels)
+    return True, (hits_root or not seg_rels)
 
 
 def _extract_command_mutation_targets(
     repo_root: Path,
     cmd_line: str,
     base_dir: Path | None = None,
-) -> tuple[bool, list[str]]:
+) -> tuple[bool, list[str], bool]:
     stripped = cmd_line.strip()
     if not stripped:
-        return False, []
+        return False, [], False
     anchor = base_dir if base_dir is not None else repo_root.resolve()
     try:
         full_tokens = shlex.split(stripped, comments=True)
     except ValueError:
-        return True, []
+        return True, [], True
     if _is_standalone_jezz_permit_cli(full_tokens, stripped):
-        return False, []
+        return False, [], False
     if _references_tamper_ledger(repo_root, anchor, full_tokens):
-        return True, [ACTIVE_WORK_PERMIT_RELPATH]
+        return True, [ACTIVE_WORK_PERMIT_RELPATH], True
 
     targets = [
         rel
@@ -456,17 +491,19 @@ def _extract_command_mutation_targets(
         )
         is not None
     ]
-    is_inplace = _INLINE_SCRIPT_WRITE_RE.search(stripped) is not None
+    unscoped = _INLINE_SCRIPT_WRITE_RE.search(stripped) is not None
+    is_inplace = unscoped
     for seg in _SHELL_COMPOUND_SPLIT_RE.split(stripped)[:64]:
         try:
             seg_tokens = shlex.split(seg, comments=True)
         except ValueError:
-            return True, targets
+            return True, targets, True
         if _references_tamper_ledger(repo_root, anchor, seg_tokens):
-            return True, [ACTIVE_WORK_PERMIT_RELPATH]
-        if _scan_mutating_segment(repo_root, anchor, seg_tokens, targets):
-            is_inplace = True
-    return bool(targets or is_inplace), targets
+            return True, [ACTIVE_WORK_PERMIT_RELPATH], True
+        seg_mut, seg_unscoped = _scan_mutating_segment(repo_root, anchor, seg_tokens, targets)
+        is_inplace = is_inplace or seg_mut
+        unscoped = unscoped or seg_unscoped
+    return bool(targets or is_inplace), targets, unscoped
 
 
 def _validate_target_against_permit(rel_posix: str, permit: ActiveWorkPermit) -> str | None:
@@ -628,10 +665,12 @@ def _evaluate_command_pretool(
     if args_parse_failed and not cmd_str:
         out = _evaluate_governed_targets(repo_root, [], True, mode)
         return _record_and_return_pretool(repo_root, out)
-    is_mutating, cmd_targets = _extract_command_mutation_targets(repo_root, cmd_str, cwd_anchor)
+    is_mutating, cmd_targets, unscoped = _extract_command_mutation_targets(
+        repo_root, cmd_str, cwd_anchor
+    )
     if not is_mutating:
         return _allow_pretool()
-    out = _evaluate_governed_targets(repo_root, cmd_targets, True, mode)
+    out = _evaluate_governed_targets(repo_root, cmd_targets, unscoped, mode)
     return _record_and_return_pretool(repo_root, out)
 
 
