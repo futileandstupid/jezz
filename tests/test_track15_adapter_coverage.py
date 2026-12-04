@@ -318,20 +318,22 @@ async def _assert_agy_subprocess_turns(tmp_path: Path) -> SubprocessAntigravityR
     with pytest.raises(ValueError, match="Invalid Antigravity CLI binary"):
         SubprocessAntigravityRunner(binary_name="-bad")
 
-    missing_runner = SubprocessAntigravityRunner(binary_name="nonexistent_agy_bin_xyz")
+    empty_bin = tmp_path / "empty_bin"
+    empty_bin.mkdir(parents=True, exist_ok=True)
+    missing_runner = SubprocessAntigravityRunner(search_dir=empty_bin)
     with pytest.raises(UserError, match="not found on PATH"):
         await missing_runner.run_turn("claude-sonnet-5-5-medium", "ping", timeout_sec=2.0)
 
     stub_ok = _write(
-        tmp_path,
-        "stub_agy_ok.sh",
+        tmp_path / "ok_bin",
+        "agy",
         "#!/bin/sh\n"
         'printf \'%s\\n\' "noise" "{bad" '
         '\'{"status":"SUCCESS","conversation_id":"c-1","response":"{\\"text\\":\\"hello\\"}",'
         '"usage":{"input_tokens":12,"output_tokens":4,"cache_read_tokens":6}}\'\n',
     )
     stub_ok.chmod(0o755)
-    ok_runner = SubprocessAntigravityRunner(binary_name=str(stub_ok))
+    ok_runner = SubprocessAntigravityRunner(search_dir=stub_ok.parent)
     turn = await ok_runner.run_turn(
         "claude-sonnet-5-5-medium",
         "hello",
@@ -340,17 +342,17 @@ async def _assert_agy_subprocess_turns(tmp_path: Path) -> SubprocessAntigravityR
     )
     assert turn.conversation_id == "c-1" and turn.cache_read_tokens == 6
 
-    stub_err = _write(tmp_path, "stub_agy_err.sh", '#!/bin/sh\nprintf "fatal crash" >&2\nexit 2\n')
+    stub_err = _write(tmp_path / "err_bin", "agy", '#!/bin/sh\nprintf "fatal crash" >&2\nexit 2\n')
     stub_err.chmod(0o755)
     with pytest.raises(ModelHTTPError):
-        await SubprocessAntigravityRunner(binary_name=str(stub_err)).run_turn(
+        await SubprocessAntigravityRunner(search_dir=stub_err.parent).run_turn(
             "claude-sonnet-5-5-medium", "hi", timeout_sec=5.0
         )
 
-    stub_hang = _write(tmp_path, "stub_agy_hang.sh", "#!/bin/sh\nsleep 5\n")
+    stub_hang = _write(tmp_path / "hang_bin", "agy", "#!/bin/sh\nsleep 5\n")
     stub_hang.chmod(0o755)
     with pytest.raises(TimeoutError):
-        await SubprocessAntigravityRunner(binary_name=str(stub_hang)).run_turn(
+        await SubprocessAntigravityRunner(search_dir=stub_hang.parent).run_turn(
             "claude-sonnet-5-5-medium", "hi", timeout_sec=0.15
         )
     return ok_runner

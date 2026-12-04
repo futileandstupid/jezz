@@ -1,5 +1,6 @@
-"""Shared O(V + E) iterative Tarjan SCC and module-prefix resolution kernel for JBC-COG-003."""
+"""Shared O(V + E) iterative Tarjan SCC and static exec allowlist kernel for JBC Edition 1.3."""
 
+import ast
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -157,134 +158,111 @@ def resolve_polyglot_import_target(
     return matches[0]
 
 
-SHELL_BASENAMES: Final[frozenset[str]] = frozenset(
-    {
-        "sh",
-        "bash",
-        "zsh",
-        "dash",
-        "ksh",
-        "ash",
-        "csh",
-        "tcsh",
-        "fish",
-        "busybox",
-        "cmd",
-        "cmd.exe",
-        "powershell",
-        "powershell.exe",
-        "pwsh",
-        "pwsh.exe",
-        "$shell",
-        "$comspec",
-    }
+def _words(spec: str) -> frozenset[str]:
+    return frozenset(spec.split())
+
+
+SHELL_BASENAMES: Final[frozenset[str]] = _words(
+    "sh bash zsh dash ksh mksh pdksh ash csh tcsh fish yash nu nushell elvish xonsh "
+    "rc es osh oil busybox toybox cmd cmd.exe powershell powershell.exe pwsh pwsh.exe "
+    "$shell $comspec"
 )
-_POSIX_AND_CMD_SHELL_STEMS: Final[frozenset[str]] = frozenset(
-    {"sh", "bash", "zsh", "dash", "ksh", "ash", "csh", "tcsh", "fish", "cmd", "$shell", "$comspec"}
+_BANNED_EXEC_STEMS: Final[frozenset[str]] = _words(
+    "sh bash zsh dash ksh mksh pdksh ash csh tcsh fish yash nu nushell elvish xonsh "
+    "rc es osh oil cmd powershell pwsh $shell $comspec su runuser sg pkexec dzdo pfexec "
+    "awk gawk mawk nawk sed gsed ed ex vi vim nvim emacs expect tclsh wish osascript m4 "
+    "guile racket csi sbcl julia r rscript groovy scala jshell ghci runghc erl escript "
+    "elixir iex gdb lldb pdb watch parallel script screen tmux ssh scp sftp socat nc ncat "
+    "netcat telnet chroot nsenter unshare eval find"
 )
-_POWERSHELL_STEMS: Final[frozenset[str]] = frozenset({"powershell", "pwsh"})
+_DANGEROUS_ENV_KEYS: Final[frozenset[str]] = _words(
+    "LD_PRELOAD LD_LIBRARY_PATH DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH PYTHONPATH "
+    "PYTHONSTARTUP PYTHONINSPECT NODE_OPTIONS BASH_ENV ENV ZDOTDIR PERL5OPT PERL5LIB "
+    "RUBYOPT RUBYLIB GIT_SSH_COMMAND GIT_EXEC_PATH GIT_EXTERNAL_DIFF PATH IFS SHELL COMSPEC"
+)
 _WRAPPER_VALUE_FLAGS: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
     {
-        "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-a"}),
+        "env": _words("-u --unset -C --chdir -S --split-string -a"),
         "nohup": frozenset(),
         "nice": frozenset({"-n", "--adjustment"}),
-        "time": frozenset({"-f", "--format", "-o", "--output"}),
-        "timeout": frozenset({"-k", "--kill-after", "-s", "--signal"}),
-        "stdbuf": frozenset({"-i", "--input", "-o", "--output", "-e", "--error"}),
+        "time": _words("-f --format -o --output"),
+        "timeout": _words("-k --kill-after -s --signal"),
+        "stdbuf": _words("-i --input -o --output -e --error"),
         "setsid": frozenset(),
-        "sudo": frozenset(
-            {
-                "-u",
-                "--user",
-                "-g",
-                "--group",
-                "-C",
-                "--close-from",
-                "-D",
-                "--chdir",
-                "-R",
-                "--chroot",
-                "-T",
-                "--command-timeout",
-                "-h",
-                "--host",
-                "-p",
-                "--prompt",
-                "-r",
-                "--role",
-                "-t",
-                "--type",
-                "-U",
-                "--other-user",
-            }
+        "caffeinate": frozenset({"-t", "-w"}),
+        "sudo": _words(
+            "-u --user -g --group -C --close-from -D --chdir -R --chroot -T --command-timeout "
+            "-h --host -p --prompt -r --role -t --type -U --other-user"
         ),
         "doas": frozenset({"-u", "-C", "-a"}),
         "chrt": frozenset({"-p"}),
-        "ionice": frozenset({"-c", "--class", "-n", "--classdata", "-p", "-P", "-u"}),
+        "ionice": _words("-c --class -n --classdata -p -P -u"),
         "taskset": frozenset({"-c", "--cpu-list"}),
-        "xargs": frozenset(
-            {
-                "-I",
-                "-L",
-                "-n",
-                "-P",
-                "-s",
-                "-d",
-                "-a",
-                "-E",
-                "--arg-file",
-                "--delimiter",
-                "--max-args",
-                "--max-lines",
-                "--max-procs",
-                "--max-chars",
-            }
+        "xargs": _words(
+            "-I -L -n -P -s -d -a -E --arg-file --delimiter --max-args --max-lines "
+            "--max-procs --max-chars"
         ),
         "command": frozenset(),
         "exec": frozenset({"-a"}),
     }
 )
 SHELL_WRAPPER_BASENAMES: Final[frozenset[str]] = frozenset(_WRAPPER_VALUE_FLAGS)
+SHELL_ENV_KEYS: Final[frozenset[str]] = frozenset({"SHELL", "COMSPEC"})
+_ENV_KV_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"^([A-Za-z_][A-Za-z0-9_]{0,127})=")
 _POSIX_SHORT_C_FLAG_RE: Final[re.Pattern[str]] = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")
 _PYTHON_BIN_RE: Final[re.Pattern[str]] = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|pypy\d*)$")
-_PYTHON_C_FLAG_RE: Final[re.Pattern[str]] = re.compile(r"^-[IOBbSsEuvqxX]*c")
 _PERL_RUBY_LUA_RE: Final[re.Pattern[str]] = re.compile(
-    r"^(?:perl\d*|ruby\d*|lua(?:\d+(?:\.\d+)*)?|osascript)$"
+    r"^(?:perl\d*|ruby\d*|lua(?:\d+(?:\.\d+)*)?)$"
 )
 _PHP_BIN_RE: Final[re.Pattern[str]] = re.compile(r"^php(?:\d+(?:\.\d+)*)?$")
-_SHORT_E_FLAG_RE: Final[re.Pattern[str]] = re.compile(r"^-[A-Za-z0-9]*[eE]$")
+_SCRIPT_EVAL_FLAG_RE: Final[re.Pattern[str]] = re.compile(r"^-[A-Za-z0-9]*[eErRxS]")
 _EXPLICIT_SHELL_EXEC_FLAGS: Final[frozenset[str]] = frozenset(
     {"--command", "-command", "-encodedcommand", "-enc", "-ec", "/c", "/k"}
 )
-_UNAMBIGUOUS_SHELL_FLAGS: Final[frozenset[str]] = frozenset(
-    {
-        "-lc",
-        "-ec",
-        "-xc",
-        "-ic",
-        "/c",
-        "/k",
-        "--command",
-        "-command",
-        "-encodedcommand",
-        "-enc",
-        "--eval",
-    }
+_PY_SAFE_BOOL_FLAGS: Final[frozenset[str]] = _words("-P -I -S -E -B -b -s -u -v -q -O -OO -d")
+_PY_BANNED_MOD_HEADS: Final[frozenset[str]] = _words(
+    "code codeop pdb bdb timeit runpy cProfile profile trace doctest idlelib pip "
+    "ensurepip webbrowser http"
 )
-SHELL_ENV_KEYS: Final[frozenset[str]] = frozenset({"SHELL", "COMSPEC"})
-_SCRIPT_FILE_SUFFIXES: Final[tuple[str, ...]] = (
-    ".py",
-    ".pyc",
-    ".js",
-    ".mjs",
-    ".cjs",
-    ".ts",
-    ".tsx",
-    ".pl",
-    ".rb",
-    ".php",
-    ".lua",
+_NODE_BANNED_FLAGS: Final[frozenset[str]] = _words(
+    "-e --eval -p --print -pe -ep -r --require --import --loader --experimental-loader "
+    "-i --interactive"
 )
+_SAFE_GIT_SUBCOMMANDS: Final[frozenset[str]] = _words(
+    "status diff log show rev-parse merge-base ls-files check-ignore commit add checkout "
+    "switch branch tag stash fetch pull push init clone rm mv reset restore clean "
+    "describe shortlog blame"
+)
+_PARAMETERIZED_SAFE_BINARIES: Final[frozenset[str]] = _words(
+    "git pytest mypy ruff tsc vitest agy pass-cli op security secret-tool echo printf "
+    "sleep true false cat ls mkdir rm cp mv chmod stat sha256sum shasum jq"
+)
+_SUBCOMMAND_REQUIRED_BINS: Final[frozenset[str]] = _words(
+    "pass-cli op security secret-tool ruff vitest"
+)
+_EMBEDDED_EXEC_FLAG_PREFIXES: Final[tuple[str, ...]] = (
+    "--to-command",
+    "--checkpoint-action",
+    "--upload-pack",
+    "--receive-pack",
+    "--exec-path",
+    "--config-env",
+    "--filter=",
+)
+_EMBEDDED_EXEC_FLAGS: Final[frozenset[str]] = frozenset(
+    {"-TT", "-ex", "-exec", "-execdir", "-ok", "-okdir"}
+)
+_CARGO_SAFE_SUBS: Final[frozenset[str]] = _words(
+    "check test build clippy fmt doc bench metadata verify-project add remove"
+)
+_GO_SAFE_SUBS: Final[frozenset[str]] = _words("test vet build list mod get fmt version env")
+
+
+@jezz_callable
+def extract_env_kv_prefix(raw_template_head: BoundedText) -> BoundedText | None:
+    """Return ``'__env_kv__=<KEY>'`` when ``raw_template_head`` starts with ``IDENT=``."""
+    match = _ENV_KV_PREFIX_RE.match(raw_template_head.strip())
+    return f"__env_kv__={match.group(1)}" if match is not None else None
 
 
 @jezz_callable
@@ -295,20 +273,16 @@ def exec_token_basename(raw_bin: BoundedText) -> BoundedText:
 
 
 def _canonical_exec_stem(raw_bin: str) -> str:
+    low_raw = raw_bin.strip().lower()
+    if low_raw == "sys.executable":
+        return "python3"
+    if low_raw == "process.execpath":
+        return "node"
     base = exec_token_basename(raw_bin)
     for ext in (".exe", ".cmd", ".bat"):
         if base.endswith(ext) and len(base) > len(ext):
             return base[: -len(ext)]
     return base
-
-
-def _is_powershell_eval_flag(flag_token: str) -> bool:
-    low = flag_token.strip().lower()
-    if low in {"/c", "--command", "-ec"}:
-        return True
-    if len(low) >= 2 and low.startswith("-") and not low.startswith("--"):
-        return "-command".startswith(low) or "-encodedcommand".startswith(low)
-    return False
 
 
 @jezz_callable
@@ -330,6 +304,33 @@ def is_shell_exec_flag(flag_token: BoundedText) -> bool:
     return _POSIX_SHORT_C_FLAG_RE.match(tok) is not None
 
 
+def _is_safe_env_assignment(opt: str) -> bool:
+    if opt.startswith("__env_kv__="):
+        key = opt.removeprefix("__env_kv__=").strip().upper()
+        return bool(key) and key not in _DANGEROUS_ENV_KEYS
+    if "=" in opt and not opt.startswith(("/", "-")):
+        key = opt.split("=", maxsplit=1)[0].strip().upper()
+        return bool(key) and key not in _DANGEROUS_ENV_KEYS
+    return False
+
+
+def _step_env_option(
+    opt: str,
+    tokens: Sequence[BoundedText | None],
+    pos: int,
+) -> tuple[int, tuple[str, ...]] | None:
+    if opt.startswith("__env_kv__=") or ("=" in opt and not opt.startswith(("/", "-"))):
+        return (1 if _is_safe_env_assignment(opt) else -1), ()
+    if opt in {"-S", "--split-string"}:
+        nxt = tokens[pos + 1] if pos + 1 < len(tokens) else None
+        return (-1, ()) if nxt is None else (2, tuple(nxt.split()[:32]))
+    if opt.startswith("-S") and len(opt) > 2:
+        return 1, tuple(opt[2:].split()[:32])
+    if opt.startswith("--split-string="):
+        return 1, tuple(opt.removeprefix("--split-string=").split()[:32])
+    return None
+
+
 def _step_wrapper_option(
     stem: str,
     val_flags: frozenset[str],
@@ -338,19 +339,56 @@ def _step_wrapper_option(
 ) -> tuple[int, bool, tuple[str, ...]]:
     opt = tokens[pos]
     if opt is None:
-        return 0, False, ()
-    if stem == "env" and "=" in opt and not opt.startswith(("/", "-")):
-        return 1, False, ()
+        return -1, False, ()
+    if stem == "env":
+        env_step = _step_env_option(opt, tokens, pos)
+        if env_step is not None:
+            return env_step[0], False, env_step[1]
     if not opt.startswith("-"):
         return 0, False, ()
+    if opt not in val_flags:
+        return 1, False, ()
+    if pos + 1 >= len(tokens) or tokens[pos + 1] is None:
+        return -1, False, ()
+    return 2, (stem == "taskset" and opt in {"-c", "--cpu-list"}), ()
+
+
+def _finalize_wrapper_pos(
+    stem: str,
+    used_cpu_list: bool,
+    tokens: Sequence[BoundedText | None],
+    pos: int,
+    split_extra: tuple[str, ...],
+) -> tuple[int, tuple[str, ...]]:
+    needs_pos = stem in {"timeout", "chrt"} or (stem == "taskset" and not used_cpu_list)
+    if not needs_pos:
+        return pos, split_extra
+    if pos >= len(tokens) or tokens[pos] is None:
+        return -1, ()
+    return pos + 1, split_extra
+
+
+def _scan_wrapper_flags(
+    stem: str,
+    val_flags: frozenset[str],
+    tokens: Sequence[BoundedText | None],
+    start_pos: int,
+) -> tuple[int, bool, tuple[str, ...]]:
+    pos = start_pos
+    used_cpu = False
     split_extra: tuple[str, ...] = ()
-    if stem == "env" and opt in {"-S", "--split-string"} and pos + 1 < len(tokens):
-        nxt_s = tokens[pos + 1]
-        split_extra = tuple(nxt_s.split()[:32]) if nxt_s is not None else ("sh", "-c")
-    if opt in val_flags:
-        is_cpu = stem == "taskset" and opt in {"-c", "--cpu-list"}
-        return 2, is_cpu, split_extra
-    return 1, False, ()
+    budget = LoopBudget(max_steps=64)
+    while pos < len(tokens) and tokens[pos] != "--":
+        budget.tick()
+        advance, is_cpu, extra = _step_wrapper_option(stem, val_flags, tokens, pos)
+        if advance <= 0:
+            return (-1 if advance < 0 else pos), used_cpu, split_extra
+        used_cpu = used_cpu or is_cpu
+        split_extra = extra or split_extra
+        pos += advance
+    if pos < len(tokens) and tokens[pos] == "--":
+        pos += 1
+    return pos, used_cpu, split_extra
 
 
 def _consume_single_wrapper(
@@ -362,23 +400,10 @@ def _consume_single_wrapper(
     val_flags = _WRAPPER_VALUE_FLAGS.get(stem)
     if val_flags is None:
         return None
-    pos = start_idx + 1
-    used_cpu_list = False
-    split_extra: tuple[str, ...] = ()
-    budget = LoopBudget(max_steps=64)
-    while pos < len(tokens):
-        budget.tick()
-        if tokens[pos] == "--":
-            pos += 1
-            break
-        advance, is_cpu, extra = _step_wrapper_option(stem, val_flags, tokens, pos)
-        if advance == 0:
-            break
-        used_cpu_list = used_cpu_list or is_cpu
-        split_extra = extra or split_extra
-        pos += advance
-    needs_pos = stem in {"timeout", "chrt"} or (stem == "taskset" and not used_cpu_list)
-    return (pos + 1 if needs_pos and pos < len(tokens) else pos), split_extra
+    pos, used_cpu, split_extra = _scan_wrapper_flags(stem, val_flags, tokens, start_idx + 1)
+    if pos < 0:
+        return -1, ()
+    return _finalize_wrapper_pos(stem, used_cpu, tokens, pos, split_extra)
 
 
 def _advance_past_wrappers(
@@ -393,123 +418,442 @@ def _advance_past_wrappers(
         if step is None:
             return idx, cur_tokens
         nxt_idx, split_extra = step
+        if nxt_idx < 0:
+            return -1, cur_tokens
         if split_extra:
             cur_tokens = (*cur_tokens[:nxt_idx], *split_extra, *cur_tokens[nxt_idx:])
         idx = nxt_idx
     return -1, cur_tokens
 
 
-def _is_c_or_e_shell_arg(low: str, idx: int, rest: Sequence[BoundedText | None]) -> bool:
-    if low not in {"-c", "-e"}:
-        return False
-    nxt = rest[idx + 1] if idx + 1 < len(rest) else None
-    return not (low == "-c" and idx + 2 < len(rest) and nxt is not None and "=" in nxt)
-
-
-def _has_unknown_bin_shell_flag(rest: Sequence[BoundedText | None]) -> bool:
-    for idx, tok in enumerate(rest):
-        if tok == "--":
-            break
+def _skip_py_interpreter_flags(rest: Sequence[BoundedText | None]) -> int:
+    pos = 0
+    budget = LoopBudget(max_steps=64)
+    while pos < len(rest):
+        budget.tick()
+        tok = rest[pos]
         if tok is None:
+            return -1
+        s = tok.strip()
+        if s in _PY_SAFE_BOOL_FLAGS:
+            pos += 1
             continue
-        low = tok.strip().lower()
-        if low in _UNAMBIGUOUS_SHELL_FLAGS or _is_c_or_e_shell_arg(low, idx, rest):
+        if s not in {"-W", "-X"}:
+            return pos
+        if pos + 1 >= len(rest) or rest[pos + 1] is None:
+            return -1
+        pos += 2
+    return -1
+
+
+def _is_unsafe_py_module_mode(mod_tok: str, tail: Sequence[BoundedText | None]) -> bool:
+    if not mod_tok or mod_tok.startswith("-") or mod_tok.split(".")[0] in _PY_BANNED_MOD_HEADS:
+        return True
+    if all(t is not None for t in tail):
+        return False
+    first_dyn = tail.index(None)
+    if "--" in tail[:first_dyn]:
+        return False
+    return mod_tok not in {"pytest", "mypy", "ruff", "unittest"} or "-c" in tail[:first_dyn]
+
+
+def _is_unsafe_python_exec(rest: Sequence[BoundedText | None]) -> bool:
+    pos = _skip_py_interpreter_flags(rest)
+    if pos < 0 or pos >= len(rest) or rest[pos] is None:
+        return True
+    mode_tok = (rest[pos] or "").strip()
+    if mode_tok == "-m":
+        mod_tok = (rest[pos + 1] or "").strip() if pos + 1 < len(rest) and rest[pos + 1] else ""
+        return _is_unsafe_py_module_mode(mod_tok, rest[pos + 2 :])
+    return mode_tok.startswith("-") or not mode_tok.endswith((".py", ".pyc"))
+
+
+def _is_bad_node_flag(s: str) -> bool:
+    return s in _NODE_BANNED_FLAGS or s.startswith(
+        ("--eval=", "--print=", "--require=", "--import=", "--loader=")
+    )
+
+
+def _is_unsafe_node_test_tail(tail: Sequence[BoundedText | None]) -> bool:
+    for tok in tail:
+        if tok == "--":
+            return False
+        if tok is not None and tok.strip().startswith("-") and _is_bad_node_flag(tok.strip()):
             return True
     return False
 
 
-def _is_node_or_bun_eval_flag(flag: str) -> bool:
-    return flag in {"-e", "--eval", "-p", "--print", "-pe", "-ep"} or flag.startswith(
-        ("--eval=", "--print=")
-    )
-
-
-def _has_pre_script_dyn(before_dd: Sequence[BoundedText | None]) -> bool:
-    prev_was_flag = False
-    for tok in before_dd:
+def _is_unsafe_node_script(rest: Sequence[BoundedText | None]) -> bool:
+    for tok in rest:
         if tok is None:
             return True
         s = tok.strip()
         if not s:
             continue
-        if s.startswith("-"):
-            prev_was_flag = True
-            continue
-        if (
-            s.endswith(_SCRIPT_FILE_SUFFIXES)
-            or "/" in s
-            or "\\" in s
-            or (not prev_was_flag and s != "eval")
-        ):
-            return False
-        prev_was_flag = False
-    return False
-
-
-def _is_runtime_inline_eval(stem: str, pre_script_dyn: bool, rest_strs: Sequence[str]) -> bool:
-    if _PYTHON_BIN_RE.fullmatch(stem) is not None:
-        return pre_script_dyn or any(_PYTHON_C_FLAG_RE.match(f) is not None for f in rest_strs)
-    if stem in {"node", "nodejs", "bun"}:
-        return pre_script_dyn or any(_is_node_or_bun_eval_flag(f) for f in rest_strs)
-    if stem == "npx":
-        return pre_script_dyn or any(
-            f in {"-c", "--call"} or f.startswith("--call=") for f in rest_strs
-        )
-    if stem == "deno":
-        return pre_script_dyn or next((f for f in rest_strs if not f.startswith("-")), "") == "eval"
-    if _PERL_RUBY_LUA_RE.fullmatch(stem) is not None:
-        return pre_script_dyn or any(_SHORT_E_FLAG_RE.fullmatch(f) is not None for f in rest_strs)
-    if _PHP_BIN_RE.fullmatch(stem) is not None:
-        return pre_script_dyn or any(f in {"-r", "--run"} for f in rest_strs)
-    return False
-
-
-def _is_interpreter_inline_eval(stem: str, rest_tokens: Sequence[BoundedText | None]) -> bool:
-    before_dd: list[BoundedText | None] = []
-    for tok in rest_tokens:
-        if tok == "--":
-            break
-        before_dd.append(tok)
-    rest_strs = [t.strip() for t in before_dd if t is not None and t.strip()]
-    if stem in {"$shell", "$comspec"} | _POWERSHELL_STEMS | _POSIX_AND_CMD_SHELL_STEMS:
-        if any(t is None for t in before_dd):
+        if not s.startswith("-"):
+            return not s.endswith((".js", ".mjs", ".cjs", ".ts", ".tsx"))
+        if _is_bad_node_flag(s):
             return True
-        if stem in _POWERSHELL_STEMS:
-            return any(_is_powershell_eval_flag(f) for f in rest_strs)
-        return any(is_shell_exec_flag(f) or _is_powershell_eval_flag(f) for f in rest_strs)
-    return _is_runtime_inline_eval(stem, _has_pre_script_dyn(before_dd), rest_strs)
+    return True
+
+
+def _is_unsafe_node_or_bun(stem: str, rest: Sequence[BoundedText | None]) -> bool:
+    if not rest or rest[0] is None:
+        return True
+    first = rest[0].strip()
+    if first == "--test" or (stem == "bun" and first == "test"):
+        return _is_unsafe_node_test_tail(rest[1:])
+    return _is_unsafe_node_script(rest)
+
+
+def _is_unsafe_deno(rest: Sequence[BoundedText | None]) -> bool:
+    if not rest or rest[0] is None:
+        return True
+    sub = rest[0].strip()
+    if sub == "test":
+        return any(t is None for t in rest[1:])
+    if sub != "run":
+        return True
+    for tok in rest[1:]:
+        if tok is None:
+            return True
+        s = tok.strip()
+        if not s.startswith("-"):
+            return not s.endswith((".ts", ".tsx", ".js", ".mjs"))
+    return True
+
+
+def _is_unsafe_script_runtime(stem: str, rest: Sequence[BoundedText | None]) -> bool:
+    if stem == "deno":
+        return _is_unsafe_deno(rest)
+    suffixes = (".php",) if _PHP_BIN_RE.fullmatch(stem) is not None else (".pl", ".rb", ".lua")
+    for tok in rest:
+        if tok is None:
+            return True
+        s = tok.strip()
+        if not s.startswith("-"):
+            return not s.endswith(suffixes)
+        if _SCRIPT_EVAL_FLAG_RE.match(s) is not None or s in {"--run", "--eval"}:
+            return True
+    return True
+
+
+def _find_uv_run_target_pos(rest: Sequence[BoundedText | None]) -> int:
+    safe_uv_flags = _words("--no-sync --offline --isolated --quiet -q --frozen --locked")
+    for idx in range(1, len(rest)):
+        tok = rest[idx]
+        if tok is None:
+            return -1
+        if tok == "--":
+            return idx + 1
+        if tok.strip() in safe_uv_flags:
+            continue
+        return -1 if tok.strip().startswith("-") else idx
+    return -1
+
+
+def _is_unsafe_uv_or_poetry(rest: Sequence[BoundedText | None], max_depth: int) -> bool:
+    if not rest or rest[0] is None:
+        return True
+    sub = rest[0].strip()
+    if sub in {"sync", "lock", "venv", "version"}:
+        return any(t is None for t in rest[1:])
+    if sub in {"add", "remove"}:
+        return any(t in {"-c", "--config-file"} for t in rest[1:] if t is not None)
+    if sub != "run":
+        return True
+    target_pos = _find_uv_run_target_pos(rest)
+    return True if target_pos < 0 else _check_shell_tokens(rest[target_pos:], max_depth - 1)
+
+
+def _is_unsafe_npx(rest: Sequence[BoundedText | None]) -> bool:
+    if not rest or any(t is None for t in rest):
+        return True
+    strs = [t.strip() for t in rest if t is not None]
+    if any(f in {"-c", "--call"} or f.startswith("--call=") for f in strs):
+        return True
+    target = next((f for f in strs if not f.startswith("-")), "")
+    return not target or _canonical_exec_stem(target) in _BANNED_EXEC_STEMS
+
+
+def _is_unsafe_npm_sub(
+    sub: str, rest: Sequence[BoundedText | None], tail_strs: Sequence[str]
+) -> bool:
+    if sub == "test":
+        return any(t is None for t in rest[1:])
+    return sub not in {"install", "ci", "add", "remove"} or any(
+        s.startswith("--script-shell") for s in tail_strs
+    )
+
+
+def _is_unsafe_pkg_manager(stem: str, rest: Sequence[BoundedText | None]) -> bool:
+    if stem in {"npx", "bunx", "pipx"}:
+        return _is_unsafe_npx(rest)
+    if not rest or rest[0] is None:
+        return True
+    sub = rest[0].strip()
+    tail_strs = [t.strip() for t in rest[1:] if t is not None]
+    if stem in {"npm", "pnpm", "yarn"}:
+        return _is_unsafe_npm_sub(sub, rest, tail_strs)
+    if stem == "cargo":
+        return sub not in _CARGO_SAFE_SUBS or any(s.startswith("--config") for s in tail_strs)
+    return sub not in _GO_SAFE_SUBS or any(s.startswith(("-exec", "-toolexec")) for s in tail_strs)
+
+
+def _dispatch_runtime_or_pkg(
+    stem: str,
+    rest: Sequence[BoundedText | None],
+    max_depth: int,
+) -> bool | None:
+    if _PYTHON_BIN_RE.fullmatch(stem) is not None:
+        return _is_unsafe_python_exec(rest)
+    if stem in {"node", "nodejs", "bun"}:
+        return _is_unsafe_node_or_bun(stem, rest)
+    if (
+        stem == "deno"
+        or _PERL_RUBY_LUA_RE.fullmatch(stem) is not None
+        or _PHP_BIN_RE.fullmatch(stem) is not None
+    ):
+        return _is_unsafe_script_runtime(stem, rest)
+    if stem in {"uv", "poetry"}:
+        return _is_unsafe_uv_or_poetry(rest, max_depth)
+    if stem in {"npx", "bunx", "pipx", "npm", "pnpm", "yarn", "cargo", "go"}:
+        return _is_unsafe_pkg_manager(stem, rest)
+    return None
+
+
+def _has_bad_git_post_flag(tail: Sequence[BoundedText | None]) -> bool:
+    bad_prefixes = ("--upload-pack", "--receive-pack", "--exec-path", "--exec=")
+    return any(
+        t is not None and (t.strip() in {"-c", "--exec-path"} or t.strip().startswith(bad_prefixes))
+        for t in tail
+    )
+
+
+def _step_git_pre_flag(s: str, rest: Sequence[BoundedText | None], pos: int) -> int:
+    if s == "-C":
+        return -1 if pos + 1 >= len(rest) else 2
+    if s in {"--no-pager", "--bare"} or s.startswith(("--git-dir=", "--work-tree=")):
+        return 1
+    return 0
+
+
+def _is_unsafe_git_exec(rest: Sequence[BoundedText | None]) -> bool:
+    pos = 0
+    budget = LoopBudget(max_steps=64)
+    while pos < len(rest):
+        budget.tick()
+        tok = rest[pos]
+        if tok is None:
+            return True
+        s = tok.strip()
+        step = _step_git_pre_flag(s, rest, pos)
+        if step < 0:
+            return True
+        if step > 0:
+            pos += step
+            continue
+        if s.startswith("-") or s not in _SAFE_GIT_SUBCOMMANDS:
+            return True
+        return _has_bad_git_post_flag(rest[pos + 1 :])
+    return True
+
+
+def _has_embedded_exec_indicator(rest: Sequence[BoundedText | None]) -> bool:
+    for tok in rest:
+        if tok is None:
+            continue
+        s = tok.strip()
+        if s in _EMBEDDED_EXEC_FLAGS or s.lower().startswith(_EMBEDDED_EXEC_FLAG_PREFIXES):
+            return True
+        if _canonical_exec_stem(s) in _BANNED_EXEC_STEMS:
+            return True
+    return False
+
+
+def _is_unsafe_general_binary(stem: str, rest: Sequence[BoundedText | None]) -> bool:
+    if stem == "git":
+        return _is_unsafe_git_exec(rest)
+    if _has_embedded_exec_indicator(rest):
+        return True
+    if all(t is not None for t in rest):
+        return any(
+            is_shell_exec_flag(t) or t.strip().lower() in {"-e", "--eval"}
+            for t in rest
+            if t is not None
+        )
+    if stem not in _PARAMETERIZED_SAFE_BINARIES:
+        return True
+    if stem in _SUBCOMMAND_REQUIRED_BINS:
+        return not rest or rest[0] is None
+    return False
 
 
 def _check_shell_tokens(tokens: Sequence[BoundedText | None], max_depth: int) -> bool:
-    if max_depth <= 0:
-        return False
+    if not tokens or max_depth <= 0:
+        return True
     idx, eff_tokens = _advance_past_wrappers(tokens)
     if idx < 0 or idx >= len(eff_tokens):
-        return False
+        return True
     target_tok = eff_tokens[idx]
-    if target_tok is None:
-        if _has_unknown_bin_shell_flag(eff_tokens[idx + 1 :]):
-            return True
-        return (
-            idx > 0
-            and idx + 1 < len(eff_tokens)
-            and _check_shell_tokens(eff_tokens[idx + 1 :], max_depth - 1)
-        )
+    if target_tok is None or not target_tok.strip():
+        return True
     stem = _canonical_exec_stem(target_tok)
-    if stem == "busybox":
-        nxt = eff_tokens[idx + 1] if idx + 1 < len(eff_tokens) else None
-        if nxt is None:
+    rest = eff_tokens[idx + 1 :]
+    if stem in {"busybox", "toybox"}:
+        return True if (not rest or rest[0] is None) else _check_shell_tokens(rest, max_depth - 1)
+    if stem in _BANNED_EXEC_STEMS:
+        return True
+    runtime_verdict = _dispatch_runtime_or_pkg(stem, rest, max_depth)
+    return _is_unsafe_general_binary(stem, rest) if runtime_verdict is None else runtime_verdict
+
+
+_STRICT_CONFIG_PRESETS: Final[frozenset[str]] = frozenset(
+    {"STRICT_FROZEN_CONFIG", "STRICT_MUTABLE_CONFIG"}
+)
+
+
+def _ast_tail_ident(expr: ast.expr) -> str:
+    if isinstance(expr, ast.Name):
+        return expr.id
+    return expr.attr if isinstance(expr, ast.Attribute) else ""
+
+
+def _extract_model_config_value(stmt: ast.stmt) -> ast.expr | None:
+    if isinstance(stmt, ast.Assign) and any(
+        isinstance(t, ast.Name) and t.id == "model_config" for t in stmt.targets
+    ):
+        return stmt.value
+    if (
+        isinstance(stmt, ast.AnnAssign)
+        and isinstance(stmt.target, ast.Name)
+        and stmt.target.id == "model_config"
+    ):
+        return stmt.value
+    return None
+
+
+def _keywords_satisfy_strict_schema(keywords: Sequence[ast.keyword]) -> bool:
+    kw_map = {
+        kw.arg: kw.value.value
+        for kw in keywords
+        if kw.arg is not None and isinstance(kw.value, ast.Constant)
+    }
+    return (
+        kw_map.get("extra") == "forbid"
+        and kw_map.get("strict") is True
+        and kw_map.get("allow_inf_nan") is False
+    )
+
+
+@jezz_callable
+def model_is_strictly_closed(
+    cls_node: Annotated[ast.ClassDef, InstanceGuard(ast.ClassDef)],
+) -> bool:
+    """Return True iff ``cls_node`` sets strict closed Pydantic ``model_config``."""
+    if _keywords_satisfy_strict_schema(cls_node.keywords):
+        return True
+    for stmt in cls_node.body:
+        val = _extract_model_config_value(stmt)
+        if val is None:
+            continue
+        if _ast_tail_ident(val) in _STRICT_CONFIG_PRESETS:
             return True
-        stem = _canonical_exec_stem(nxt)
-        idx += 1
-    return _is_interpreter_inline_eval(stem, eff_tokens[idx + 1 :])
+        if isinstance(val, ast.Call) and _keywords_satisfy_strict_schema(val.keywords):
+            return True
+    return False
+
+
+def _untyped_bag_bounded(expr: ast.expr, remaining_depth: int) -> bool:
+    if remaining_depth <= 0:
+        return False
+    if isinstance(expr, ast.Name) and expr.id in {"dict", "Mapping"}:
+        return True
+    if not isinstance(expr, ast.Subscript):
+        return False
+    root = _ast_tail_ident(expr.value)
+    if root == "Annotated" and isinstance(expr.slice, ast.Tuple) and expr.slice.elts:
+        return _untyped_bag_bounded(expr.slice.elts[0], remaining_depth - 1)
+    if root not in {"dict", "Mapping"}:
+        return False
+    if isinstance(expr.slice, ast.Tuple) and len(expr.slice.elts) == 2:
+        val_type = expr.slice.elts[1]
+        return isinstance(val_type, ast.Name) and val_type.id in {"object", "Any"}
+    return False
+
+
+@jezz_callable
+def is_untyped_object_bag(
+    expr: Annotated[ast.expr, InstanceGuard(ast.expr)],
+) -> bool:
+    """Return True iff ``expr`` is bare dict/Mapping or dict[str, object]/Mapping[str, object]."""
+    return _untyped_bag_bounded(expr, 16)
+
+
+@jezz_callable
+def is_dynamic_sql_query(
+    expr: Annotated[ast.expr, InstanceGuard(ast.expr)],
+) -> bool:
+    """Return True iff ``expr`` builds SQL via string interpolation, ``+``/``%``, or ``.format``."""
+    if isinstance(expr, ast.JoinedStr):
+        return True
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add | ast.Mod):
+        return True
+    return (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Attribute)
+        and expr.func.attr == "format"
+    )
+
+
+@jezz_callable
+def collect_sql_vars(
+    pairs: Annotated[Sequence[tuple[str, ast.expr]], Field(max_length=500_000)],
+) -> frozenset[str]:
+    """Propagate local identifiers assigned dynamically interpolated SQL query strings."""
+    sql_vars: set[str] = set()
+    for _ in range(4):
+        for lhs, rhs in pairs:
+            if is_dynamic_sql_query(rhs) or (isinstance(rhs, ast.Name) and rhs.id in sql_vars):
+                sql_vars.add(lhs)
+    return frozenset(sql_vars)
+
+
+@jezz_callable
+def extract_assign_pair(
+    stmt: Annotated[ast.AST, InstanceGuard(ast.AST)],
+) -> tuple[str, ast.expr | None]:
+    """Return ``(lhs_name, rhs_expr)`` for single-target ``Assign`` or ``AnnAssign`` AST nodes."""
+    if (
+        isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(stmt.targets[0], ast.Name)
+    ):
+        return stmt.targets[0].id, stmt.value
+    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+        return stmt.target.id, stmt.value
+    return "", None
+
+
+@jezz_callable
+def unshadowed_top_nodes(
+    top_nodes: Annotated[Sequence[ast.AST], Field(max_length=2_000_000)],
+    fn_nodes: Annotated[Sequence[ast.AST], Field(max_length=2_000_000)],
+) -> list[ast.AST]:
+    """Filter module-scope AST nodes excluding identifiers locally rebound inside ``fn_nodes``."""
+    local_stores = {
+        n.id for n in fn_nodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store | ast.Del)
+    }
+    return [
+        n for n in top_nodes if not ((lhs := extract_assign_pair(n)[0]) and lhs in local_stores)
+    ]
 
 
 @jezz_callable
 def has_shell_exec_vector(
     tokens: Annotated[Sequence[BoundedText | None], Field(max_length=512)],
 ) -> bool:
-    """Return True iff ``tokens`` invokes a shell or runtime inline-eval flag."""
+    """Return True iff ``tokens`` is unresolved or invokes a shell/eval/untrusted binary."""
     return _check_shell_tokens(tokens, max_depth=8)
 
 
@@ -518,10 +862,17 @@ __all__ = [
     "SHELL_ENV_KEYS",
     "SHELL_WRAPPER_BASENAMES",
     "ModuleRefStr",
+    "collect_sql_vars",
     "exec_token_basename",
+    "extract_assign_pair",
+    "extract_env_kv_prefix",
     "find_tarjan_cycles",
     "has_shell_exec_vector",
+    "is_dynamic_sql_query",
     "is_shell_exec_flag",
+    "is_untyped_object_bag",
     "match_known_module",
+    "model_is_strictly_closed",
     "resolve_polyglot_import_target",
+    "unshadowed_top_nodes",
 ]

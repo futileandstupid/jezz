@@ -13,6 +13,7 @@ from pydantic import Field
 from jezz.codes.ast_utils import RawDiscrepancy, SourceSpan
 from jezz.codes.polyglot_cst import (
     RS_USE_ALIAS_RULES,
+    extract_env_kv_prefix,
     has_shell_exec_vector,
     is_sensitive_identifier,
     iter_cst_nodes,
@@ -28,51 +29,32 @@ RS_SCOPE_BOUNDARIES: Final[frozenset[str]] = frozenset(
     {"function_item", "closure_expression", "struct_item", "impl_item", "trait_item", "mod_item"}
 )
 
+
+def _words(spec: str) -> frozenset[str]:
+    return frozenset(spec.split())
+
+
 _RS_SUPPRESSION_RE: Final[str] = r"#!?\[\s*allow\s*\("
-_RS_COMMAND_CTORS: Final[frozenset[str]] = frozenset(
-    {
-        "Command::new",
-        "process::Command::new",
-        "std::process::Command::new",
-        "tokio::process::Command::new",
-    }
+_RS_COMMAND_CTORS: Final[frozenset[str]] = _words(
+    "Command::new process::Command::new std::process::Command::new "
+    "tokio::process::Command::new async_process::Command::new"
 )
-_RS_ENV_CALLS: Final[frozenset[str]] = frozenset(
-    {
-        "std::env::var",
-        "env::var",
-        "std::env::var_os",
-        "env::var_os",
-    }
+_RS_BANNED_FFI_CALLS: Final[frozenset[str]] = _words(
+    "std::mem::transmute mem::transmute libloading::Library::new "
+    "libc::system libc::popen libc::execv libc::execve libc::execvp"
 )
-_RS_STR_CONV_METHODS: Final[frozenset[str]] = frozenset(
-    {"to_string", "to_owned", "into", "as_str", "as_os_str"}
+_RS_ENV_CALLS: Final[frozenset[str]] = _words("std::env::var env::var std::env::var_os env::var_os")
+_RS_STR_CONV_METHODS: Final[frozenset[str]] = _words("to_string to_owned into as_str as_os_str")
+_RS_STR_CONV_CTORS: Final[frozenset[str]] = _words(
+    "String::from OsString::from OsStr::new std::ffi::OsString::from std::ffi::OsStr::new"
 )
-_RS_STR_CONV_CTORS: Final[frozenset[str]] = frozenset(
-    {
-        "String::from",
-        "OsString::from",
-        "OsStr::new",
-        "std::ffi::OsString::from",
-        "std::ffi::OsStr::new",
-    }
+_RS_UNBOUNDED_FS_CALLS: Final[frozenset[str]] = _words(
+    "std::fs::read_to_string fs::read_to_string std::fs::read fs::read"
 )
-_RS_UNBOUNDED_FS_CALLS: Final[frozenset[str]] = frozenset(
-    {"std::fs::read_to_string", "fs::read_to_string", "std::fs::read", "fs::read"}
-)
-RS_RAW_PATH_SINKS: Final[frozenset[str]] = frozenset(
-    {
-        "std::fs::read_to_string",
-        "fs::read_to_string",
-        "std::fs::read",
-        "fs::read",
-        "std::fs::remove_file",
-        "fs::remove_file",
-        "std::fs::remove_dir_all",
-        "fs::remove_dir_all",
-        "File::open",
-        "std::fs::File::open",
-    }
+RS_RAW_PATH_SINKS: Final[frozenset[str]] = _words(
+    "std::fs::read_to_string fs::read_to_string std::fs::read fs::read "
+    "std::fs::remove_file fs::remove_file std::fs::remove_dir_all fs::remove_dir_all "
+    "File::open std::fs::File::open"
 )
 _RS_UNANCHORED_PATH_CTORS: Final[frozenset[str]] = frozenset(
     {"Path::new", "std::path::Path::new", "PathBuf::from", "std::path::PathBuf::from"}
@@ -200,6 +182,19 @@ def _resolve_rs_str_node(
     basic = _resolve_rs_basic_str(node, str_consts)
     if basic is not None:
         return basic
+    target = _unwrap_rs_ref_or_conv(node)
+    if target.type == "macro_invocation":
+        m_n = target.child_by_field_name("macro")
+        if m_n is not None and node_text(m_n).strip() == "format":
+            lits = [
+                c
+                for c in iter_cst_nodes(target)
+                if c.type in {"string_literal", "raw_string_literal"}
+            ]
+            if lits:
+                kv = extract_env_kv_prefix(unquote_cst_string(node_text(lits[0])))
+                if kv is not None:
+                    return kv
     return "$shell" if _is_rs_env_shell_expr(node, aliases, str_consts) else None
 
 
@@ -252,6 +247,16 @@ def _eval_rs_seq_expr(
     return None
 
 
+def _insert_rs_vec_item(
+    cur: list[str | None], idx_node: ts.Node, val: str | None
+) -> list[str | None]:
+    raw_i = node_text(idx_node).strip()
+    if idx_node.type == "integer_literal" and raw_i.isdigit():
+        pos = min(len(cur), int(raw_i))
+        return [*cur[:pos], val, *cur[pos:]][:64]
+    return [None, *cur][:64]
+
+
 def _apply_rs_vec_mut_call(
     call_node: ts.Node,
     aliases: Mapping[str, str],
@@ -275,9 +280,9 @@ def _apply_rs_vec_mut_call(
         ]
         return
     if method == "insert" and len(named) >= 2:
-        vec_lists[ident] = [*vec_lists[ident], _resolve_rs_str_node(named[1], aliases, str_consts)][
-            :64
-        ]
+        vec_lists[ident] = _insert_rs_vec_item(
+            vec_lists[ident], named[0], _resolve_rs_str_node(named[1], aliases, str_consts)
+        )
         return
     if method in {"extend", "extend_from_slice"}:
         sub = _eval_rs_seq_expr(named[0], aliases, str_consts, vec_lists)
@@ -369,9 +374,18 @@ def _collect_rs_exec_env(root: ts.Node) -> _RsExecEnv:
     rebinds: list[tuple[str, str]] = []
     val_nodes: list[tuple[str, ts.Node]] = []
     cst_nodes = tuple(iter_cst_nodes(root))
+    reassigned = {
+        node_text(left).strip()
+        for node in cst_nodes
+        if node.type == "assignment_expression"
+        and (left := node.child_by_field_name("left")) is not None
+        and left.type == "identifier"
+    }
     for node in cst_nodes:
         _step_rs_pass1_node(node, aliases, rebinds, val_nodes)
     _propagate_rs_rebinds(rebinds, val_nodes, aliases, str_consts)
+    for k in reassigned:
+        str_consts.pop(k, None)
 
     vec_lists: dict[str, list[str | None]] = {}
     for node in cst_nodes:
@@ -770,13 +784,13 @@ def _check_rs_call_injection(
     env: _RsExecEnv,
 ) -> list[RawDiscrepancy]:
     out: list[RawDiscrepancy] = []
-    if callee in {"std::mem::transmute", "mem::transmute"}:
+    if callee.lstrip(":") in _RS_BANNED_FFI_CALLS:
         out.append(
             RawDiscrepancy(
                 code_id="JBC-SEC-001",
                 location=span,
-                message="Prohibited 'mem::transmute' reinterprets raw bits unsafely.",
-                remediation="Use safe TryFrom/From conversions or checked byte parsers.",
+                message=f"Prohibited FFI or unsafe bit cast '{callee}()' violates JBC-SEC-001.",
+                remediation="Use safe TryFrom/From conversions or statically verified Rust APIs.",
             )
         )
     if callee.endswith((".execute", ".query")) and _rs_arg_is_formatted_sql_alias(call, args_txt):

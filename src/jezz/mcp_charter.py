@@ -91,11 +91,6 @@ type CandidateNamesTuple = Annotated[
     WIRE_TUPLE_VALIDATOR,
     Field(max_length=64),
 ]
-type CommandArgTuple = Annotated[
-    tuple[IdentifierStr, ...],
-    WIRE_TUPLE_VALIDATOR,
-    Field(min_length=1, max_length=64),
-]
 
 
 def _restore_json_text(raw_value: object) -> object:
@@ -436,12 +431,9 @@ def _default_ecosystem_test_cmd(existing_tests: Sequence[str]) -> tuple[str, ...
 def _run_permit_test_command(
     resolved_root: Path,
     existing_tests: Sequence[str],
-    runner_cmd: Sequence[str] | None,
     timeout_sec: int,
 ) -> subprocess.CompletedProcess[str]:
-    cmd = (
-        tuple(runner_cmd) if runner_cmd is not None else _default_ecosystem_test_cmd(existing_tests)
-    )
+    cmd = _default_ecosystem_test_cmd(existing_tests)
     run_env = dict(os.environ)
     src_dir = ContainedPath.from_parts(resolved_root, "src").resolved_path
     if src_dir.is_dir():
@@ -493,15 +485,14 @@ def verify_permit_red_baseline(
     repo_root: Path,
     *,
     timeout_sec: Annotated[int, Field(ge=1, le=600)] = 120,
-    runner_cmd: CommandArgTuple | None = None,
 ) -> ActiveWorkPermit:
     """Run ``permit.test_files`` on unmodified ``impl_files`` to unlock ``SYNTHESIZE_GREEN``."""
     resolved = repo_root.resolve()
     permit = _require_valid_active_permit(resolved)
     _ensure_impl_files_unmodified(resolved, permit)
     existing_tests = _verify_test_files_exist_and_parse(resolved, permit.test_files)
-    is_default_py = runner_cmd is None and all(p.endswith(".py") for p in existing_tests)
-    proc = _run_permit_test_command(resolved, existing_tests, runner_cmd, timeout_sec)
+    is_default_py = all(p.endswith(".py") for p in existing_tests)
+    proc = _run_permit_test_command(resolved, existing_tests, timeout_sec)
     _validate_red_failure_exit(permit.permit_id, proc, is_default_py)
 
     red_digest = _sha256_text(f"exit={proc.returncode}\n{proc.stdout}\n{proc.stderr}")
@@ -612,7 +603,6 @@ def seal_active_work_permit(
     repo_root: Path,
     *,
     timeout_sec: Annotated[int, Field(ge=1, le=600)] = 120,
-    runner_cmd: CommandArgTuple | None = None,
     permit_path: Path | None = None,
 ) -> PermitSealReceipt:
     """Verify GREEN tests, clean JBC differential occupancy, and Z3 contracts to seal permit."""
@@ -628,7 +618,7 @@ def seal_active_work_permit(
     green_digest = _sha256_text("no_test_files")
     if permit.test_files:
         existing_tests = _verify_test_files_exist_and_parse(resolved, permit.test_files)
-        proc = _run_permit_test_command(resolved, existing_tests, runner_cmd, timeout_sec)
+        proc = _run_permit_test_command(resolved, existing_tests, timeout_sec)
         if proc.returncode != 0:
             snippet = (proc.stdout + "\n" + proc.stderr).strip()[:600]
             msg = f"Cannot seal permit '{permit.permit_id}': tests failed ({snippet})."

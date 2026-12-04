@@ -20,12 +20,14 @@ from jezz.codes.ast_utils import (
 )
 from jezz.codes.permits import SealDigestStr
 from jezz.codes.polyglot_ir import (
+    ExternalAttrMutations,
     InspectedUnit,
     SharedContractSpec,
     SupportedLanguage,
     build_workspace_shared_contracts,
     class_has_self_mutator,
     classify_py_decorators,
+    collect_external_attr_mutations,
     collect_unit_shared_contracts,
     extract_init_self_assigns,
 )
@@ -94,56 +96,21 @@ from jezz.guards import (
     jezz_callable,
 )
 
-_DBC_ROOT_MARKERS: Final[frozenset[str]] = frozenset(
-    {"DBC", "icontract.DBC", "DBCMeta", "icontract.DBCMeta"}
-)
-_KNOWN_NON_DBC_BASES: Final[frozenset[str]] = frozenset(
-    {
-        "object",
-        "builtins.object",
-        "BaseModel",
-        "pydantic.BaseModel",
-        "Enum",
-        "enum.Enum",
-        "StrEnum",
-        "enum.StrEnum",
-        "IntEnum",
-        "enum.IntEnum",
-        "Flag",
-        "enum.Flag",
-        "IntFlag",
-        "enum.IntFlag",
-        "Protocol",
-        "typing.Protocol",
-        "typing_extensions.Protocol",
-        "ABC",
-        "abc.ABC",
-        "Generic",
-        "typing.Generic",
-        "Exception",
-        "BaseException",
-        "RuntimeError",
-        "ValueError",
-        "TypeError",
-        "LookupError",
-        "KeyError",
-        "IndexError",
-        "OSError",
-        "ArithmeticError",
-        "NodeVisitor",
-        "ast.NodeVisitor",
-        "NodeTransformer",
-        "ast.NodeTransformer",
-        "MetaPathFinder",
-        "importlib.abc.MetaPathFinder",
-        "Model",
-        "pydantic_ai.models.Model",
-        "WrapperModel",
-        "pydantic_ai.models.wrapper.WrapperModel",
-        "BaseNode",
-        "pydantic_graph.BaseNode",
-        "pydantic_graph.nodes.BaseNode",
-    }
+
+def _words(spec: str) -> frozenset[str]:
+    return frozenset(spec.split())
+
+
+_DBC_ROOT_MARKERS: Final[frozenset[str]] = _words("DBC icontract.DBC DBCMeta icontract.DBCMeta")
+_KNOWN_NON_DBC_BASES: Final[frozenset[str]] = _words(
+    "object builtins.object BaseModel pydantic.BaseModel Enum enum.Enum StrEnum enum.StrEnum "
+    "IntEnum enum.IntEnum Flag enum.Flag IntFlag enum.IntFlag Protocol typing.Protocol "
+    "typing_extensions.Protocol ABC abc.ABC Generic typing.Generic Exception BaseException "
+    "RuntimeError ValueError TypeError LookupError KeyError IndexError OSError ArithmeticError "
+    "NodeVisitor ast.NodeVisitor NodeTransformer ast.NodeTransformer MetaPathFinder "
+    "importlib.abc.MetaPathFinder Model pydantic_ai.models.Model WrapperModel "
+    "pydantic_ai.models.wrapper.WrapperModel BaseNode pydantic_graph.BaseNode "
+    "pydantic_graph.nodes.BaseNode"
 )
 
 
@@ -300,6 +267,7 @@ class _PyWorkspaceRegistry:
     mod_ctxs: Mapping[str, ModuleSmtContext]
     by_key: Mapping[str, _ClsRecord]
     by_cls_id: Mapping[int, _ResolvedHierarchy]
+    ext_muts: ExternalAttrMutations
 
 
 def _lookup_parent_record(
@@ -498,7 +466,12 @@ def _build_py_workspace_registry(py_units: Sequence[SourceUnit]) -> _PyWorkspace
         for rec in all_recs
         if (h := _resolve_cls_hierarchy(rec, by_key)) is not None
     }
-    return _PyWorkspaceRegistry(mod_ctxs=mod_ctxs, by_key=by_key, by_cls_id=by_cls_id)
+    return _PyWorkspaceRegistry(
+        mod_ctxs=mod_ctxs,
+        by_key=by_key,
+        by_cls_id=by_cls_id,
+        ext_muts=collect_external_attr_mutations(py_units),
+    )
 
 
 def _opaque_py_cls_ob(unit: SourceUnit, cls_node: ast.ClassDef, reason: str) -> ContractObligation:
@@ -544,10 +517,29 @@ def _lower_py_cls_invariants(
     return posts, opaque
 
 
+def _has_lineage_or_ext_mutator(
+    rec: _ClsRecord,
+    hier: _ResolvedHierarchy,
+    allowed_fields: frozenset[str],
+    reg: _PyWorkspaceRegistry,
+) -> bool:
+    if hier.has_unresolved_base:
+        return True
+    ext = reg.ext_muts
+    if ext.has_wildcard_reflective_mut or bool(ext.unscoped_attrs & allowed_fields):
+        return True
+    related_cls = {r.cls_node for r in hier.lineage}
+    for sub_h in reg.by_cls_id.values():
+        if any(a.cls_node is rec.cls_node for a in sub_h.lineage):
+            related_cls.update(r.cls_node for r in sub_h.lineage)
+    return any(class_has_self_mutator(c, allowed_fields) for c in related_cls)
+
+
 def _extract_invariant_cls_ob(
     rec: _ClsRecord,
     hier: _ResolvedHierarchy,
     owned_specs: Sequence[tuple[_ClsRecord, SharedContractSpec]],
+    reg: _PyWorkspaceRegistry,
 ) -> ContractObligation:
     init_owner = next((r for r in reversed(hier.lineage) if "__init__" in r.methods), None)
     init_ctx = init_owner.methods["__init__"] if init_owner is not None else None
@@ -597,10 +589,7 @@ def _extract_invariant_cls_ob(
         ),
     )
     allowed_fields = frozenset(fields)
-    has_mut = hier.has_unresolved_base or any(
-        class_has_self_mutator(r.cls_node, allowed_fields) for r in hier.lineage
-    )
-    opaque = inv_opaque or has_mut
+    opaque = inv_opaque or _has_lineage_or_ext_mutator(rec, hier, allowed_fields, reg)
     rvars = [
         SymbolicVar(name=f"result__{k}", sort=infer_smt_expr_sort(v)) for k, v in fields.items()
     ]
@@ -615,9 +604,12 @@ def _extract_invariant_cls_ob(
         postconditions=tuple(posts),
         body_stmts=(SmtReturn(value=SmtConstBool(value=True), fields=fields),),
         has_opaque_postcondition=opaque,
-        opaque_reason="Class methods mutate or escape self; invariant preservation unproved."
-        if opaque
-        else "",
+        opaque_reason=(
+            "Class fields mutated or escaped internally or externally; "
+            "invariant preservation unproved."
+            if opaque
+            else ""
+        ),
     )
 
 
@@ -847,7 +839,7 @@ def _extract_py_unit_with_registry(
             for spec in classify_py_decorators(r.cls_node.decorator_list, r.unit, shared_contracts)
         ]
         if owned_specs:
-            cls_obs.append(_extract_invariant_cls_ob(rec, hier, owned_specs))
+            cls_obs.append(_extract_invariant_cls_ob(rec, hier, owned_specs, reg))
             continue
         sc = extract_pydantic_schema_obligation(unit.file_path, cls_n, mod_ctx.type_aliases)
         if sc is not None:

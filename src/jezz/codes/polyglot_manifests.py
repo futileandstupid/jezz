@@ -13,6 +13,7 @@ import tree_sitter as ts
 from pydantic import Field, TypeAdapter, ValidationError
 
 from jezz.codes.polyglot_cst import (
+    extract_env_kv_prefix,
     iter_cst_nodes,
     node_text,
     unquote_cst_string,
@@ -161,39 +162,26 @@ _TS_TRACKED_MOD_SPECS: Final[Mapping[str, str]] = MappingProxyType(
         "node:vm": "vm",
     }
 )
+
+
+def _words(spec: str) -> frozenset[str]:
+    return frozenset(spec.split())
+
+
 _TS_GLOBAL_ROOTS: Final[frozenset[str]] = frozenset({"globalThis", "window", "global", "self"})
-TS_BANNED_EXEC_SINKS: Final[frozenset[str]] = frozenset(
-    {
-        "eval",
-        "Function",
-        "child_process.exec",
-        "child_process.execSync",
-        "exec",
-        "execSync",
-        "vm.runInContext",
-        "vm.runInNewContext",
-        "vm.runInThisContext",
-        "vm.compileFunction",
-        "runInContext",
-        "runInNewContext",
-        "runInThisContext",
-        "compileFunction",
-    }
+TS_BANNED_EXEC_SINKS: Final[frozenset[str]] = _words(
+    "eval Function AsyncFunction GeneratorFunction AsyncGeneratorFunction "
+    "child_process.exec child_process.execSync exec execSync vm.runInContext "
+    "vm.runInNewContext vm.runInThisContext vm.compileFunction runInContext "
+    "runInNewContext runInThisContext compileFunction"
 )
-TS_BANNED_NEW_CTORS: Final[frozenset[str]] = frozenset({"Function", "vm.Script", "Script"})
-TS_SHELL_OPT_SINKS: Final[frozenset[str]] = frozenset(
-    {
-        "child_process.spawn",
-        "child_process.spawnSync",
-        "child_process.execFile",
-        "child_process.execFileSync",
-        "spawn",
-        "spawnSync",
-        "execFile",
-        "execFileSync",
-        "Bun.spawn",
-        "Bun.spawnSync",
-    }
+TS_BANNED_NEW_CTORS: Final[frozenset[str]] = _words(
+    "Function AsyncFunction GeneratorFunction AsyncGeneratorFunction vm.Script Script"
+)
+TS_SHELL_OPT_SINKS: Final[frozenset[str]] = _words(
+    "child_process.spawn child_process.spawnSync child_process.execFile "
+    "child_process.execFileSync child_process.fork spawn spawnSync execFile "
+    "execFileSync fork Bun.spawn Bun.spawnSync"
 )
 TS_RAW_FS_SINKS: Final[frozenset[str]] = frozenset(
     {
@@ -240,6 +228,7 @@ class TsExecEnv:
     falsy_vars: frozenset[str] = frozenset()
     bad_timeout_vars: frozenset[str] = frozenset()
     regex_vars: frozenset[str] = frozenset()
+    safe_opt_vars: frozenset[str] = frozenset()
 
 
 @jezz_callable
@@ -736,6 +725,24 @@ def _ts_binary_op_tok(node: ts.Node) -> str:
     return ""
 
 
+def _resolve_ts_env_call_lookup(
+    node: ts.Node,
+    aliases: Mapping[str, str],
+    str_consts: Mapping[str, str],
+    remaining_depth: int,
+) -> str | None:
+    fn = _canonical_ts_raw(node.child_by_field_name("function"), aliases, str_consts)
+    args = node.child_by_field_name("arguments")
+    if fn == "Deno.execPath":
+        return "deno"
+    if fn == "Deno.env.get" and args and args.named_children:
+        key = _resolve_ts_str_raw(
+            args.named_children[0], aliases, str_consts, remaining_depth=remaining_depth - 1
+        )
+        return "$shell" if (key or "").upper() in {"SHELL", "COMSPEC"} else None
+    return None
+
+
 def _resolve_ts_env_lookup(
     node: ts.Node,
     aliases: Mapping[str, str],
@@ -745,19 +752,12 @@ def _resolve_ts_env_lookup(
     if remaining_depth <= 0:
         return None
     if node.type in {"member_expression", "subscript_expression"}:
-        return (
-            "$shell"
-            if _canonical_ts_raw(node, aliases, str_consts) in _TS_ENV_SHELL_PATHS
-            else None
-        )
+        canon = _canonical_ts_raw(node, aliases, str_consts)
+        if canon == "process.execPath":
+            return "node"
+        return "$shell" if canon in _TS_ENV_SHELL_PATHS else None
     if node.type == "call_expression":
-        fn = _canonical_ts_raw(node.child_by_field_name("function"), aliases, str_consts)
-        args = node.child_by_field_name("arguments")
-        if fn == "Deno.env.get" and args and args.named_children:
-            key = _resolve_ts_str_raw(
-                args.named_children[0], aliases, str_consts, remaining_depth=remaining_depth - 1
-            )
-            return "$shell" if (key or "").upper() in {"SHELL", "COMSPEC"} else None
+        return _resolve_ts_env_call_lookup(node, aliases, str_consts, remaining_depth)
     return None
 
 
@@ -781,6 +781,14 @@ def _resolve_ts_binary_str(
     return None
 
 
+def _resolve_ts_lit_or_template(node: ts.Node) -> str | None:
+    txt = node_text(node)
+    if "${" not in txt:
+        return unquote_cst_string(txt).strip()[:256]
+    head = unquote_cst_string(txt).split("${", maxsplit=1)[0]
+    return extract_env_kv_prefix(head)
+
+
 def _resolve_ts_str_raw(
     node: ts.Node | None,
     aliases: Mapping[str, str],
@@ -794,8 +802,8 @@ def _resolve_ts_str_raw(
         return _resolve_ts_str_raw(
             node.named_children[0], aliases, str_consts, remaining_depth=remaining_depth - 1
         )
-    if node.type in {"string", "template_string"} and "${" not in node_text(node):
-        return unquote_cst_string(node_text(node)).strip()[:256]
+    if node.type in {"string", "template_string"}:
+        return _resolve_ts_lit_or_template(node)
     if node.type == "identifier":
         return str_consts.get(node_text(node).strip())
     if node.type == "binary_expression":
@@ -893,6 +901,38 @@ def _record_ts_decl_pass1(
     rebinds.append((lhs, v_node, ""))
 
 
+def _step_ts_env_node(
+    node: ts.Node,
+    aliases: dict[str, str],
+    str_consts: dict[str, str],
+    rebinds: list[tuple[str, ts.Node, str]],
+    val_counts: dict[str, int],
+) -> None:
+    if node.type == "import_statement":
+        _record_ts_tracked_import(node, aliases)
+        return
+    if node.type == "variable_declarator":
+        n_n = node.child_by_field_name("name")
+        if n_n is not None and n_n.type == "identifier" and node.child_by_field_name("value"):
+            k = node_text(n_n).strip()
+            val_counts[k] = val_counts.get(k, 0) + 1
+        _record_ts_decl_pass1(node, str_consts, rebinds)
+        return
+    if node.type != "assignment_expression":
+        return
+    left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+    if left is None or right is None:
+        return
+    if left.type == "identifier":
+        k = node_text(left).strip()
+        val_counts[k] = val_counts.get(k, 0) + 1
+        rebinds.append((k, right, ""))
+    elif left.type == "object_pattern":
+        rebinds.extend(
+            e for c in left.named_children if (e := _pair_from_ts_pattern_child(c, right))
+        )
+
+
 @jezz_callable
 def collect_ts_alias_and_str_env(
     root: GuardedTsNode,
@@ -901,22 +941,12 @@ def collect_ts_alias_and_str_env(
     aliases: dict[str, str] = {}
     str_consts: dict[str, str] = {}
     rebinds: list[tuple[str, ts.Node, str]] = []
+    val_counts: dict[str, int] = {}
     cst_nodes = tuple(iter_cst_nodes(root))
     for node in cst_nodes:
-        if node.type == "import_statement":
-            _record_ts_tracked_import(node, aliases)
-        if node.type == "variable_declarator":
-            _record_ts_decl_pass1(node, str_consts, rebinds)
-        if node.type == "assignment_expression":
-            left = node.child_by_field_name("left")
-            right = node.child_by_field_name("right")
-            if left is not None and left.type == "identifier" and right is not None:
-                rebinds.append((node_text(left).strip(), right, ""))
-            elif left is not None and left.type == "object_pattern" and right is not None:
-                rebinds.extend(
-                    e
-                    for c in left.named_children
-                    if (e := _pair_from_ts_pattern_child(c, right)) is not None
-                )
+        _step_ts_env_node(node, aliases, str_consts, rebinds, val_counts)
     _propagate_ts_rebinds(rebinds, aliases, str_consts)
+    for k, cnt in val_counts.items():
+        if cnt > 1:
+            str_consts.pop(k, None)
     return MappingProxyType(aliases), MappingProxyType(str_consts), cst_nodes

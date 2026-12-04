@@ -22,7 +22,9 @@ from jezz.codes.ast_utils import (
     resolve_aliased_dotted_name,
 )
 from jezz.codes.cohesion import (
+    ExternalAttrMutations,
     class_has_self_mutator,
+    collect_external_attr_mutations,
     collect_mutable_module_globals,
     extract_init_self_assigns,
     is_pure_total_uf_body,
@@ -741,6 +743,7 @@ __all__ = [
     "SUPPORTED_SOURCE_EXTENSIONS",
     "TRANSPARENT_PY_DECORATORS",
     "EcosystemManifest",
+    "ExternalAttrMutations",
     "GuardedTsLanguage",
     "GuardedTsNode",
     "PolyglotCallable",
@@ -753,6 +756,7 @@ __all__ = [
     "build_workspace_shared_contracts",
     "class_has_self_mutator",
     "classify_py_decorators",
+    "collect_external_attr_mutations",
     "collect_mutable_module_globals",
     "collect_unit_shared_contracts",
     "extract_init_self_assigns",

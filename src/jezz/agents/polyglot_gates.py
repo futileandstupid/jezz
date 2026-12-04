@@ -44,7 +44,6 @@ _DEFAULT_NPM_PLACEHOLDER: Final[str] = "no test specified"
 class _SubprocessGateSpec:
     """Cohesive invocation specification for a single bounded subprocess gate."""
 
-    argv: tuple[str, ...]
     gate_kind: GateKind
     tool_name: str
     fallback_checks: int
@@ -87,6 +86,7 @@ def _failed_attestation(
 
 def _run_subprocess_gate(
     repo_root: Path,
+    argv: tuple[str, ...],
     spec: _SubprocessGateSpec,
     timeout_sec: float,
 ) -> GateAttestation:
@@ -95,7 +95,7 @@ def _run_subprocess_gate(
     t0 = time.perf_counter()
     try:
         proc = subprocess.run(
-            spec.argv,
+            argv,
             cwd=repo_root,
             env=merged_env,
             capture_output=True,
@@ -109,7 +109,7 @@ def _run_subprocess_gate(
             spec.tool_name,
             127,
             (time.perf_counter() - t0) * 1000.0,
-            f"Required binary '{spec.argv[0]}' not found on PATH.",
+            f"Required binary '{argv[0]}' not found on PATH.",
             ceil_ms,
         )
     except subprocess.TimeoutExpired:
@@ -161,19 +161,26 @@ def _has_custom_npm_test_script(repo_root: Path) -> bool:
     )
 
 
-def _resolve_local_node_bin(
+def _resolve_local_node_bin_dir(
     pkg_root: Path,
     binary_name: str,
     workspace_root: Path | None = None,
-) -> str | None:
+) -> Path | None:
     candidate = ContainedPath.from_parts(pkg_root, f"node_modules/.bin/{binary_name}")
     if candidate.resolved_path.is_file():
-        return str(candidate.resolved_path)
+        return candidate.resolved_path.parent
     if workspace_root is not None and workspace_root.resolve() != pkg_root.resolve():
         hoisted = ContainedPath.from_parts(workspace_root, f"node_modules/.bin/{binary_name}")
         if hoisted.resolved_path.is_file():
-            return str(hoisted.resolved_path)
+            return hoisted.resolved_path.parent
     return None
+
+
+def _node_bin_env(bin_dir: Path | None) -> Mapping[str, str] | None:
+    if bin_dir is None:
+        return None
+    prior = os.environ.get("PATH", "")
+    return {"PATH": f"{bin_dir}{os.pathsep}{prior}" if prior else str(bin_dir)}
 
 
 def _find_nearest_ts_pkg_root(repo_root: Path, rel_ts_path: str) -> Path:
@@ -211,20 +218,15 @@ def _group_ts_package_roots(repo_root: Path, ts_files: Sequence[str]) -> tuple[P
     return tuple(roots)
 
 
-def _resolve_tsc_binary(pkg_root: Path, workspace_root: Path | None = None) -> str | None:
-    return _resolve_local_node_bin(pkg_root, "tsc", workspace_root) or shutil.which("tsc")
-
-
 def _build_tsc_argv(
-    tsc_bin: str,
     pkg_root: Path,
     ts_files: Sequence[str],
 ) -> tuple[str, ...]:
     has_tsconfig = ContainedPath.from_parts(pkg_root, "tsconfig.json").resolved_path.is_file()
     if has_tsconfig or not ts_files:
-        return tsc_bin, "--noEmit", "--pretty", "false"
+        return "tsc", "--noEmit", "--pretty", "false"
     return (
-        tsc_bin,
+        "tsc",
         "--strict",
         "--noEmit",
         "--pretty",
@@ -247,24 +249,22 @@ def _run_ts_dynamic_suite(
     scoped_tests: Sequence[str] = (),
     workspace_root: Path | None = None,
 ) -> GateAttestation:
-    local_vitest = _resolve_local_node_bin(pkg_root, "vitest", workspace_root)
-    if local_vitest is not None:
-        vitest_argv = (local_vitest, "run", *scoped_tests)
+    vitest_dir = _resolve_local_node_bin_dir(pkg_root, "vitest", workspace_root)
+    if vitest_dir is not None:
         spec = _SubprocessGateSpec(
-            argv=vitest_argv,
             gate_kind=GateKind.DYNAMIC_SUITE,
             tool_name="vitest",
             fallback_checks=max(1, len(scoped_tests or test_files)),
+            extra_env=_node_bin_env(vitest_dir),
         )
-        return _run_subprocess_gate(pkg_root, spec, timeout_sec)
+        return _run_subprocess_gate(pkg_root, ("vitest", "run", *scoped_tests), spec, timeout_sec)
     if _has_custom_npm_test_script(pkg_root) and not scoped_tests:
         spec = _SubprocessGateSpec(
-            argv=("npm", "test", "--silent"),
             gate_kind=GateKind.DYNAMIC_SUITE,
             tool_name="npm-test",
             fallback_checks=max(1, len(test_files)),
         )
-        return _run_subprocess_gate(pkg_root, spec, timeout_sec)
+        return _run_subprocess_gate(pkg_root, ("npm", "test", "--silent"), spec, timeout_sec)
     active_tests = tuple(scoped_tests) if scoped_tests else tuple(test_files)
     if not active_tests:
         return _failed_attestation(
@@ -276,12 +276,11 @@ def _run_ts_dynamic_suite(
             timeout_sec * 1000.0,
         )
     spec = _SubprocessGateSpec(
-        argv=("node", "--test", *active_tests),
         gate_kind=GateKind.DYNAMIC_SUITE,
         tool_name="node-test",
         fallback_checks=len(active_tests),
     )
-    return _run_subprocess_gate(pkg_root, spec, timeout_sec)
+    return _run_subprocess_gate(pkg_root, ("node", "--test", *active_tests), spec, timeout_sec)
 
 
 def _run_ts_package_gates(
@@ -303,8 +302,8 @@ def _run_ts_package_gates(
         workspace_root=workspace_root,
     )
     static_targets = pkg_scoped or pkg_ts
-    tsc_bin = _resolve_tsc_binary(pkg_root, workspace_root)
-    if tsc_bin is None:
+    tsc_dir = _resolve_local_node_bin_dir(pkg_root, "tsc", workspace_root)
+    if tsc_dir is None and shutil.which("tsc") is None:
         static_att = _failed_attestation(
             GateKind.STATIC_TYPES,
             "tsc",
@@ -315,12 +314,14 @@ def _run_ts_package_gates(
         )
         return dyn_att, static_att
     static_spec = _SubprocessGateSpec(
-        argv=_build_tsc_argv(tsc_bin, pkg_root, static_targets),
         gate_kind=GateKind.STATIC_TYPES,
         tool_name="tsc",
         fallback_checks=max(1, len(static_targets or pkg_ts)),
+        extra_env=_node_bin_env(tsc_dir),
     )
-    static_att = _run_subprocess_gate(pkg_root, static_spec, timeout_sec)
+    static_att = _run_subprocess_gate(
+        pkg_root, _build_tsc_argv(pkg_root, static_targets), static_spec, timeout_sec
+    )
     return dyn_att, static_att
 
 
@@ -456,14 +457,18 @@ class CargoSubprocessGateRunner:
         pkg_flags = tuple(flag for pkg in scoped_crates for flag in ("-p", pkg))
         env = {"CARGO_TERM_COLOR": "never"}
         dyn_spec = _SubprocessGateSpec(
-            argv=("cargo", "test", "--quiet", *pkg_flags),
             gate_kind=GateKind.DYNAMIC_SUITE,
             tool_name="cargo-test",
             fallback_checks=max(1, len(rs_units)),
             extra_env=env,
         )
         dyn_att = (
-            _run_subprocess_gate(sandbox.repo_root, dyn_spec, self._timeout_sec)
+            _run_subprocess_gate(
+                sandbox.repo_root,
+                ("cargo", "test", "--quiet", *pkg_flags),
+                dyn_spec,
+                self._timeout_sec,
+            )
             if has_tests
             else _failed_attestation(
                 GateKind.DYNAMIC_SUITE,
@@ -475,13 +480,17 @@ class CargoSubprocessGateRunner:
             )
         )
         static_spec = _SubprocessGateSpec(
-            argv=("cargo", "check", "--all-targets", "--quiet", *pkg_flags),
             gate_kind=GateKind.STATIC_TYPES,
             tool_name="cargo-check",
             fallback_checks=max(1, len(rs_units)),
             extra_env=env,
         )
-        static_att = _run_subprocess_gate(sandbox.repo_root, static_spec, self._timeout_sec)
+        static_att = _run_subprocess_gate(
+            sandbox.repo_root,
+            ("cargo", "check", "--all-targets", "--quiet", *pkg_flags),
+            static_spec,
+            self._timeout_sec,
+        )
         return dyn_att, static_att
 
 
@@ -543,13 +552,17 @@ class GoSubprocessGateRunner:
             else ("./...",)
         )
         dyn_spec = _SubprocessGateSpec(
-            argv=("go", "test", "-v", *test_targets),
             gate_kind=GateKind.DYNAMIC_SUITE,
             tool_name="go-test",
             fallback_checks=max(1, len(go_tests)),
         )
         dyn_att = (
-            _run_subprocess_gate(sandbox.repo_root, dyn_spec, self._timeout_sec)
+            _run_subprocess_gate(
+                sandbox.repo_root,
+                ("go", "test", "-v", *test_targets),
+                dyn_spec,
+                self._timeout_sec,
+            )
             if go_tests
             else _failed_attestation(
                 GateKind.DYNAMIC_SUITE,
@@ -561,12 +574,16 @@ class GoSubprocessGateRunner:
             )
         )
         static_spec = _SubprocessGateSpec(
-            argv=("go", "vet", *vet_targets),
             gate_kind=GateKind.STATIC_TYPES,
             tool_name="go-vet",
             fallback_checks=max(1, len(go_units)),
         )
-        static_att = _run_subprocess_gate(sandbox.repo_root, static_spec, self._timeout_sec)
+        static_att = _run_subprocess_gate(
+            sandbox.repo_root,
+            ("go", "vet", *vet_targets),
+            static_spec,
+            self._timeout_sec,
+        )
         return dyn_att, static_att
 
 

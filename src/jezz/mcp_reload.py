@@ -1,5 +1,6 @@
 """Package-fingerprint & fresh-interpreter hot-reload supervisor for long-lived MCP daemons."""
 
+import ast
 import hashlib
 import importlib
 import os
@@ -114,7 +115,7 @@ def capture_package_sources(package_root: Path) -> Mapping[str, str]:
     for rel, _ in _iter_package_py_files(resolved):
         contained = ContainedPath.from_parts(resolved, rel)
         src = read_bounded_text(contained)
-        compile(src, rel, "exec")
+        ast.parse(src, filename=rel)
         sources[rel] = src
     return MappingProxyType(sources)
 
@@ -144,10 +145,11 @@ def _invoke_worker_process(
     request: ReloadWorkerRequest,
     timeout_sec: float,
 ) -> ReloadWorkerResponse:
-    worker_script = Path(__file__).resolve()
+    worker_dir = Path(__file__).resolve().parent
     try:
         proc = subprocess.run(
-            (sys.executable, "-P", str(worker_script)),
+            (sys.executable, "-P", "mcp_reload.py"),
+            cwd=worker_dir,
             input=request.model_dump_json(),
             capture_output=True,
             text=True,
@@ -310,8 +312,14 @@ def run_reload_worker_stdio() -> NonNegativeInt:
     req = ReloadWorkerRequest.model_validate_json(raw_in)
     sys.path.insert(0, str(Path(req.package_parent).resolve()))
     try:
-        mod = importlib.import_module(req.worker_module)
-        dispatch_fn = getattr(mod, req.worker_entrypoint)
+        if (req.worker_module, req.worker_entrypoint) != (
+            "jezz.mcp_server",
+            "dispatch_reloaded_mcp_call",
+        ):
+            msg = f"Unsupported reload target '{req.worker_module}.{req.worker_entrypoint}'."
+            raise ValueError(msg)
+        mod = importlib.import_module("jezz.mcp_server")
+        dispatch_fn = mod.dispatch_reloaded_mcp_call
     except (SyntaxError, ImportError, AttributeError, ValueError, TypeError, OSError) as exc:
         err_resp = ReloadWorkerResponse(
             status="import_failed",

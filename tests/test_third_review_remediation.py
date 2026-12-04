@@ -85,10 +85,12 @@ def test_sec_001_closes_python_shell_exec_spawn_async_and_deser_classes() -> Non
             import subprocess
             import yaml
 
-            async def run_safe(git_bin: str, doc: str) -> None:
-                subprocess.run([git_bin, "status"], timeout=5)
-                os.execv(git_bin, ["git", "status"])
-                await asyncio.create_subprocess_exec(git_bin, "status")
+            GIT_BIN = "/usr/bin/git"
+
+            async def run_safe(branch: str, doc: str) -> None:
+                subprocess.run([GIT_BIN, "status", "--", branch], timeout=5)
+                os.execv(GIT_BIN, ["git", "status"])
+                await asyncio.create_subprocess_exec(GIT_BIN, "status")
                 list(yaml.load_all(doc, Loader=yaml.SafeLoader))
             """
         ),

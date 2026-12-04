@@ -306,21 +306,35 @@ class InProcessGateRunner:
         )
 
 
-def _resolve_python_gate_invocation(
-    repo_root: Path,
-    args: tuple[str, ...],
-) -> tuple[tuple[str, ...], dict[str, str] | None]:
-    has_venv = False
+def _has_workspace_venv(repo_root: Path) -> bool:
     with contextlib.suppress(ValueError):
-        has_venv = ContainedPath.from_parts(repo_root, ".venv").resolved_path.is_dir()
+        return ContainedPath.from_parts(repo_root, ".venv").resolved_path.is_dir()
+    return False
+
+
+def _build_python_gate_env(repo_root: Path, *, has_venv: bool) -> dict[str, str]:
     if has_venv:
-        clean_env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
-        return ("uv", "run", "--no-sync", *args), clean_env
+        return {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
     src_dir = ContainedPath.from_parts(repo_root, "src").resolved_path
     py_entry = str(src_dir) if src_dir.is_dir() else str(repo_root.resolve())
     prior = os.environ.get("PYTHONPATH", "")
     merged_py = f"{py_entry}{os.pathsep}{prior}" if prior else py_entry
-    return (sys.executable, "-m", *args), {**os.environ, "PYTHONPATH": merged_py}
+    return {**os.environ, "PYTHONPATH": merged_py}
+
+
+def _build_python_gate_cmd(
+    tool_name: str,
+    extra_args: tuple[str, ...],
+    *,
+    has_venv: bool,
+) -> tuple[str, ...]:
+    if tool_name == "pytest":
+        if has_venv:
+            return ("uv", "run", "--no-sync", "pytest", "--", *extra_args)
+        return (sys.executable, "-m", "pytest", "--", *extra_args)
+    if has_venv:
+        return ("uv", "run", "--no-sync", "mypy", *extra_args)
+    return (sys.executable, "-m", "mypy", *extra_args)
 
 
 class UvSubprocessGateRunner:
@@ -341,11 +355,13 @@ class UvSubprocessGateRunner:
         repo_root: Path,
         gate_kind: GateKind,
         tool_name: str,
-        args: tuple[str, ...],
+        extra_args: tuple[str, ...],
         fallback_checks: int,
     ) -> GateAttestation:
         ceil_ms = max(60_000.0, self._timeout_sec * 1000.0)
-        cmd, gate_env = _resolve_python_gate_invocation(repo_root, args)
+        has_venv = _has_workspace_venv(repo_root)
+        cmd = _build_python_gate_cmd(tool_name, extra_args, has_venv=has_venv)
+        gate_env = _build_python_gate_env(repo_root, has_venv=has_venv)
         t0 = time.perf_counter()
         try:
             proc = subprocess.run(
@@ -412,25 +428,21 @@ class UvSubprocessGateRunner:
             )
         )
         scoped_tests = tuple(p for p in scoped_py if infer_is_test_file(p))
-        pytest_args = (
-            ("pytest", "-q", "--tb=short", "--no-header", *scoped_tests)
-            if (self._ratchet_to_scope and scoped_tests)
-            else ("pytest", "-q", "--tb=short", "--no-header")
-        )
-        mypy_args = (
-            ("mypy", "--follow-imports=silent", *scoped_py)
+        pytest_extra = scoped_tests if (self._ratchet_to_scope and scoped_tests) else ()
+        mypy_extra = (
+            ("--follow-imports=silent", "--", *scoped_py)
             if (self._ratchet_to_scope and scoped_py)
-            else ("mypy", ".")
+            else (".",)
         )
         return (
             self._run_uv_gate(
                 sandbox.repo_root,
                 GateKind.DYNAMIC_SUITE,
                 "pytest",
-                pytest_args,
+                ("-q", "--tb=short", "--no-header", *pytest_extra),
                 count,
             ),
-            self._run_uv_gate(sandbox.repo_root, GateKind.STATIC_TYPES, "mypy", mypy_args, count),
+            self._run_uv_gate(sandbox.repo_root, GateKind.STATIC_TYPES, "mypy", mypy_extra, count),
         )
 
 

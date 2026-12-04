@@ -4,11 +4,16 @@ import ast
 from collections import deque
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Annotated, Final
 
 from pydantic import BaseModel, Field
 
 from jezz.codes.ast_utils import (
+    CallableContext,
+    GuardedSourceUnit,
+    SourceUnit,
     dotted_expr_name,
     is_enum_class,
     is_node_visitor_class,
@@ -16,7 +21,11 @@ from jezz.codes.ast_utils import (
     is_pydantic_model_class,
     iter_local_scope_nodes,
 )
-from jezz.codes.complexity import compute_callable_metrics, strip_leading_docstring
+from jezz.codes.complexity import (
+    compute_callable_metrics,
+    eval_python_const_str,
+    strip_leading_docstring,
+)
 from jezz.guards import (
     STRICT_FROZEN_CONFIG,
     IdentifierStr,
@@ -664,3 +673,122 @@ def class_has_self_mutator(
         if _method_mutates_or_escapes_recv(item, allowed_fields):
             return True
     return False
+
+
+@dataclass(frozen=True)
+class ExternalAttrMutations:
+    """Summary of external attribute writes, subclass self-writes, and reflective writes."""
+
+    unscoped_attrs: frozenset[str] = frozenset()
+    cls_self_mutated_attrs: Mapping[int, frozenset[str]] = MappingProxyType({})
+    has_wildcard_reflective_mut: bool = False
+
+
+def _is_unrebound_instance_method(cctx: CallableContext) -> bool:
+    if cctx.enclosing_class is None:
+        return False
+    if _decorator_tails(cctx.node) & {"staticmethod", "classmethod"}:
+        return False
+    pos_args = [*cctx.node.args.posonlyargs, *cctx.node.args.args]
+    if not pos_args or pos_args[0].arg != "self":
+        return False
+    return not any(
+        isinstance(s, ast.Name) and s.id == "self" and not isinstance(s.ctx, ast.Load)
+        for s in cctx.local_nodes
+    )
+
+
+def _record_unit_attr_writes(
+    unit: SourceUnit,
+    unscoped: set[str],
+    cls_mut: dict[int, set[str]],
+) -> None:
+    node_to_cctx = {
+        id(n): cctx
+        for cctx in unit.callables
+        for n in cctx.local_nodes
+        if isinstance(n, ast.Attribute)
+    }
+    valid_self_cctxs = {id(c.node) for c in unit.callables if _is_unrebound_instance_method(c)}
+    for n in unit.all_nodes:
+        if not (isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load)):
+            continue
+        cctx = node_to_cctx.get(id(n))
+        if (
+            cctx is not None
+            and id(cctx.node) in valid_self_cctxs
+            and isinstance(n.value, ast.Name)
+            and n.value.id == "self"
+            and cctx.enclosing_class is not None
+        ):
+            if cctx.node.name != "__init__":
+                cls_mut.setdefault(id(cctx.enclosing_class), set()).add(n.attr)
+            continue
+        unscoped.add(n.attr)
+
+
+def _record_reflective_call(unit: SourceUnit, call: ast.Call, unscoped: set[str]) -> bool:
+    callee = unit.bindings.call_callees.get(id(call), "") or dotted_expr_name(call.func)
+    tail = callee.rsplit(".", maxsplit=1)[-1]
+    if callee in {"vars", "builtins.vars"}:
+        return True
+    if callee not in {
+        "setattr",
+        "builtins.setattr",
+        "delattr",
+        "builtins.delattr",
+    } and tail not in {"__setattr__", "__delattr__"}:
+        return False
+    has_star = any(isinstance(a, ast.Starred) for a in call.args[:2]) or any(
+        kw.arg is None for kw in call.keywords
+    )
+    attr_str = (
+        eval_python_const_str(call.args[1], unit.bindings.str_vars)
+        if (len(call.args) >= 2 and not has_star)
+        else None
+    )
+    if attr_str is None:
+        return True
+    unscoped.add(attr_str)
+    return False
+
+
+def _has_unescaped_reflective_refs(unit: SourceUnit) -> bool:
+    call_fn_ids = {id(c.func) for c in unit.calls}
+    for n in unit.all_nodes:
+        if (
+            isinstance(n, ast.Attribute)
+            and n.attr in {"__dict__", "__class__", "__setattr__", "__delattr__"}
+            and (n.attr in {"__dict__", "__class__"} or id(n) not in call_fn_ids)
+        ):
+            return True
+        if (
+            isinstance(n, ast.Name)
+            and isinstance(n.ctx, ast.Load)
+            and n.id in {"setattr", "delattr", "vars"}
+            and id(n) not in call_fn_ids
+        ):
+            return True
+    return False
+
+
+@jezz_callable
+def collect_external_attr_mutations(
+    units: Annotated[Sequence[GuardedSourceUnit], Field(max_length=100_000)],
+) -> ExternalAttrMutations:
+    """Scan non-test ``units`` for external attribute writes and reflective field mutations."""
+    unscoped: set[str] = set()
+    cls_mut: dict[int, set[str]] = {}
+    wildcard = False
+    for unit in units:
+        if unit.is_test_file:
+            continue
+        _record_unit_attr_writes(unit, unscoped, cls_mut)
+        for call in unit.calls:
+            wildcard = _record_reflective_call(unit, call, unscoped) or wildcard
+        wildcard = wildcard or _has_unescaped_reflective_refs(unit)
+    return ExternalAttrMutations(
+        unscoped_attrs=frozenset(unscoped),
+        cls_self_mutated_attrs=MappingProxyType({k: frozenset(v) for k, v in cls_mut.items()}),
+        has_wildcard_reflective_mut=wildcard,
+    )

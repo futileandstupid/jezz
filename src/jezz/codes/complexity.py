@@ -17,6 +17,7 @@ from jezz.guards import (
     IdentifierStr,
     InstanceGuard,
     LineNumber,
+    LoopBudget,
     NonNegativeInt,
     RecursionBudget,
     jezz_callable,
@@ -488,6 +489,8 @@ def _extract_list_or_tuple_elts(
         if isinstance(elt, ast.Starred):
             if isinstance(elt.value, ast.Name) and elt.value.id in seq_lists:
                 out.extend(seq_lists[elt.value.id][:64])
+            elif isinstance(elt.value, ast.Name):
+                out.append(elt)
             else:
                 out.append(ast.Name(id="__dyn__", ctx=ast.Load()))
         else:
@@ -640,6 +643,24 @@ def _apply_aug_mutation(node: ast.AugAssign, acc: _ContainerAccum) -> None:
     _invalidate_binding(name, acc)
 
 
+def _eval_const_int(expr: ast.expr) -> int | None:
+    if (
+        isinstance(expr, ast.Constant)
+        and isinstance(expr.value, int)
+        and not isinstance(expr.value, bool)
+    ):
+        return expr.value
+    if (
+        isinstance(expr, ast.UnaryOp)
+        and isinstance(expr.op, ast.USub)
+        and isinstance(expr.operand, ast.Constant)
+        and isinstance(expr.operand.value, int)
+        and not isinstance(expr.operand.value, bool)
+    ):
+        return -expr.operand.value
+    return None
+
+
 def _apply_seq_method(name: str, attr: str, call: ast.Call, acc: _ContainerAccum) -> None:
     if attr == "append" and len(call.args) == 1 and not call.keywords:
         acc.seq_lists[name] = [*acc.seq_lists[name], call.args[0]][:64]
@@ -650,7 +671,13 @@ def _apply_seq_method(name: str, attr: str, call: ast.Call, acc: _ContainerAccum
         acc.seq_lists[name] = [*acc.seq_lists[name], *extra][:64]
         return
     if attr == "insert" and len(call.args) == 2 and not call.keywords:
-        acc.seq_lists[name] = [*acc.seq_lists[name], call.args[1]][:64]
+        cur = acc.seq_lists[name]
+        idx_val = _eval_const_int(call.args[0])
+        if idx_val is None:
+            acc.seq_lists[name] = [ast.Name(id="__dyn__", ctx=ast.Load()), *cur][:64]
+            return
+        pos = max(0, len(cur) + idx_val) if idx_val < 0 else min(len(cur), idx_val)
+        acc.seq_lists[name] = [*cur[:pos], call.args[1], *cur[pos:]][:64]
         return
     if attr in {"clear", "pop", "remove", "reverse", "sort"}:
         _invalidate_binding(name, acc)
@@ -709,12 +736,10 @@ def _step_container_rebind(lhs: str, src_name: str, acc: _ContainerAccum) -> Non
         acc.seq_lists[lhs] = list(acc.seq_lists[src_name])
 
 
-@jezz_callable
-def collect_python_container_bindings(
-    nodes: Annotated[Sequence[ast.AST], Field(max_length=2_000_000)],
+def _collect_container_from_acc(
+    nodes: Sequence[ast.AST],
+    acc: _ContainerAccum,
 ) -> ContainerBindingSnapshot:
-    """Fold constant string, mutated dict, and mutated sequence bindings across ``nodes``."""
-    acc = _ContainerAccum(str_vars={}, dict_vars={}, seq_lists={}, ambiguous=set())
     _collect_str_pass(nodes, acc)
     rebinds: list[tuple[str, str]] = []
     for node in nodes:
@@ -738,67 +763,224 @@ def collect_python_container_bindings(
     )
 
 
-TRACKED_BARE_BUILTINS: Final[frozenset[str]] = frozenset(
-    {
-        "__builtins__",
-        "__import__",
-        "breakpoint",
-        "eval",
-        "exec",
-        "getattr",
-        "globals",
-        "open",
-        "print",
-        "vars",
-    }
+@jezz_callable
+def collect_python_container_bindings(
+    nodes: Annotated[Sequence[ast.AST], Field(max_length=2_000_000)],
+) -> ContainerBindingSnapshot:
+    """Fold constant string, mutated dict, and mutated sequence bindings across ``nodes``."""
+    acc = _ContainerAccum(str_vars={}, dict_vars={}, seq_lists={}, ambiguous=set())
+    return _collect_container_from_acc(nodes, acc)
+
+
+def _extract_scope_param_names(scope_root: ast.AST) -> set[str]:
+    if not isinstance(scope_root, ast.FunctionDef | ast.AsyncFunctionDef):
+        return set()
+    fn_args = scope_root.args
+    all_args = [*fn_args.posonlyargs, *fn_args.args, *fn_args.kwonlyargs]
+    names = {a.arg for a in all_args}
+    if fn_args.vararg is not None:
+        names.add(fn_args.vararg.arg)
+    if fn_args.kwarg is not None:
+        names.add(fn_args.kwarg.arg)
+    return names
+
+
+def _collect_local_shadowed_names(scope_root: ast.AST, scope_nodes: Sequence[ast.AST]) -> set[str]:
+    shadowed = _extract_scope_param_names(scope_root)
+    for node in scope_nodes:
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store | ast.Del):
+            shadowed.add(node.id)
+        if isinstance(node, ast.ExceptHandler | ast.MatchAs) and node.name:
+            shadowed.add(node.name)
+        if isinstance(node, ast.Global | ast.Nonlocal):
+            shadowed.update(node.names)
+    return shadowed
+
+
+@jezz_callable
+def iter_python_scope_nodes(
+    root: Annotated[ast.AST, InstanceGuard(ast.AST)],
+) -> tuple[ast.AST, ...]:
+    """Return AST nodes in ``root`` without descending into nested function definitions."""
+    stack: list[ast.AST] = [root]
+    out: list[ast.AST] = []
+    budget = LoopBudget(max_steps=200_000)
+    while stack:
+        budget.tick()
+        curr = stack.pop()
+        out.append(curr)
+        if curr is not root and isinstance(curr, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        stack.extend(reversed(list(ast.iter_child_nodes(curr))))
+    return tuple(out)
+
+
+@jezz_callable
+def merge_scoped_container_bindings(
+    outer: Annotated[ContainerBindingSnapshot, InstanceGuard(ContainerBindingSnapshot)],
+    scope_root: Annotated[ast.AST, InstanceGuard(ast.AST)],
+    scope_nodes: Annotated[Sequence[ast.AST], Field(max_length=2_000_000)],
+) -> ContainerBindingSnapshot:
+    """Fold ``scope_nodes`` bindings over unshadowed ``outer`` module constants."""
+    shadowed = _collect_local_shadowed_names(scope_root, scope_nodes)
+    acc = _ContainerAccum(
+        str_vars={k: v for k, v in outer.str_vars.items() if k not in shadowed},
+        dict_vars={k: dict(v) for k, v in outer.dict_vars.items() if k not in shadowed},
+        seq_lists={k: list(v) for k, v in outer.seq_vars.items() if k not in shadowed},
+        ambiguous=set(),
+    )
+    return _collect_container_from_acc(scope_nodes, acc)
+
+
+@jezz_callable
+def subst_python_seq_elt(
+    elt: Annotated[ast.expr, InstanceGuard(ast.expr)],
+    param_subst: Annotated[Mapping[str, ast.expr], InstanceGuard(Mapping)],
+) -> ast.expr:
+    """Substitute formal parameter references inside a sequence literal element."""
+    if (
+        isinstance(elt, ast.Starred)
+        and isinstance(elt.value, ast.Name)
+        and elt.value.id in param_subst
+    ):
+        return ast.Starred(value=param_subst[elt.value.id], ctx=ast.Load())
+    return param_subst[elt.id] if isinstance(elt, ast.Name) and elt.id in param_subst else elt
+
+
+@jezz_callable
+def non_self_param_names(
+    fn_node: Annotated[
+        ast.FunctionDef | ast.AsyncFunctionDef,
+        InstanceGuard((ast.FunctionDef, ast.AsyncFunctionDef)),
+    ],
+    *,
+    is_method: bool = False,
+) -> tuple[str, ...]:
+    """Return positional parameter names of ``fn_node`` excluding leading ``self``/``cls``."""
+    raw = [a.arg for a in [*fn_node.args.posonlyargs, *fn_node.args.args]]
+    return tuple(raw[1:] if (is_method and raw and raw[0] in {"self", "cls"}) else raw)
+
+
+@jezz_callable
+def matches_private_py_call(
+    call: Annotated[ast.Call, InstanceGuard(ast.Call)],
+    fn_name: IdentifierStr,
+    *,
+    is_method: bool = False,
+) -> bool:
+    """Return True iff ``call`` directly invokes private function or ``self`` method ``fn_name``."""
+    if not is_method:
+        return isinstance(call.func, ast.Name) and call.func.id == fn_name
+    return (
+        isinstance(call.func, ast.Attribute)
+        and isinstance(call.func.value, ast.Name)
+        and call.func.value.id == "self"
+        and call.func.attr == fn_name
+    )
+
+
+def _record_single_assign_target(tgt: ast.expr, counts: dict[str, int], mut: set[str]) -> None:
+    if isinstance(tgt, ast.Name):
+        counts[tgt.id] = counts.get(tgt.id, 0) + 1
+    else:
+        mut.update(sub.id for sub in ast.walk(tgt) if isinstance(sub, ast.Name))
+
+
+def _record_assign_mut_counts(
+    targets: Sequence[ast.expr], counts: dict[str, int], mut: set[str]
+) -> None:
+    for t in targets:
+        for elt in t.elts if isinstance(t, ast.Tuple | ast.List) else (t,):
+            _record_single_assign_target(elt, counts, mut)
+
+
+@jezz_callable
+def collect_python_mutated_names(
+    nodes: Annotated[Sequence[ast.AST], Field(max_length=2_000_000)],
+) -> frozenset[str]:
+    """Return local identifier names mutated or reassigned more than once in ``nodes``."""
+    counts: dict[str, int] = {}
+    mut: set[str] = set()
+    mut_types = (
+        ast.AugAssign
+        | ast.Delete
+        | ast.For
+        | ast.AsyncFor
+        | ast.NamedExpr
+        | ast.With
+        | ast.AsyncWith
+    )
+    for n in nodes:
+        if isinstance(n, mut_types):
+            mut.update(
+                sub.id
+                for sub in ast.walk(n)
+                if isinstance(sub, ast.Name) and not isinstance(sub.ctx, ast.Load)
+            )
+            continue
+        if isinstance(n, ast.MatchAs | ast.ExceptHandler) and n.name:
+            mut.add(n.name)
+            continue
+        if isinstance(n, ast.Global | ast.Nonlocal):
+            mut.update(n.names)
+            continue
+        if isinstance(n, ast.Assign):
+            _record_assign_mut_counts(n.targets, counts, mut)
+            continue
+        if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.value:
+            counts[n.target.id] = counts.get(n.target.id, 0) + 1
+    mut.update(k for k, c in counts.items() if c > 1)
+    return frozenset(mut)
+
+
+def _record_call_assign_tgt(
+    tgt: ast.expr,
+    call: ast.Call,
+    mutated: frozenset[str],
+    out: dict[str, tuple[ast.Call, int | None]],
+) -> None:
+    if isinstance(tgt, ast.Name) and tgt.id not in mutated:
+        out[tgt.id] = (call, None)
+        return
+    if isinstance(tgt, ast.Tuple):
+        for idx, elt in enumerate(tgt.elts):
+            if isinstance(elt, ast.Name) and elt.id not in mutated:
+                out[elt.id] = (call, idx)
+
+
+@jezz_callable
+def collect_python_call_assigns(
+    scope_nodes: Annotated[Sequence[ast.AST], Field(max_length=2_000_000)],
+) -> Mapping[str, tuple[ast.Call, int | None]]:
+    """Map single-assignment local identifiers to their RHS ``(ast.Call, tuple_index)``."""
+    mutated = collect_python_mutated_names(scope_nodes)
+    out: dict[str, tuple[ast.Call, int | None]] = {}
+    for node in scope_nodes:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.value, ast.Call)
+        ):
+            _record_call_assign_tgt(node.targets[0], node.value, mutated, out)
+    return MappingProxyType(out)
+
+
+def _words(spec: str) -> frozenset[str]:
+    return frozenset(spec.split())
+
+
+TRACKED_BARE_BUILTINS: Final[frozenset[str]] = _words(
+    "__builtins__ __import__ breakpoint compile delattr eval exec getattr globals "
+    "open print setattr vars"
 )
-TRACKED_MODULE_ROOTS: Final[frozenset[str]] = frozenset(
-    {
-        "_pickle",
-        "asyncio",
-        "builtins",
-        "code",
-        "contextlib",
-        "functools",
-        "httpx",
-        "icontract",
-        "importlib",
-        "io",
-        "json",
-        "marshal",
-        "operator",
-        "os",
-        "pickle",
-        "pty",
-        "pydantic",
-        "re",
-        "requests",
-        "runpy",
-        "shelve",
-        "shutil",
-        "socket",
-        "subprocess",
-        "sys",
-        "tempfile",
-        "tenacity",
-        "urllib",
-        "yaml",
-    }
+TRACKED_MODULE_ROOTS: Final[frozenset[str]] = _words(
+    "_ctypes _pickle asyncio bdb builtins cffi cloudpickle code codeop contextlib ctypes "
+    "dill doctest functools httpx icontract importlib io json jsonpickle marshal operator "
+    "os pdb pickle pty pydantic re requests runpy shelve shutil socket subprocess sys "
+    "tempfile tenacity timeit urllib yaml"
 )
-DANGEROUS_DYNAMIC_ATTR_MODULES: Final[frozenset[str]] = frozenset(
-    {
-        "os",
-        "subprocess",
-        "builtins",
-        "__builtins__",
-        "pickle",
-        "_pickle",
-        "marshal",
-        "runpy",
-        "shelve",
-        "pty",
-        "code",
-        "yaml",
-        "asyncio",
-    }
+DANGEROUS_DYNAMIC_ATTR_MODULES: Final[frozenset[str]] = _words(
+    "os subprocess builtins __builtins__ pickle _pickle marshal runpy shelve pty code "
+    "codeop ctypes _ctypes cffi timeit bdb pdb dill cloudpickle jsonpickle yaml asyncio "
+    "importlib.import_module import_module __import__ __dynamic_sys_module__"
 )

@@ -912,12 +912,17 @@ def _resolve_dict_var_callee(
     return ""
 
 
-def _resolve_call_callee(
-    call: ast.Call,
-    sym_aliases: Mapping[str, str],
-    str_vars: Mapping[str, str],
-    dict_vars: Mapping[str, Mapping[str, ast.expr]] = MappingProxyType({}),
-) -> str:
+@jezz_callable
+def resolve_call_callee(
+    call: Annotated[ast.Call, InstanceGuard(ast.Call)],
+    sym_aliases: Annotated[Mapping[str, str], InstanceGuard(Mapping)],
+    str_vars: Annotated[Mapping[str, str], InstanceGuard(Mapping)],
+    dict_vars: Annotated[
+        Mapping[str, Mapping[str, ast.expr]],
+        InstanceGuard(Mapping),
+    ] = MappingProxyType({}),
+) -> BoundedText:
+    """Resolve ``call`` callee via dict-var dispatch, ``attrgetter``, and symbol aliases."""
     d_hit = _resolve_dict_var_callee(call.func, sym_aliases, str_vars, dict_vars)
     resolved = (
         d_hit or _resolve_expr_canonical(call.func, sym_aliases, str_vars, remaining_depth=32)
@@ -945,7 +950,7 @@ def _build_unit_bindings(
     call_callees = {
         id(call): resolved
         for call in calls
-        if (resolved := _resolve_call_callee(call, sym_aliases, snap.str_vars, snap.dict_vars))
+        if (resolved := resolve_call_callee(call, sym_aliases, snap.str_vars, snap.dict_vars))
     }
     return PythonUnitBindings(
         sym_aliases=sym_aliases,

@@ -53,6 +53,38 @@
         "evaluate_pretool_hook",
         "test_redteam_pretool_64kb_truncation_tamper_and_vacuous_red"
       ]
+    },
+    {
+      "mandate_id": "MND-R5-SEC001-ALLOWLIST",
+      "title": "Whole-Class Polyglot JBC-SEC-001 Fail-Closed Subprocess Allowlist and Container Scoping",
+      "artifact_digest": "5c2294b321b0c4582ea800fb34abc83a290ea1631e747539fc57a603c20dce7a",
+      "invariants": [
+        "INV-0501 (test_r5_01_unresolved_and_dynamic_argv_fails_closed_across_four_languages): Every non-test subprocess or exec call across Python, TypeScript, Go, and Rust fails closed under JBC-SEC-001 whenever argv or argv[0] cannot be statically resolved to a non-shell executable.",
+        "INV-0502 (test_r5_02_wrappers_privilege_switchers_and_unnamed_gtfobins_fail_closed): Wrapper, privilege-switcher, text-processor, and runtime invocations fail closed on unresolved pre-target flags, inline-eval modes, su/awk/sed/expect/osascript stems, and non-allowlisted parameterized binaries.",
+        "INV-0503 (test_r5_03_python_list_insert_and_per_callable_lexical_scoping): Python container binding resolution models list.insert at its exact constant index and scopes local bindings per callable so cross-function variable reuse never masks hazards or poisons safe siblings.",
+        "INV-0504 (test_r5_04_ffi_timeit_compile_and_dynamic_module_families_fail_closed): Dynamic execution, FFI, and code-compilation families (ctypes, cffi, timeit, compile, codeop, dynamic import_module attribute calls, TS vm/dynamic import, Go plugin/syscall, Rust libloading/libc) trigger JBC-SEC-001."
+      ],
+      "contract_symbols": [
+        "has_shell_exec_vector",
+        "collect_python_container_bindings",
+        "check_sec_001",
+        "scan_typescript_cst_hazards",
+        "scan_go_cst_hazards",
+        "scan_rust_cst_hazards"
+      ]
+    },
+    {
+      "mandate_id": "MND-R5-SMT-EXTERNAL-INV",
+      "title": "Close External Attribute and Reflective Mutation Gap on icontract Invariant Classes",
+      "artifact_digest": "55d4c93d5d700ae9fa8a8cac46ba3b8b9a9806315f5bf8ced0ca8002e5057114",
+      "invariants": [
+        "INV-0505 (test_r5_05_external_field_and_reflective_mutations_downgrade_invariant_proof): Any external attribute assignment, augmented assignment, deletion, setattr/delattr, object.__setattr__, __dict__, vars(), or subclass mutator targeting an @icontract.invariant class field downgrades the class obligation from PROVED_DEDUCTIVE to UNPROVED_OPAQUE while preserving PROVED_DEDUCTIVE on unmutated invariant classes."
+      ],
+      "contract_symbols": [
+        "collect_external_attr_mutations",
+        "extract_workspace_obligations",
+        "prove_workspace_contracts"
+      ]
     }
   ],
   "architectural_notes": [],

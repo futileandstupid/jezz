@@ -140,10 +140,15 @@ def _write_ws_file(ws_root: Path, rel_path: str, content: str) -> ContainedPath:
     return target
 
 
-def _isolated_uv_env(seed: int = 0) -> dict[str, str]:
+def _isolated_uv_env(seed: int = 0, ws_dir: Path | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
     if seed > 0:
         env["JEZZ_BENCHMARK_SEED"] = str(seed)
+    if ws_dir is not None:
+        local_bin = ContainedPath.from_parts(ws_dir, "node_modules/.bin").resolved_path
+        if local_bin.is_dir():
+            prior = env.get("PATH", "")
+            env["PATH"] = f"{local_bin}{os.pathsep}{prior}" if prior else str(local_bin)
     return env
 
 
@@ -408,19 +413,6 @@ def _go_src_clean(static_rc: int, static_out: str) -> bool:
     return bool(go_lines) and all("_test.go:" in ln for ln in go_lines)
 
 
-def _resolve_ts_static_check(
-    resolved_ws: Path,
-    run_cmd: Callable[[Path, tuple[str, ...]], tuple[int, str]],
-) -> tuple[int, str]:
-    local_tsc = ContainedPath.from_parts(resolved_ws, "node_modules/.bin/tsc")
-    tsc_bin = (
-        str(local_tsc.resolved_path) if local_tsc.resolved_path.is_file() else shutil.which("tsc")
-    )
-    if tsc_bin is None:
-        return 127, "Required TypeScript compiler 'tsc' not found on PATH or node_modules/.bin."
-    return run_cmd(resolved_ws, (tsc_bin, "--noEmit", "--pretty", "false"))
-
-
 class UvWorkspaceVerifier:
     """Subprocess workspace verifier running isolated ecosystem typechecks, tests, and oracles."""
 
@@ -434,7 +426,7 @@ class UvWorkspaceVerifier:
     def _run_cmd(
         self, ws_dir: Path, argv: tuple[str, ...], *, seed: int = 0, extra_py_path: str = ""
     ) -> tuple[int, str]:
-        env = _isolated_uv_env(seed)
+        env = _isolated_uv_env(seed, ws_dir)
         if extra_py_path:
             env["PYTHONPATH"] = extra_py_path
         try:
@@ -495,7 +487,7 @@ class UvWorkspaceVerifier:
     def _verify_typescript_ws(
         self, resolved_ws: Path, task: BenchmarkTaskSpec
     ) -> OracleSuiteVerdict:
-        static_rc, static_out = _resolve_ts_static_check(resolved_ws, self._run_cmd)
+        static_rc, static_out = self._run_cmd(resolved_ws, ("tsc", "--noEmit", "--pretty", "false"))
         tests_dir = ContainedPath.from_parts(resolved_ws, "tests").resolved_path
         test_files = (
             tuple(p.relative_to(resolved_ws).as_posix() for p in sorted(tests_dir.rglob("*.ts")))

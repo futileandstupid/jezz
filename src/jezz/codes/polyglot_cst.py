@@ -24,6 +24,9 @@ from jezz.codes.dep_graph import (
     exec_token_basename as exec_token_basename,
 )
 from jezz.codes.dep_graph import (
+    extract_env_kv_prefix as extract_env_kv_prefix,
+)
+from jezz.codes.dep_graph import (
     has_shell_exec_vector as has_shell_exec_vector,
 )
 from jezz.codes.dep_graph import (
@@ -722,6 +725,7 @@ GO_TRACKED_PKGS: Final[Mapping[str, str]] = MappingProxyType(
         "path/filepath": "filepath",
         "fmt": "fmt",
         "context": "context",
+        "plugin": "plugin",
     }
 )
 GO_DOT_IMPORT_EXPORTS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
@@ -740,12 +744,22 @@ GO_DOT_IMPORT_EXPORTS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
             "LookupEnv",
             "StartProcess",
         ),
-        "syscall": ("Exec", "ForkExec", "StartProcess", "Getenv"),
+        "syscall": (
+            "Exec",
+            "ForkExec",
+            "StartProcess",
+            "Getenv",
+            "Syscall",
+            "Syscall6",
+            "RawSyscall",
+            "RawSyscall6",
+        ),
         "unix": ("Exec",),
         "sql": ("Open",),
         "io": ("ReadAll",),
         "json": ("NewDecoder", "Unmarshal"),
         "context": ("Background", "TODO"),
+        "plugin": ("Open",),
     }
 )
 GO_RAW_FS_CALLS: Final[frozenset[str]] = frozenset(

@@ -14,6 +14,7 @@ from jezz.codes.polyglot_cst import (
     GO_EXEC_ARGV_CALLS,
     GO_TRACKED_PKGS,
     check_go_test_tautology_if,
+    extract_env_kv_prefix,
     has_shell_exec_vector,
     is_sensitive_identifier,
     iter_cst_nodes,
@@ -22,9 +23,7 @@ from jezz.codes.polyglot_cst import (
     node_text,
     unquote_cst_string,
 )
-from jezz.codes.polyglot_cst import (
-    GO_RAW_FS_CALLS as GO_RAW_FS_CALLS,
-)
+from jezz.codes.polyglot_cst import GO_RAW_FS_CALLS as GO_RAW_FS_CALLS
 from jezz.codes.polyglot_ir import GuardedTsNode
 from jezz.guards import IdentifierStr, LoopBudget, jezz_callable
 
@@ -111,6 +110,11 @@ def _resolve_go_env_call(
         return None
     callee = _resolve_go_alias_str(_go_callee_name(call_node), aliases)
     args = call_node.child_by_field_name("arguments")
+    if callee == "fmt.Sprintf" and args and args.named_children:
+        fmt_str = _resolve_go_str_arg(
+            args.named_children[0], aliases, str_consts, remaining_depth=remaining_depth - 1
+        )
+        return extract_env_kv_prefix(fmt_str) if fmt_str is not None else None
     if callee not in _GO_ENV_GETTERS or args is None or not args.named_children:
         return None
     key = _resolve_go_str_arg(
@@ -393,9 +397,16 @@ def _collect_go_exec_env(root: ts.Node) -> _GoExecEnv:
     expr_assigns: list[tuple[str, ts.Node]] = []
     rebinds: list[tuple[str, str]] = []
     cst_nodes = tuple(iter_cst_nodes(root))
+    reassigned = {
+        pair[0]
+        for node in cst_nodes
+        if node.type == "assignment_statement" and (pair := _extract_go_assign_lhs_rhs(node))
+    }
     for node in cst_nodes:
         _step_go_pass1_node(node, aliases, str_consts, expr_assigns, rebinds)
     _propagate_go_rebinds(rebinds, expr_assigns, aliases, str_consts)
+    for k in reassigned:
+        str_consts.pop(k, None)
     slice_lists: dict[str, list[str | None]] = {}
     acc = _GoCmdAcc(cmd_paths={}, unbounded_ctxs=set(), raw_cmds=set())
     for node in cst_nodes:
@@ -604,39 +615,38 @@ def _is_go_unbounded_proc_call(call: ts.Node, callee: str, args_txt: str, env: _
     return False
 
 
+def _go_words(spec: str) -> frozenset[str]:
+    return frozenset(spec.split())
+
+
+_GO_HTTP_DEFAULT_CALLS: Final[frozenset[str]] = _go_words(
+    "http.Get http.Post http.Head http.PostForm http.DefaultClient.Get "
+    "http.DefaultClient.Post http.DefaultClient.Head http.DefaultClient.PostForm"
+)
+
+
 def _check_go_resource_call(
     span: SourceSpan, call: ts.Node, callee: str, args_txt: str, is_test: bool, env: _GoExecEnv
 ) -> list[RawDiscrepancy]:
     out: list[RawDiscrepancy] = []
-    if callee in frozenset(
-        [
-            "http.Get",
-            "http.Post",
-            "http.Head",
-            "http.PostForm",
-            "http.DefaultClient.Get",
-            "http.DefaultClient.Post",
-            "http.DefaultClient.Head",
-            "http.DefaultClient.PostForm",
-        ]
-    ):
+    if callee in _GO_HTTP_DEFAULT_CALLS:
+        rem = "Use '&http.Client{Timeout: ...}' and NewRequestWithContext."
         out.append(
             _go_disc(
-                "JBC-FLT-003",
-                span,
-                f"'{callee}()' uses http.DefaultClient with zero timeout.",
-                "Use '&http.Client{Timeout: ...}' and NewRequestWithContext.",
+                "JBC-FLT-003", span, f"'{callee}()' uses http.DefaultClient with zero timeout.", rem
             )
         )
     if not is_test and _is_go_unbounded_proc_call(call, callee, args_txt, env):
+        rem = "Pass a context.WithTimeout / context.WithDeadline to CommandContext."
         out.append(
             _go_disc(
                 "JBC-FLT-003",
                 span,
                 f"Subprocess '{callee}()' omits a deadline-bounded Context.",
-                "Pass a context.WithTimeout / context.WithDeadline to CommandContext.",
+                rem,
             )
         )
+
     if not is_test and callee in _GO_CLOSE_REQUIRED_CALLS:
         fn_body = _enclosing_go_func_body(call)
         body_txt = node_text(fn_body) if fn_body is not None else ""
@@ -681,15 +691,16 @@ def _go_arg_is_dynamic_sql_alias(call: ts.Node, args_txt: str) -> bool:
 
 def _resolve_go_slice_arg(arg_node: ts.Node, env: _GoExecEnv) -> Sequence[str | None]:
     evaluated = _eval_go_slice_expr(arg_node, env.aliases, env.str_consts, env.slice_consts)
-    return evaluated if evaluated is not None else ()
+    return evaluated if evaluated is not None else (None,)
 
 
 def _has_go_path_argv_shell(bin_tok: str | None, argv_toks: Sequence[str | None]) -> bool:
     replaced_arg0 = [bin_tok, *argv_toks[1:]] if argv_toks else [bin_tok]
+    arg0_flag = bool(argv_toks) and (argv_toks[0] or "").strip().startswith("-")
     return (
         has_shell_exec_vector(replaced_arg0)
-        or has_shell_exec_vector([bin_tok, *argv_toks])
-        or has_shell_exec_vector(argv_toks)
+        or (bool(argv_toks) and has_shell_exec_vector(argv_toks))
+        or (arg0_flag and has_shell_exec_vector([bin_tok, *argv_toks]))
     )
 
 
@@ -704,16 +715,26 @@ def _collect_go_command_tokens(args: Sequence[ts.Node], env: _GoExecEnv) -> list
 
 
 def _is_go_exec_shell_hazard(call: ts.Node, callee: str, env: _GoExecEnv) -> bool:
+    if callee in {
+        "plugin.Open",
+        "syscall.Syscall",
+        "syscall.Syscall6",
+        "syscall.RawSyscall",
+        "syscall.RawSyscall6",
+    }:
+        return True
     args_node = call.child_by_field_name("arguments")
     if args_node is None:
         return False
     args = args_node.named_children
     if callee in {"exec.Command", "exec.CommandContext"}:
         start_idx = 1 if callee == "exec.CommandContext" else 0
-        if len(args) <= start_idx + 1:
-            return False
+        if len(args) < start_idx + 1:
+            return True
         return has_shell_exec_vector(_collect_go_command_tokens(args[start_idx:], env))
-    if callee in GO_EXEC_ARGV_CALLS and len(args) >= 2:
+    if callee in GO_EXEC_ARGV_CALLS:
+        if len(args) < 2:
+            return True
         bin_tok = _resolve_go_str_arg(args[0], env.aliases, env.str_consts)
         argv_toks = _resolve_go_slice_arg(args[1], env)
         return _has_go_path_argv_shell(bin_tok, argv_toks)
@@ -729,25 +750,15 @@ def _check_go_injection_call(
 ) -> list[RawDiscrepancy]:
     out: list[RawDiscrepancy] = []
     if _is_go_exec_shell_hazard(call, callee, env):
-        out.append(
-            RawDiscrepancy(
-                code_id="JBC-SEC-001",
-                location=span,
-                message=f"Shell call '{callee}(..., \"-c\", ...)' enables command injection.",
-                remediation="Execute target binary directly with discrete argument strings.",
-            )
-        )
+        msg = f"Shell call '{callee}(..., \"-c\", ...)' enables command injection."
+        rem = "Execute target binary directly with discrete argument strings."
+        out.append(_go_disc("JBC-SEC-001", span, msg, rem))
     if callee.endswith(
         (".Query", ".QueryContext", ".Exec", ".ExecContext")
     ) and _go_arg_is_dynamic_sql_alias(call, args_txt):
-        out.append(
-            RawDiscrepancy(
-                code_id="JBC-SEC-001",
-                location=span,
-                message="SQL sink receives dynamically concatenated/Sprintf query.",
-                remediation="Use parameterized SQL placeholders ('?' / '$1') and bound args.",
-            )
-        )
+        msg = "SQL sink receives dynamically concatenated/Sprintf query."
+        rem = "Use parameterized SQL placeholders ('?' / '$1') and bound args."
+        out.append(_go_disc("JBC-SEC-001", span, msg, rem))
     return out
 
 
@@ -828,31 +839,31 @@ def _check_go_obs_and_vrf_call(
 ) -> list[RawDiscrepancy]:
     out: list[RawDiscrepancy] = []
     if not is_test and callee in {"fmt.Print", "fmt.Println", "fmt.Printf", "println", "print"}:
+        msg = f"Unstructured '{callee}()' output in production Go module."
         out.append(
-            RawDiscrepancy(
-                code_id="JBC-OBS-001",
-                location=span,
-                message=f"Unstructured '{callee}()' output in production Go module.",
-                remediation="Emit structured records via 'log/slog' or return typed values.",
+            _go_disc(
+                "JBC-OBS-001",
+                span,
+                msg,
+                "Emit structured records via 'log/slog' or return typed values.",
             )
         )
     prng_or_env = {"rand.Int", "rand.Intn", "rand.Float64", "os.Setenv", "os.Unsetenv"}
     if not is_test and callee in prng_or_env:
+        msg = f"Global PRNG or process-env mutation via '{callee}()'."
         out.append(
-            RawDiscrepancy(
-                code_id="JBC-OBS-003",
-                location=span,
-                message=f"Global PRNG or process-env mutation via '{callee}()'.",
-                remediation="Inject seeded math/rand/v2 source or immutable config structs.",
+            _go_disc(
+                "JBC-OBS-003",
+                span,
+                msg,
+                "Inject seeded math/rand/v2 source or immutable config structs.",
             )
         )
     if callee.endswith((".Skip", ".Skipf", ".SkipNow")):
+        msg = f"Skipped Go test '{callee}()' bypasses dynamic verification."
         out.append(
-            RawDiscrepancy(
-                code_id="JBC-VRF-004",
-                location=span,
-                message=f"Skipped Go test '{callee}()' bypasses dynamic verification.",
-                remediation="Remove t.Skip or register a time-bounded CodeVariance.",
+            _go_disc(
+                "JBC-VRF-004", span, msg, "Remove t.Skip or register a time-bounded CodeVariance."
             )
         )
     return out
@@ -939,6 +950,8 @@ def _check_go_cmd_field_mut(
     if not lhs_txt.endswith(".Args"):
         return []
     recv = lhs_txt.removesuffix(".Args")
+    if recv in env.cmd_paths and has_shell_exec_vector([env.cmd_paths[recv]]):
+        return []
     argv_toks = _resolve_go_slice_arg(right.named_children[0], env)
     bin_tok = env.cmd_paths.get(recv)
     is_sh = (

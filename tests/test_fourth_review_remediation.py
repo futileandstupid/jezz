@@ -108,10 +108,11 @@ def test_r4_02_wrapper_grammar_and_flag_arg_pairs(wrapper_argv: str) -> None:
         textwrap.dedent(
             """\
             import subprocess
-            def f(git_bin: str) -> None:
-                subprocess.run(["timeout", "5", git_bin, "status"], timeout=5)
-                subprocess.run(["nice", "-n", "10", git_bin, "log"], timeout=5)
-                subprocess.run(["sudo", "-u", "backup", git_bin, "fetch"], timeout=5)
+            GIT_BIN = "/usr/bin/git"
+            def f(branch: str) -> None:
+                subprocess.run(["timeout", "5", GIT_BIN, "status", branch], timeout=5)
+                subprocess.run(["nice", "-n", "10", GIT_BIN, "log"], timeout=5)
+                subprocess.run(["sudo", "-u", "backup", GIT_BIN, "fetch"], timeout=5)
             """
         ),
     )

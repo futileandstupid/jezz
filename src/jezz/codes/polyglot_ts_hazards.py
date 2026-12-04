@@ -95,7 +95,8 @@ def _eval_ts_array_call(
     if fn.type != "member_expression":
         return None
     prop = fn.child_by_field_name("property")
-    if prop is None or node_text(prop).strip() != "concat":
+    p_txt = node_text(prop).strip() if prop is not None else ""
+    if p_txt not in {"concat", "slice"}:
         return None
     base = _eval_ts_array_expr(
         fn.child_by_field_name("object"),
@@ -106,6 +107,8 @@ def _eval_ts_array_call(
     )
     if base is None:
         return None
+    if p_txt == "slice":
+        return list(base) if not c_args.named_children else None
     out = list(base)
     for arg in c_args.named_children[:32]:
         sub = _eval_ts_array_expr(
@@ -154,6 +157,21 @@ def _eval_ts_array_expr(
     return None
 
 
+def _apply_ts_ident_rebind(
+    lhs_id: str,
+    right: ts.Node,
+    aliases: Mapping[str, str],
+    str_consts: Mapping[str, str],
+    arr_lists: dict[str, list[str | None]],
+) -> None:
+    if lhs_id in arr_lists:
+        arr_lists[lhs_id] = [None]
+        return
+    arr_elts = _eval_ts_array_expr(right, aliases, str_consts, arr_lists)
+    if arr_elts is not None:
+        arr_lists[lhs_id] = arr_elts
+
+
 def _apply_ts_assign_mut(
     node: ts.Node,
     aliases: Mapping[str, str],
@@ -166,9 +184,7 @@ def _apply_ts_assign_mut(
     if left is None or right is None:
         return
     if left.type == "identifier":
-        arr_elts = _eval_ts_array_expr(right, aliases, str_consts, arr_lists)
-        if arr_elts is not None:
-            arr_lists[node_text(left).strip()] = arr_elts
+        _apply_ts_ident_rebind(node_text(left).strip(), right, aliases, str_consts, arr_lists)
         return
     if left.type not in {"member_expression", "subscript_expression"}:
         return
@@ -232,6 +248,7 @@ def _apply_ts_call_mut(
 class _TsPass2State:
     arr_lists: dict[str, list[str | None]]
     shell_opts: set[str]
+    safe_opts: set[str]
     timed_opts: set[str]
     signal_opts: set[str]
     promisified: set[str]
@@ -340,6 +357,28 @@ def _collect_ts_falsy_and_regex_vars(
     return frozenset(falsy - reassigned), frozenset(bad_t | reassigned), frozenset(regex_v)
 
 
+def _classify_ts_obj_decl(lhs: str, v_node: ts.Node, v_txt: str, st: _TsPass2State) -> None:
+    has_shell = _ts_obj_has_shell_opt(v_node, st.falsy_vars) or any(
+        c.type == "spread_element"
+        and c.named_children
+        and node_text(c.named_children[0]).strip() in st.shell_opts
+        for c in v_node.named_children
+    )
+    has_bad_spread = any(
+        c.type == "spread_element"
+        and (not c.named_children or node_text(c.named_children[0]).strip() not in st.safe_opts)
+        for c in v_node.named_children
+    )
+    if has_shell:
+        st.shell_opts.add(lhs)
+    elif not has_bad_spread:
+        st.safe_opts.add(lhs)
+    if _ts_obj_has_valid_timeout(v_node, st.bad_timeout_vars):
+        st.timed_opts.add(lhs)
+    if "signal" in v_txt or "AbortSignal" in v_txt:
+        st.signal_opts.add(lhs)
+
+
 def _record_ts_decl_pass2(
     node: ts.Node,
     aliases: Mapping[str, str],
@@ -359,17 +398,7 @@ def _record_ts_decl_pass2(
         st.arr_lists[lhs] = arr_elts
         return
     if v_node.type == "object":
-        if _ts_obj_has_shell_opt(v_node, st.falsy_vars) or any(
-            c.type == "spread_element"
-            and c.named_children
-            and node_text(c.named_children[0]).strip() in st.shell_opts
-            for c in v_node.named_children
-        ):
-            st.shell_opts.add(lhs)
-        if _ts_obj_has_valid_timeout(v_node, st.bad_timeout_vars):
-            st.timed_opts.add(lhs)
-        if "signal" in v_txt or "AbortSignal" in v_txt:
-            st.signal_opts.add(lhs)
+        _classify_ts_obj_decl(lhs, v_node, v_txt, st)
 
 
 def _step_ts_pass2_node(
@@ -394,6 +423,7 @@ def _collect_ts_exec_env(root: GuardedTsNode) -> TsExecEnv:
     st = _TsPass2State(
         arr_lists={},
         shell_opts=set(),
+        safe_opts=set(),
         timed_opts=set(),
         signal_opts=set(),
         promisified=set(),
@@ -413,7 +443,41 @@ def _collect_ts_exec_env(root: GuardedTsNode) -> TsExecEnv:
         falsy_vars=falsy_vars,
         bad_timeout_vars=bad_t_vars,
         regex_vars=regex_vars,
+        safe_opt_vars=frozenset(st.safe_opts - st.shell_opts),
     )
+
+
+def _has_unsafe_ts_opt_arg(arg: ts.Node, env: TsExecEnv) -> bool:
+    if arg.type == "object":
+        return _ts_obj_has_shell_opt(arg, env.falsy_vars) or any(
+            c.type == "spread_element"
+            and (
+                not c.named_children
+                or node_text(c.named_children[0]).strip() not in env.safe_opt_vars
+            )
+            for c in arg.named_children
+        )
+    if arg.type in {"arrow_function", "function_expression", "undefined", "null"}:
+        return False
+    return not (
+        arg.type == "identifier"
+        and node_text(arg).strip() in (env.safe_opt_vars | {"undefined", "null"})
+    )
+
+
+def _eval_ts_spawn_argv(named: Sequence[ts.Node], callee: str, env: TsExecEnv) -> bool:
+    if callee in {"fork", "child_process.fork"}:
+        return has_shell_exec_vector(
+            ["node", resolve_ts_str_token(named[0], env.aliases, env.str_consts)]
+        )
+    if callee in {"Bun.spawn", "Bun.spawnSync"}:
+        first_arr = _eval_ts_array_expr(named[0], env.aliases, env.str_consts, env.arr_consts)
+        return True if first_arr is None else has_shell_exec_vector(first_arr)
+    prog_tok = resolve_ts_str_token(named[0], env.aliases, env.str_consts)
+    if len(named) < 2 or not _has_unsafe_ts_opt_arg(named[1], env):
+        return has_shell_exec_vector([prog_tok])
+    evaluated = _eval_ts_array_expr(named[1], env.aliases, env.str_consts, env.arr_consts)
+    return True if evaluated is None else has_shell_exec_vector([prog_tok, *evaluated])
 
 
 def _has_ts_shell_opt_or_argv(
@@ -421,12 +485,13 @@ def _has_ts_shell_opt_or_argv(
     args_txt: str,
     env: TsExecEnv,
     *,
+    callee: str = "",
     is_test: bool = False,
 ) -> bool:
     if TS_SHELL_TRUE_RE.search(args_txt) is not None:
         return True
     if args_node is None or not args_node.named_children:
-        return False
+        return not is_test
     named = args_node.named_children
     if any(
         arg.type == "object" and _ts_obj_has_shell_opt(arg, env.falsy_vars) for arg in named[1:]
@@ -440,18 +505,9 @@ def _has_ts_shell_opt_or_argv(
         return True
     if is_test:
         return False
-    first_arr = _eval_ts_array_expr(named[0], env.aliases, env.str_consts, env.arr_consts)
-    if first_arr is not None:
-        return has_shell_exec_vector(first_arr)
-    prog_tok = resolve_ts_str_token(named[0], env.aliases, env.str_consts)
-    arg_toks: Sequence[str | None] = ()
-    if len(named) >= 2:
-        evaluated = _eval_ts_array_expr(named[1], env.aliases, env.str_consts, env.arr_consts)
-        if evaluated is not None:
-            arg_toks = evaluated
-        elif named[1].type != "object":
-            arg_toks = (None,)
-    return has_shell_exec_vector([prog_tok, *arg_toks])
+    if any(_has_unsafe_ts_opt_arg(a, env) for a in named[2:]):
+        return True
+    return _eval_ts_spawn_argv(named, callee, env)
 
 
 def _type_node_has_any(type_node: ts.Node | None) -> bool:
@@ -575,6 +631,26 @@ def _has_ts_proc_timeout(args_node: ts.Node | None, env: TsExecEnv) -> bool:
     return False
 
 
+def _is_ts_dyn_import_or_timer_eval(
+    call: ts.Node,
+    callee: str,
+    first_arg: ts.Node | None,
+    env: TsExecEnv,
+    is_test: bool,
+) -> bool:
+    if is_test or first_arg is None:
+        return False
+    fn_node = call.child_by_field_name("function")
+    raw_fn = node_text(fn_node).strip() if fn_node is not None else ""
+    if raw_fn in {"import", "require"}:
+        return resolve_ts_str_token(first_arg, env.aliases, env.str_consts) is None
+    if callee in {"setTimeout", "setInterval", "setImmediate"}:
+        return first_arg.type in {"string", "template_string"} or (
+            first_arg.type == "identifier" and node_text(first_arg).strip() in env.str_consts
+        )
+    return False
+
+
 def _check_ts_sql_or_exec_call(
     span: SourceSpan,
     call: ts.Node,
@@ -586,17 +662,21 @@ def _check_ts_sql_or_exec_call(
     args_node = call.child_by_field_name("arguments")
     args_txt = node_text(args_node) if args_node is not None else "()"
     first_arg = _first_named_arg(args_node)
-    if callee in TS_BANNED_EXEC_SINKS or (not is_test and callee.endswith(".constructor")):
+    if (
+        callee in TS_BANNED_EXEC_SINKS
+        or (not is_test and callee.endswith(".constructor"))
+        or _is_ts_dyn_import_or_timer_eval(call, callee, first_arg, env, is_test)
+    ):
         out.append(
             RawDiscrepancy(
                 code_id="JBC-SEC-001",
                 location=span,
-                message=f"Prohibited dynamic execution or shell sink '{callee}()'.",
+                message=f"Prohibited dynamic execution or shell sink '{callee or 'import'}()'.",
                 remediation="Use structured parsers or argument-array execFile/spawn.",
             )
         )
     elif callee in TS_SHELL_OPT_SINKS and _has_ts_shell_opt_or_argv(
-        args_node, args_txt, env, is_test=is_test
+        args_node, args_txt, env, callee=callee, is_test=is_test
     ):
         out.append(
             RawDiscrepancy(
@@ -808,7 +888,7 @@ def _extract_deno_args_prop(obj_node: ts.Node, env: TsExecEnv) -> Sequence[str |
 def _is_deno_cmd_shell(node: ts.Node, env: TsExecEnv) -> bool:
     args_n = node.child_by_field_name("arguments")
     if args_n is None or not args_n.named_children:
-        return False
+        return True
     named = args_n.named_children
     prog = resolve_ts_str_token(named[0], env.aliases, env.str_consts)
     arg_toks = (

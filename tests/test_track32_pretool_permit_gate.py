@@ -302,11 +302,7 @@ def test_mcp_and_cli_permit_lifecycle_open_red_synthesize_seal(tmp_path: Path) -
         ),
         encoding="utf-8",
     )
-    verify_permit_red_baseline(
-        repo,
-        timeout_sec=30,
-        runner_cmd=(sys.executable, "-m", "pytest", "tests/test_calc.py", "-q"),
-    )
+    verify_permit_red_baseline(repo, timeout_sec=30)
     with pytest.raises(ValueError, match="tests failed"):
         seal_active_work_permit(repo, timeout_sec=30)
 
