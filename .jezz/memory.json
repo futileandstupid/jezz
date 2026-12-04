@@ -132,6 +132,21 @@
         "jezz.codes.cohesion.collect_external_attr_mutations",
         "jezz.codes.smt.prove_workspace_contracts"
       ]
+    },
+    {
+      "mandate_id": "MND-R5-RT-PRETOOL-HARDEN",
+      "title": "Close Round-5 red-team PreToolUse lexer, truncation, flag, patch-header, and phase-lock bypasses",
+      "artifact_digest": "a8c2706306e6c663c86e4d703ead58a017c71089d49539b83f552282583d2990",
+      "invariants": [
+        "INV-0512 (tests.test_fifth_review_redteam.test_rt_04_pretool_shell_lexer_truncation_and_flag_hardening): classify_shell_command and evaluate_pretool_hook fail closed on adjacent shlex punctuation (true;>file), zsh clobber redirects (>!, >>!, &>! ), ANSI-C $'...' and $VAR/${VAR} expansions, >64 pipeline segments, args_truncated payloads, cp -t / mv source unlink, xxd / rg --pre, mutating ruff/pytest/go/cargo/tsc/vitest/git flags, and dangerous env vars (PATH, PYTEST_ADDOPTS, RUSTC_WRAPPER, GIT_DIR, GIT_INDEX_FILE, GIT_WORK_TREE).",
+        "INV-0513 (tests.test_fifth_review_redteam.test_rt_05_patch_headers_exempt_depth_and_test_relpath_lock): evaluate_pretool_hook, is_governed_workspace_path, and partition_permit_paths fail closed on C-quoted, rename-only, binary, headerless, and >1MB apply_patch payloads and >64-item multi_edit lists, govern src/**/target/** paths without depth-unbounded exemption, classify src/**/test_*.py into impl_files (locked during INSTRUMENT_RED), and pass -- separator in _default_ecosystem_test_cmd."
+      ],
+      "contract_symbols": [
+        "jezz.plugin.classify_shell_command",
+        "jezz.hooks.evaluate_pretool_hook",
+        "jezz.hooks.is_governed_workspace_path",
+        "jezz.methodology.mandate.partition_permit_paths"
+      ]
     }
   ],
   "architectural_notes": [],

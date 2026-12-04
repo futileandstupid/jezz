@@ -435,14 +435,14 @@ def _ensure_impl_files_unmodified(resolved_root: Path, permit: ActiveWorkPermit)
 
 def _default_ecosystem_test_cmd(existing_tests: Sequence[str]) -> tuple[str, ...]:
     if all(p.endswith(".py") for p in existing_tests):
-        return (sys.executable, "-m", "pytest", *existing_tests, "-q")
+        return (sys.executable, "-m", "pytest", "-q", "--", *existing_tests)
     if all(p.endswith((".ts", ".tsx", ".js")) for p in existing_tests):
-        return ("node", "--test", *existing_tests)
+        return ("node", "--test", "--", *existing_tests)
     if any(p.endswith(".rs") for p in existing_tests):
         return ("cargo", "test", "--quiet")
     if any(p.endswith(".go") for p in existing_tests):
         return ("go", "test", "./...")
-    return (sys.executable, "-m", "pytest", *existing_tests, "-q")
+    return (sys.executable, "-m", "pytest", "-q", "--", *existing_tests)
 
 
 def _run_permit_test_command(

@@ -53,26 +53,30 @@ FILE_MUTATION_TOOLS: Final[frozenset[str]] = _words(
     "edit_file write_file multi_edit replace_file_content create_file delete_file "
     "apply_patch rename_refactoring reformat_file optimize_imports notebook_edit edit_notebook"
 )
-FILE_MUTATION_SUFFIXES: Final[tuple[str, ...]] = (
-    "apply_patch",
-    "rename_refactoring",
-    "reformat_file",
-    "optimize_imports",
+FILE_MUTATION_SUFFIXES: Final[tuple[str, ...]] = tuple(
+    sorted(_words("apply_patch rename_refactoring reformat_file optimize_imports"))
 )
 COMMAND_TOOLS: Final[frozenset[str]] = _words("run_command execute_terminal_command bash")
 
 _PURE_READONLY_BINS: Final[frozenset[str]] = _words(
     "pwd ls cat head tail wc stat file du df which uname whoami id date true false "
     "echo printf basename dirname realpath readlink diff cmp comm cut tr jq "
-    "sha256sum shasum md5 md5sum xxd hexdump strings grep egrep fgrep rg"
+    "sha256sum shasum md5 md5sum hexdump strings"
 )
 _DANGEROUS_ENV_VARS: Final[frozenset[str]] = _words(
-    "LD_PRELOAD LD_LIBRARY_PATH DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH PYTHONPATH "
-    "PYTHONSTARTUP PYTHONHOME NODE_OPTIONS GIT_SSH_COMMAND GIT_EXEC_PATH "
-    "GIT_EXTERNAL_DIFF BASH_ENV ENV ZDOTDIR RUBYOPT PERL5OPT"
+    "PATH CDPATH IFS LD_PRELOAD LD_LIBRARY_PATH DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH "
+    "PYTHONPATH PYTHONSTARTUP PYTHONHOME PYTEST_ADDOPTS PYTEST_PLUGINS MYPY_CACHE_DIR "
+    "RUFF_CACHE_DIR NODE_OPTIONS RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTDOC "
+    "CARGO_TARGET_DIR CARGO_HOME GOFLAGS GOPATH GOBIN GOCACHE GIT_SSH_COMMAND GIT_EXEC_PATH "
+    "GIT_EXTERNAL_DIFF GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY "
+    "GIT_COMMON_DIR GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_PARAMETERS "
+    "BASH_ENV ENV ZDOTDIR RUBYOPT PERL5OPT TMPDIR"
 )
 _UV_RUN_SAFE_FLAGS: Final[frozenset[str]] = _words(
     "--quiet -q --no-sync --frozen --offline --no-config"
+)
+_RUFF_GLOBAL_FLAGS: Final[frozenset[str]] = _words(
+    "-q --quiet -v --verbose --isolated --no-cache --preview --no-preview"
 )
 _FIND_MUTATING_PRIMARIES: Final[frozenset[str]] = _words(
     "-delete -exec -execdir -ok -okdir -fprint -fprint0 -fprintf -fls"
@@ -202,16 +206,17 @@ def _advance_quote_state(
     if in_d:
         if ch == "\\":
             return False, True, True, False
-        if ch == "`" or (ch == "$" and nxt == "("):
-            return False, True, False, True
-        return False, (ch != '"'), False, False
+        bad_d = ch == "`" or (ch == "$" and bool(nxt) and nxt != '"' and not nxt.isspace())
+        return False, (ch != '"'), False, bad_d
     if ch == "\\":
         return False, False, True, False
     if ch == "'":
         return True, False, False, False
     if ch == '"':
         return False, True, False, False
-    bad = ch == "`" or (ch in "$<>" and nxt == "(")
+    bad = (
+        ch == "`" or (ch == "$" and bool(nxt) and not nxt.isspace()) or (ch in "<>" and nxt == "(")
+    )
     return False, False, False, bad
 
 
@@ -229,6 +234,15 @@ def _step_unquoted_comment_or_nl(cmd: str, idx: int, out: list[str]) -> int:
     return idx
 
 
+def _normalize_unquoted_punct(ch: str, out: list[str]) -> bool:
+    if ch == "!" and out and out[-1] == ">":
+        out.append(" ")
+        return True
+    if ch in "<>" and out and (out[-1] in ";|()" or out[-2:] == ["&", "&"]):
+        out.append(" ")
+    return False
+
+
 def _step_shell_char(
     cmd: str,
     idx: int,
@@ -240,6 +254,8 @@ def _step_shell_char(
         jumped = _step_unquoted_comment_or_nl(cmd, idx, out)
         if jumped != idx:
             return jumped, False, False, False
+        if _normalize_unquoted_punct(cmd[idx], out):
+            return idx + 1, False, False, False
     ch = cmd[idx]
     nxt = cmd[idx + 1] if idx + 1 < len(cmd) else ""
     next_s, next_d, skip_next, blocked = _advance_quote_state(ch, nxt, in_s, in_d)
@@ -254,10 +270,7 @@ def _step_shell_char(
 
 def _normalize_shell_newlines_or_fail(cmd: str) -> str | None:
     out: list[str] = []
-    in_s = False
-    in_d = False
-    idx = 0
-    length = len(cmd)
+    in_s, in_d, idx, length = False, False, 0, len(cmd)
     budget = LoopBudget(max_steps=length + 4)
     while idx < length:
         budget.tick()
@@ -298,12 +311,12 @@ def _step_lex_token(
             segments.append(list(cur))
             cur.clear()
         return idx + 1, False
-    if tok in {"&", "(", ")"}:
-        return idx + 1, True
     if tok in _INPUT_REDIRECTS or tok in _OUTPUT_REDIRECTS:
         nxt = raw_tokens[idx + 1] if idx + 1 < len(raw_tokens) else None
         step, bad = _consume_redirect(tok, nxt, cur, redirects)
         return idx + step, bad
+    if tok in {"&", "(", ")"} or (len(tok) >= 2 and all(c in "();<>|&" for c in tok)):
+        return idx + 1, True
     cur.append(tok)
     return idx + 1, False
 
@@ -321,8 +334,7 @@ def _lex_pipeline_segments(normalized: str) -> tuple[list[list[str]], list[str],
     cur: list[str] = []
     redirects: list[str] = []
     unscoped = False
-    idx = 0
-    total = len(raw_tokens)
+    idx, total = 0, len(raw_tokens)
     budget = LoopBudget(max_steps=total + 4)
     while idx < total:
         budget.tick()
@@ -376,18 +388,23 @@ def _non_flag_args(tail: Sequence[str]) -> tuple[str, ...]:
 
 
 def _git_push_is_safe(sub_tail: Sequence[str]) -> bool:
-    bad_exact = {"-f", "--force", "-d", "--delete"}
-    bad_pref = ("--force", "--receive-pack", "--exec")
-    return not any(t in bad_exact or t.startswith(bad_pref) for t in sub_tail)
+    bad_exact = _words("-f --force -d --delete --mirror --prune --all --no-verify main master")
+    bad_pref = ("--force", "--receive-pack", "--exec", "--repo", "+", ":")
+    bad_suf = (":main", ":master", "/main", "/master")
+    return not any(
+        t in bad_exact or t.startswith(bad_pref) or t.endswith(bad_suf) for t in sub_tail
+    )
 
 
+_GIT_ADD_BAD: Final[frozenset[str]] = _words("-e --edit -i --interactive -p --patch")
+_GIT_COMMIT_BAD: Final[frozenset[str]] = _words("--amend -n --no-verify --allow-empty")
 _GIT_SUB_PREDICATES: Final[Mapping[str, Callable[[Sequence[str]], bool]]] = MappingProxyType(
     {
         "branch": lambda t: all(x in _GIT_BRANCH_RO_FLAGS for x in t),
         "tag": lambda t: not t or t[0] in {"-l", "--list"},
         "remote": lambda t: not t or list(t) == ["-v"] or list(t[:1]) in (["show"], ["get-url"]),
-        "add": lambda t: not any(x.startswith("--chmod") for x in t),
-        "commit": lambda t: "--amend" not in t,
+        "add": lambda t: not any(x in _GIT_ADD_BAD or x.startswith("--chmod") for x in t),
+        "commit": lambda t: not any(x in _GIT_COMMIT_BAD or x.startswith("--output") for x in t),
         "push": _git_push_is_safe,
     }
 )
@@ -421,17 +438,13 @@ def _classify_git(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
 
 
 def _classify_gh(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
-    if (
-        len(tail) >= 2
-        and tail[0] == "pr"
-        and tail[1] in _words("list view status checks diff create")
-    ):
-        return False, (), False
-    if len(tail) >= 2 and tail[0] == "run" and tail[1] in _words("list view watch"):
-        return False, (), False
-    if list(tail[:2]) in (["repo", "view"], ["auth", "status"]):
-        return False, (), False
-    return True, _non_flag_args(tail), True
+    g, a = (tail[0], tail[1]) if len(tail) >= 2 else ("", "")
+    is_ro = (
+        (g == "pr" and a in _words("list view status checks diff create"))
+        or (g == "run" and a in _words("list view watch"))
+        or (g, a) in {("repo", "view"), ("auth", "status")}
+    )
+    return (False, (), False) if is_ro else (True, _non_flag_args(tail), True)
 
 
 def _classify_jezz_codes_or_learn(
@@ -471,9 +484,19 @@ def _classify_jezz(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
     return True, _non_flag_args(rest), True
 
 
+_PYTEST_BAD_PREF: Final[tuple[str, ...]] = tuple(
+    sorted(
+        _words(
+            "--junitxml --junit-xml --result-log --resultlog --basetemp "
+            "--log-file --override-ini --rootdir --confcutdir"
+        )
+    )
+)
+
+
 def _classify_pytest(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
-    bad_prefixes = ("--junitxml", "--result-log", "--basetemp")
-    if any(t in {"-c", "-p"} or t.startswith(bad_prefixes) for t in tail):
+    has_short = any(t.startswith(("-c", "-p", "-o")) and not t.startswith("--") for t in tail)
+    if has_short or any(t.startswith(_PYTEST_BAD_PREF) for t in tail):
         return True, _non_flag_args(tail), True
     cov_reps = _extract_flag_vals(tail, frozenset({"--cov-report"}))
     if any(not rep.startswith("term") for rep in cov_reps):
@@ -489,17 +512,22 @@ def _classify_mypy(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
 
 
 def _classify_ruff(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
-    if not tail:
+    rem = list(itertools.dropwhile(lambda t: t in _RUFF_GLOBAL_FLAGS, tail))
+    if not rem or rem[0] in {"version", "--version", "-h", "--help"}:
         return False, (), False
-    sub, rest = tail[0], tail[1:]
-    if sub == "check" and not any(t in {"--fix", "--fix-only", "--add-noqa"} for t in rest):
+    sub, rest = rem[0], rem[1:]
+    has_out = any(
+        t in {"-o", "--output-file"} or t.startswith(("-o", "--output-file=")) for t in rest
+    )
+    bad_chk = {"--fix", "--fix-only", "--unsafe-fixes", "--add-noqa"}
+    if sub == "check" and not has_out and not any(t in bad_chk for t in rest):
         return False, (), False
-    if sub == "format" and ("--check" in rest or "--diff" in rest):
+    if sub == "format" and not has_out and ("--check" in rest or "--diff" in rest):
         return False, (), False
-    if sub in {"format", "check"}:
+    if sub in {"format", "check"} and not has_out:
         pos = _non_flag_args(rest)
         return True, pos, not pos
-    return False, (), False
+    return True, _non_flag_args(rem), True
 
 
 def _classify_npm(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
@@ -511,33 +539,73 @@ def _classify_npm(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
     return True, _non_flag_args(rem), True
 
 
-def _classify_polyglot_gate(verb: str, tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
+def _is_safe_tsc_or_vitest(verb: str, tail: Sequence[str]) -> bool:
     if verb == "tsc" and "--noEmit" in tail:
+        idx = list(tail).index("--noEmit")
+        no_emit_false = idx + 1 < len(tail) and tail[idx + 1].lower() == "false"
+        has_emit = any(t.startswith(("--outFile", "--outDir", "--tsBuildInfoFile")) for t in tail)
+        return not (no_emit_false or has_emit)
+    return (
+        verb == "vitest"
+        and ("run" in tail or "--run" in tail)
+        and not any(t.startswith(("--outputFile", "-o")) for t in tail)
+    )
+
+
+def _is_safe_go_gate(tail: Sequence[str]) -> bool:
+    if not tail:
+        return False
+    sub, rest = tail[0], tail[1:]
+    if sub == "version":
+        return not rest
+    if sub == "env":
+        return not any(t.startswith(("-w", "-u")) for t in rest)
+    bad_g = ("-o", "--o", "-exec", "--exec")
+    return sub in {"test", "vet"} and not any(
+        t in {"-c", "-i"} or t.startswith(bad_g) for t in rest
+    )
+
+
+def _classify_polyglot_gate(verb: str, tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
+    if _is_safe_tsc_or_vitest(verb, tail) or (verb == "go" and _is_safe_go_gate(tail)):
         return False, (), False
-    if verb == "vitest" and ("run" in tail or "--run" in tail):
-        return False, (), False
+    bad_c = ("--config", "--out-dir", "--target-dir", "-Z")
     if (
         verb == "cargo"
         and list(tail[:1]) in (["test"], ["check"], ["clippy"])
-        and "--fix" not in tail
-    ):
-        return False, (), False
-    if (
-        verb == "go"
-        and list(tail[:1]) in (["test"], ["vet"], ["version"], ["env"])
-        and "-o" not in tail
+        and not any(t == "--fix" or t.startswith(bad_c) for t in tail)
     ):
         return False, (), False
     return True, _non_flag_args(tail), True
 
 
 def _classify_scoped_file_op(verb: str, tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
-    pos = _non_flag_args(tail)
+    t_dirs = [
+        *_extract_flag_vals(tail, frozenset({"-t", "--target-directory"})),
+        *(t[2:] for t in tail if t.startswith("-t") and len(t) > 2 and not t.startswith("--")),
+    ]
+    pos = [t for t in _non_flag_args(tail) if t not in t_dirs]
+    overflow = len(tail) > 64
     if verb == "rm":
-        return True, pos, not pos
-    if len(pos) >= 2:
+        return True, tuple(pos), (not pos or bool(t_dirs) or overflow)
+    if verb == "mv":
+        return True, (*t_dirs, *pos), (bool(t_dirs) or len(pos) < 2 or overflow)
+    if t_dirs:
+        joined = [f"{d.rstrip('/')}/{PurePosixPath(p).name}" for d in t_dirs for p in pos]
+        return True, (*t_dirs, *joined), True
+    if len(pos) >= 2 and not overflow:
         return True, (pos[-1],), False
-    return True, pos, True
+    return True, tuple(pos), True
+
+
+def _classify_grep(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
+    if any(t == "--pre" or t.startswith(("--pre=", "--pre-glob")) for t in tail):
+        return True, _non_flag_args(tail), True
+    return False, (), False
+
+
+def _ro_unless(bad: bool, tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
+    return (True, _non_flag_args(tail), True) if bad else (False, (), False)
 
 
 _SEGMENT_DISPATCH: Final[
@@ -551,16 +619,8 @@ _SEGMENT_DISPATCH: Final[
         "mypy": _classify_mypy,
         "ruff": _classify_ruff,
         "npm": _classify_npm,
-        "sort": lambda tail: (
-            (False, (), False)
-            if not any(t == "-o" or t.startswith(("-o", "--output")) for t in tail)
-            else (True, _non_flag_args(tail), True)
-        ),
-        "find": lambda tail: (
-            (False, (), False)
-            if not any(t in _FIND_MUTATING_PRIMARIES for t in tail)
-            else (True, _non_flag_args(tail), True)
-        ),
+        "sort": lambda t: _ro_unless(any(x.startswith(("-o", "--output")) for x in t), t),
+        "find": lambda t: _ro_unless(any(x in _FIND_MUTATING_PRIMARIES for x in t), t),
     }
 )
 
@@ -569,12 +629,12 @@ def _classify_single_segment(tokens: Sequence[str]) -> tuple[bool, tuple[str, ..
     rem, blocked_env = _strip_env_and_uv_run(tokens)
     if blocked_env or not rem:
         return (True, _non_flag_args(tokens), True) if blocked_env else (False, (), False)
-    verb = PurePosixPath(rem[0]).name
-    tail = rem[1:]
+    verb, tail = PurePosixPath(rem[0]).name, rem[1:]
     if verb in _PURE_READONLY_BINS:
         return False, (), False
-    handler = _SEGMENT_DISPATCH.get(verb)
-    if handler is not None:
+    if verb in {"rg", "grep", "egrep", "fgrep"}:
+        return _classify_grep(tail)
+    if (handler := _SEGMENT_DISPATCH.get(verb)) is not None:
         return handler(tail)
     if verb in {"tsc", "vitest", "cargo", "go"}:
         return _classify_polyglot_gate(verb, tail)
@@ -600,9 +660,7 @@ def classify_shell_command(cmd_line: BoundedText) -> tuple[bool, tuple[BoundedTe
     stripped = cmd_line.strip()
     if not stripped:
         return False, (), False
-    if "\x00" in stripped:
-        return True, (), True
-    normalized = _normalize_shell_newlines_or_fail(stripped)
+    normalized = None if "\x00" in stripped else _normalize_shell_newlines_or_fail(stripped)
     if normalized is None:
         return True, (), True
     segments, redirects, lex_unscoped = _lex_pipeline_segments(normalized)
@@ -611,9 +669,10 @@ def classify_shell_command(cmd_line: BoundedText) -> tuple[bool, tuple[BoundedTe
     if not lex_unscoped and _is_standalone_permit_segment(segments, redirects):
         return False, (), False
 
+    overflow = len(segments) > 64
     targets: list[str] = list(redirects)
-    is_mutating = bool(redirects) or lex_unscoped
-    unscoped = lex_unscoped
+    is_mutating = bool(redirects) or lex_unscoped or overflow
+    unscoped = lex_unscoped or overflow
     for seg in segments[:64]:
         seg_mut, seg_targets, seg_unscoped = _classify_single_segment(seg)
         is_mutating = is_mutating or seg_mut
@@ -705,13 +764,13 @@ class WorkspaceInitReport(BaseModel):
 def resolve_scaffold_template_dir(template: ScaffoldTemplate) -> Path:
     """Resolve the bundled or editable-checkout starter template directory dynamically."""
     pkg_root = Path(str(importlib.resources.files("jezz"))).resolve()
-    bundled = ContainedPath.from_parts(pkg_root, f"_templates/{template.value}")
-    if bundled.resolved_path.is_dir():
-        return bundled.resolved_path
-    checkout_root = Path(__file__).resolve().parents[2]
-    checkout_tpl = ContainedPath.from_parts(checkout_root, f"templates/{template.value}")
-    if checkout_tpl.resolved_path.is_dir():
-        return checkout_tpl.resolved_path
+    for anchor, sub in (
+        (pkg_root, f"_templates/{template.value}"),
+        (Path(__file__).resolve().parents[2], f"templates/{template.value}"),
+    ):
+        cand = ContainedPath.from_parts(anchor, sub)
+        if cand.resolved_path.is_dir():
+            return cand.resolved_path
     msg = f"Bundled starter template '{template.value}' could not be located."
     raise FileNotFoundError(msg)
 
@@ -720,16 +779,14 @@ def resolve_scaffold_template_dir(template: ScaffoldTemplate) -> Path:
 def resolve_jezz_executable(preferred_repo: Path | None = None) -> Path:
     """Locate the canonical ``jezz`` CLI executable for MCP and lifecycle hook commands."""
     if preferred_repo is not None:
-        local_venv_bin = preferred_repo.resolve() / ".venv" / "bin" / "jezz"
-        if local_venv_bin.is_file():
-            return local_venv_bin
+        venv_bin = preferred_repo.resolve() / ".venv" / "bin" / "jezz"
+        if venv_bin.is_file():
+            return venv_bin
     sibling_bin = Path(sys.executable).resolve().parent / "jezz"
     if sibling_bin.is_file():
         return sibling_bin
     found = shutil.which("jezz")
-    if found is not None:
-        return Path(found).resolve()
-    return sibling_bin
+    return Path(found).resolve() if found is not None else sibling_bin
 
 
 _DYNAMIC_PLUGIN_WORKSPACE_PREFIX: Final[str] = (
@@ -758,21 +815,18 @@ def _build_mcp_config_json(scope: PluginInstallScope) -> str:
 
 def _build_hooks_json(scope: PluginInstallScope) -> str:
     is_ws = scope == PluginInstallScope.WORKSPACE
-    stop_cmd = (
+    stop_c = (
         f'{_DYNAMIC_PLUGIN_WORKSPACE_PREFIX}exec "$JEZZ_BIN" hook stop --root "$REPO_ROOT"'
         if is_ws
         else "exec jezz hook stop --require-marker"
     )
-    pre_cmd = (
-        _ISOLATED_PRETOOL_WORKSPACE_CMD if is_ws else "exec jezz hook pre-tool --require-marker"
-    )
-    pre_hook = {"type": "command", "command": pre_cmd, "timeout": 10}
-    stop_hook = {"type": "command", "command": stop_cmd, "timeout": 15}
+    pre_c = _ISOLATED_PRETOOL_WORKSPACE_CMD if is_ws else "exec jezz hook pre-tool --require-marker"
+    pre_h = {"type": "command", "command": pre_c, "timeout": 10}
     payload = {
         "jezz-pce-pretool-gate": {
-            "PreToolUse": [{"matcher": PRETOOL_HOOK_MATCHER, "hooks": [pre_hook]}]
+            "PreToolUse": [{"matcher": PRETOOL_HOOK_MATCHER, "hooks": [pre_h]}]
         },
-        "jezz-jbc-stop-gate": {"Stop": [stop_hook]},
+        "jezz-jbc-stop-gate": {"Stop": [{"type": "command", "command": stop_c, "timeout": 15}]},
     }
     return json.dumps(payload, indent=2) + "\n"
 
@@ -782,12 +836,7 @@ def _build_plugin_manifest_json() -> str:
 
 
 def _write_or_skip_contained(
-    anchor_dir: Path,
-    rel_path: str,
-    content: str,
-    *,
-    overwrite: bool,
-    executable: bool = False,
+    anchor_dir: Path, rel_path: str, content: str, *, overwrite: bool, executable: bool = False
 ) -> tuple[bool, str]:
     target = ContainedPath.from_parts(anchor_dir, rel_path)
     display = str(target.resolved_path)
@@ -802,20 +851,14 @@ def _write_or_skip_contained(
 
 
 def _materialize_scaffold_template(
-    template_dir: Path,
-    resolved_repo: Path,
-    *,
-    overwrite: bool,
+    template_dir: Path, resolved_repo: Path, *, overwrite: bool
 ) -> tuple[list[str], list[str]]:
-    written: list[str] = []
-    skipped: list[str] = []
+    written, skipped = list[str](), list[str]()
     budget = LoopBudget(max_steps=4096)
     for src_path in sorted(template_dir.rglob("*")):
         budget.tick()
-        if not src_path.is_file():
-            continue
         rel_parts = src_path.relative_to(template_dir).parts
-        if any(part in _SCAFFOLD_SKIP_DIRS for part in rel_parts):
+        if not src_path.is_file() or any(part in _SCAFFOLD_SKIP_DIRS for part in rel_parts):
             continue
         rel_posix = "/".join(rel_parts)
         content = read_bounded_text(ContainedPath.from_parts(template_dir, rel_posix))
@@ -831,18 +874,13 @@ def _resolve_plugin_target_dir(spec: PluginInstallSpec, resolved_repo: Path) -> 
         return None
     if spec.scope == PluginInstallScope.WORKSPACE:
         return ContainedPath.from_parts(resolved_repo, ".agents/plugins/jezz").resolved_path
-    base_global = (
-        spec.global_config_dir.resolve()
-        if spec.global_config_dir is not None
-        else (Path.home() / ".gemini" / "config").resolve()
-    )
+    base_global = (spec.global_config_dir or (Path.home() / ".gemini" / "config")).resolve()
     base_global.mkdir(parents=True, exist_ok=True)
     return ContainedPath.from_parts(base_global, "plugins/jezz").resolved_path
 
 
 def _install_plugin_bundle(
-    plugin_dir: Path,
-    spec: PluginInstallSpec,
+    plugin_dir: Path, spec: PluginInstallSpec
 ) -> tuple[list[str], list[str]]:
     plugin_dir.mkdir(parents=True, exist_ok=True)
     files = (
@@ -852,8 +890,7 @@ def _install_plugin_bundle(
         ("rules/AGENTS.md", _RULES_AGENTS_MD),
         ("skills/pce/SKILL.md", _PCE_SKILL_MD),
     )
-    written: list[str] = []
-    skipped: list[str] = []
+    written, skipped = list[str](), list[str]()
     for rel_name, text in files:
         did_write, full_str = _write_or_skip_contained(
             plugin_dir, rel_name, text, overwrite=spec.overwrite
@@ -862,14 +899,12 @@ def _install_plugin_bundle(
     return written, skipped
 
 
-def _maybe_bootstrap_pyproject(
-    resolved_repo: Path,
-    default_model: str,
-) -> tuple[bool, str | None]:
-    if ContainedPath.from_parts(resolved_repo, "jezz.toml").resolved_path.is_file():
-        return False, None
+def _maybe_bootstrap_pyproject(resolved_repo: Path, default_model: str) -> tuple[bool, str | None]:
     pyproject = ContainedPath.from_parts(resolved_repo, "pyproject.toml")
-    if not pyproject.resolved_path.is_file():
+    if (
+        ContainedPath.from_parts(resolved_repo, "jezz.toml").resolved_path.is_file()
+        or not pyproject.resolved_path.is_file()
+    ):
         return False, None
     existing = read_bounded_text(pyproject)
     if "[tool.jezz" in existing:
@@ -882,12 +917,9 @@ def _maybe_bootstrap_pyproject(
 
 
 def _maybe_install_pre_commit(
-    resolved_repo: Path,
-    *,
-    overwrite: bool,
+    resolved_repo: Path, *, overwrite: bool
 ) -> tuple[bool, str | None, str | None]:
-    git_dir = ContainedPath.from_parts(resolved_repo, ".git")
-    if not git_dir.resolved_path.is_dir():
+    if not ContainedPath.from_parts(resolved_repo, ".git").resolved_path.is_dir():
         return False, None, None
     script = (
         "#!/bin/sh\n"
@@ -899,15 +931,9 @@ def _maybe_install_pre_commit(
         'exec "$JEZZ_BIN" inspect "$REPO_ROOT" --staged\n'
     )
     did_write, path_str = _write_or_skip_contained(
-        resolved_repo,
-        ".git/hooks/pre-commit",
-        script,
-        overwrite=overwrite,
-        executable=True,
+        resolved_repo, ".git/hooks/pre-commit", script, overwrite=overwrite, executable=True
     )
-    if did_write:
-        return True, path_str, None
-    return False, None, path_str
+    return (True, path_str, None) if did_write else (False, None, path_str)
 
 
 def _ensure_target_workspace_dir(spec: PluginInstallSpec) -> Path:
@@ -926,44 +952,35 @@ def initialize_jezz_workspace(spec: PluginInstallSpec) -> WorkspaceInitReport:
     resolved_repo = _ensure_target_workspace_dir(spec)
     jezz_exe = (
         spec.jezz_executable.resolve()
-        if spec.jezz_executable is not None
+        if spec.jezz_executable
         else resolve_jezz_executable(resolved_repo)
     )
-    written: list[str] = []
-    skipped: list[str] = []
-
+    written, skipped = list[str](), list[str]()
     if spec.scaffold is not None:
-        tpl_dir = resolve_scaffold_template_dir(spec.scaffold)
-        s_written, s_skipped = _materialize_scaffold_template(
-            tpl_dir, resolved_repo, overwrite=spec.overwrite
+        s_w, s_s = _materialize_scaffold_template(
+            resolve_scaffold_template_dir(spec.scaffold), resolved_repo, overwrite=spec.overwrite
         )
-        written.extend(s_written)
-        skipped.extend(s_skipped)
-
+        written.extend(s_w)
+        skipped.extend(s_s)
     plugin_dir = _resolve_plugin_target_dir(spec, resolved_repo)
     if plugin_dir is not None:
-        p_written, p_skipped = _install_plugin_bundle(plugin_dir, spec)
-        written.extend(p_written)
-        skipped.extend(p_skipped)
-
-    pyproject_updated, updated_path = (
+        p_w, p_s = _install_plugin_bundle(plugin_dir, spec)
+        written.extend(p_w)
+        skipped.extend(p_s)
+    py_up, up_path = (
         _maybe_bootstrap_pyproject(resolved_repo, spec.default_model)
         if spec.bootstrap_pyproject
         else (False, None)
     )
-    if updated_path is not None:
-        written.append(updated_path)
-
-    pre_commit_installed, hook_written, hook_skipped = (
+    if up_path is not None:
+        written.append(up_path)
+    pc_inst, h_w, h_s = (
         _maybe_install_pre_commit(resolved_repo, overwrite=spec.overwrite)
         if spec.install_pre_commit
         else (False, None, None)
     )
-    if hook_written is not None:
-        written.append(hook_written)
-    if hook_skipped is not None:
-        skipped.append(hook_skipped)
-
+    written.extend([h_w] if h_w is not None else [])
+    skipped.extend([h_s] if h_s is not None else [])
     return WorkspaceInitReport(
         repo_root=resolved_repo,
         plugin_scope=spec.scope,
@@ -972,6 +989,6 @@ def initialize_jezz_workspace(spec: PluginInstallSpec) -> WorkspaceInitReport:
         jezz_executable=jezz_exe,
         written_files=tuple(written),
         skipped_files=tuple(skipped),
-        pyproject_updated=pyproject_updated,
-        pre_commit_installed=pre_commit_installed,
+        pyproject_updated=py_up,
+        pre_commit_installed=pc_inst,
     )

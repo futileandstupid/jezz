@@ -669,6 +669,8 @@ def _is_test_relpath(rel_path: str) -> bool:
     posix = PurePosixPath(rel_path.strip("/"))
     if any(seg in {"tests", "test", "__tests__"} for seg in posix.parts[:-1]):
         return True
+    if posix.parts and posix.parts[0] == "src":
+        return False
     low = posix.name.lower()
     if low.startswith("test_") or low.endswith(("_test.py", "_test.go", "_test.rs")):
         return True

@@ -4,7 +4,7 @@ import argparse
 import io
 import json
 import os
-import re
+import shlex
 import sys
 from collections.abc import Mapping, Sequence
 from datetime import date
@@ -68,40 +68,36 @@ _DEFAULT_PERMIT_RELPATH: Final[str] = ".jezz/permit.json"
 _DOSSIERS_DIR_PREFIX: Final[str] = ".jezz/dossiers"
 _PLUGIN_MANIFEST_RELPATH: Final[str] = ".agents/plugins/jezz/plugin.json"
 _JEZZ_TOML_RELPATH: Final[str] = "jezz.toml"
-_PATCH_HEADER_RE: Final[re.Pattern[str]] = re.compile(
-    r"^(?:\+\+\+|---)\s+(?:[ab]/)?([^\t\r\n]+)", re.MULTILINE
+
+
+def _words(spec: str) -> frozenset[str]:
+    return frozenset(spec.split())
+
+
+def _word_tuple(spec: str) -> tuple[str, ...]:
+    return tuple(spec.split())
+
+
+_UNSCOPED_SENTINEL: Final[str] = "__JEZZ_UNSCOPED_OVERFLOW__"
+_GOVERNED_MANIFEST_NAMES: Final[frozenset[str]] = _words(
+    "pyproject.toml jezz.toml package.json Cargo.toml go.mod action.yml"
 )
-_GOVERNED_MANIFEST_NAMES: Final[frozenset[str]] = frozenset(
-    {"pyproject.toml", "jezz.toml", "package.json", "Cargo.toml", "go.mod", "action.yml"}
+_ROOT_EXEMPT_SEGMENTS: Final[frozenset[str]] = _words(
+    "wave_21c_artifacts wave_21d_artifacts wave_21e_artifacts wave_35a_artifacts "
+    "node_modules target dist build coverage htmlcov __pycache__ "
+    ".pytest_cache .mypy_cache .ruff_cache"
 )
-_EXEMPT_ARTIFACT_SEGMENTS: Final[frozenset[str]] = frozenset(
-    {
-        "wave_21c_artifacts",
-        "wave_21d_artifacts",
-        "wave_21e_artifacts",
-        "wave_35a_artifacts",
-        "node_modules",
-        "target",
-        "__pycache__",
-        ".pytest_cache",
-        ".mypy_cache",
-        ".ruff_cache",
-    }
+_MEMBER_BUILD_SEGMENTS: Final[frozenset[str]] = _words("node_modules target dist build coverage")
+_CACHE_ONLY_SEGMENTS: Final[frozenset[str]] = _words(
+    "__pycache__ .pytest_cache .mypy_cache .ruff_cache"
 )
-_PATH_ARG_KEYS: Final[tuple[str, ...]] = (
-    "Path",
-    "AbsolutePath",
-    "TargetFile",
-    "file_path",
-    "filePath",
-    "pathInProject",
-    "path",
-    "target",
+_PATH_ARG_KEYS: Final[tuple[str, ...]] = _word_tuple(
+    "Path AbsolutePath TargetFile file_path filePath pathInProject path target"
 )
 _NESTED_EDIT_LIST_KEYS: Final[tuple[str, ...]] = ("edits", "files", "chunks", "replacements")
 _PATCH_TEXT_KEYS: Final[tuple[str, ...]] = ("patch", "diff", "patchText")
-_GOVERNED_DIR_ROOTS: Final[frozenset[str]] = frozenset(
-    {"src", "tests", "packages", "crates", "cmd", "internal", "pkg", "templates"}
+_GOVERNED_DIR_ROOTS: Final[frozenset[str]] = _words(
+    "src tests packages crates cmd internal pkg templates"
 )
 
 type GuardedHookStream = Annotated[io.TextIOBase, InstanceGuard(io.TextIOBase)]
@@ -129,48 +125,103 @@ def _direct_map_paths(args_map: Mapping[str, object]) -> list[str]:
     ]
 
 
+def _unquote_patch_path(raw_spec: str) -> str:
+    txt = raw_spec.split("\t", maxsplit=1)[0].strip()
+    if len(txt) >= 2 and txt.startswith('"') and txt.endswith('"'):
+        txt = txt[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    if not txt or txt == "/dev/null":
+        return ""
+    return (txt[2:] if txt.startswith(("a/", "b/")) else txt)[:4096]
+
+
+def _parse_diff_git_line(rest: str) -> list[str]:
+    if rest.startswith('"'):
+        try:
+            toks = shlex.split(rest)
+        except ValueError:
+            return [_UNSCOPED_SENTINEL]
+        return [p for tok in toks[:2] if (p := _unquote_patch_path(tok))]
+    if " b/" in rest:
+        left, right = rest.split(" b/", maxsplit=1)
+        return [p for p in (_unquote_patch_path(left), _unquote_patch_path(f"b/{right}")) if p]
+    return [p for tok in rest.split()[:2] if (p := _unquote_patch_path(tok))]
+
+
+def _extract_patch_line_paths(line: str) -> list[str]:
+    if line.startswith(("--- ", "+++ ")):
+        p = _unquote_patch_path(line[4:])
+        return [p] if p else []
+    for pfx in ("rename from ", "rename to ", "copy from ", "copy to "):
+        if line.startswith(pfx):
+            p = _unquote_patch_path(line[len(pfx) :])
+            return [p] if p else []
+    if line.startswith("diff --git "):
+        return _parse_diff_git_line(line[11:])
+    return []
+
+
+def _extract_patch_paths(patch_txt: str) -> list[str]:
+    if len(patch_txt) > 1_048_576 or "GIT binary patch" in patch_txt:
+        return [_UNSCOPED_SENTINEL]
+    out: list[str] = []
+    budget = LoopBudget(max_steps=100_000)
+    for line in patch_txt.splitlines():
+        budget.tick()
+        out.extend(_extract_patch_line_paths(line))
+    return out if out else [_UNSCOPED_SENTINEL]
+
+
+def _collect_nested_edit_paths(nested: Sequence[object]) -> list[str]:
+    out: list[str] = [_UNSCOPED_SENTINEL] if len(nested) > 64 else []
+    for item in nested[:64]:
+        dp = _direct_map_paths(item) if isinstance(item, Mapping) else []
+        out.extend(dp if dp else [_UNSCOPED_SENTINEL])
+    return out
+
+
 def _collect_raw_arg_paths(args_map: Mapping[str, object]) -> list[str]:
     found = _direct_map_paths(args_map)
     for list_key in _NESTED_EDIT_LIST_KEYS:
         nested = args_map.get(list_key)
         if isinstance(nested, Sequence) and not isinstance(nested, str):
-            for item in nested[:64]:
-                if isinstance(item, Mapping):
-                    found.extend(_direct_map_paths(item))
+            found.extend(_collect_nested_edit_paths(nested))
     for patch_key in _PATCH_TEXT_KEYS:
         patch_txt = args_map.get(patch_key)
         if isinstance(patch_txt, str):
-            found.extend(
-                hdr[:4096]
-                for match in _PATCH_HEADER_RE.finditer(patch_txt[:1_048_576])
-                if (hdr := match.group(1).strip()) and hdr != "/dev/null"
-            )
-    return found[:256]
+            found.extend(_extract_patch_paths(patch_txt))
+    return [*found[:255], _UNSCOPED_SENTINEL] if len(found) > 256 else found
+
+
+def _contains_decoded_nul(root: object) -> bool:
+    stack: list[object] = [root]
+    budget = LoopBudget(max_steps=50_000)
+    while stack:
+        budget.tick()
+        cur = stack.pop()
+        if isinstance(cur, str) and "\x00" in cur:
+            return True
+        if isinstance(cur, Mapping):
+            stack.extend(cur.keys())
+            stack.extend(cur.values())
+        elif isinstance(cur, Sequence) and not isinstance(cur, str | bytes | bytearray):
+            stack.extend(cur)
+    return False
 
 
 def _extract_wire_envelope_meta(
     decoded: Mapping[str, object],
 ) -> tuple[tuple[str, ...], str, int, str | None]:
     ws_raw = decoded.get("workspacePaths") or decoded.get("workspace_paths") or ()
-    ws_tuple = (
-        tuple(str(x) for x in ws_raw)
+    ws = (
+        tuple(str(x) for x in ws_raw[:64])
         if isinstance(ws_raw, Sequence) and not isinstance(ws_raw, str)
         else ()
     )
-    conv_id = str(decoded.get("conversationId") or decoded.get("conversation_id") or "")
-    step_raw = decoded.get("stepIdx") if "stepIdx" in decoded else decoded.get("step_idx", 0)
-    step_val = (
-        step_raw
-        if isinstance(step_raw, int) and not isinstance(step_raw, bool) and step_raw >= 0
-        else 0
-    )
+    conv_id = str(decoded.get("conversationId") or decoded.get("conversation_id") or "")[:65_536]
+    s_raw = decoded.get("stepIdx") if "stepIdx" in decoded else decoded.get("step_idx", 0)
+    s_val = s_raw if isinstance(s_raw, int) and not isinstance(s_raw, bool) and s_raw >= 0 else 0
     cwd_raw = decoded.get("cwd")
-    return (
-        ws_tuple[:64],
-        conv_id[:65_536],
-        step_val,
-        (cwd_raw[:65_536] if isinstance(cwd_raw, str) else None),
-    )
+    return ws, conv_id, s_val, (cwd_raw[:65_536] if isinstance(cwd_raw, str) else None)
 
 
 @jezz_callable
@@ -197,13 +248,14 @@ def parse_pretool_hook_json(raw_json: HookWireJson) -> PreToolHookInput:
     )
     serialized_args = json.dumps(eff_args)
     ws_tuple, conv_id, step_val, cwd_val = _extract_wire_envelope_meta(decoded)
-    cmd_val = str(eff_args.get("CommandLine") or eff_args.get("command") or "")
+    raw_cmd = str(eff_args.get("CommandLine") or eff_args.get("command") or "")
+    cmd_val = "\x00" if _contains_decoded_nul(decoded) else raw_cmd[:65_536]
     return PreToolHookInput(
         tool_name=eff_name[:256],
         tool_args_json=serialized_args[:65_536],
         extracted_targets=tuple(_collect_raw_arg_paths(eff_args)),
-        command_line=cmd_val[:65_536],
-        args_truncated=len(serialized_args) > 65_536,
+        command_line=cmd_val,
+        args_truncated=len(serialized_args) > 65_536 or len(raw_cmd) > 65_536,
         conversation_id=conv_id,
         step_idx=step_val,
         workspace_paths=ws_tuple,
@@ -350,12 +402,24 @@ def _is_tamper_protected_path(rel_posix: str) -> bool:
     )
 
 
+def _is_exempt_artifact_relpath(norm: str, parts: tuple[str, ...]) -> bool:
+    if parts[0] in _ROOT_EXEMPT_SEGMENTS:
+        return True
+    if (
+        len(parts) >= 3
+        and parts[0] in {"packages", "crates", "apps", "templates"}
+        and parts[2] in _MEMBER_BUILD_SEGMENTS
+    ):
+        return True
+    return any(seg in _CACHE_ONLY_SEGMENTS for seg in parts) and not is_supported_source_path(norm)
+
+
 @jezz_callable
 def is_governed_workspace_path(rel_posix: IdentifierStr) -> bool:
     """Return True iff repo-relative ``rel_posix`` requires an ``ActiveWorkPermit`` to mutate."""
     norm = rel_posix.strip("/")
     parts = PurePosixPath(norm).parts
-    if not parts or any(seg in _EXEMPT_ARTIFACT_SEGMENTS for seg in parts):
+    if not parts or _is_exempt_artifact_relpath(norm, parts):
         return False
     if _is_tamper_protected_path(norm):
         return True
@@ -518,11 +582,11 @@ def _resolve_file_tool_targets(
     payload: PreToolHookInput,
     args_obj: Mapping[str, object],
 ) -> tuple[bool, bool, list[str]]:
-    raw_candidates = list(
-        dict.fromkeys((*payload.extracted_targets, *_collect_raw_arg_paths(args_obj)))
-    )
+    merged = list(dict.fromkeys((*payload.extracted_targets, *_collect_raw_arg_paths(args_obj))))
+    overflow = _UNSCOPED_SENTINEL in merged
+    raw_candidates = [p for p in merged if p != _UNSCOPED_SENTINEL]
     resolved: list[str] = []
-    hit_root = False
+    hit_root = overflow
     for raw_p in raw_candidates:
         if _is_repo_root_token(repo_root, raw_p, cwd_anchor):
             hit_root = True
@@ -542,16 +606,9 @@ def _parse_hook_args_map(payload: PreToolHookInput) -> tuple[Mapping[str, object
         return {}, True
 
 
-def _payload_has_nul_byte(payload: PreToolHookInput) -> bool:
-    scalars = (
-        payload.tool_name,
-        payload.tool_args_json,
-        payload.command_line,
-        payload.cwd or "",
-        *payload.extracted_targets,
-        *payload.workspace_paths,
-    )
-    return any("\x00" in item for item in scalars)
+def _payload_has_nul_byte(p: PreToolHookInput) -> bool:
+    items = (p.tool_name, p.tool_args_json, p.command_line, p.cwd or "", *p.extracted_targets)
+    return any("\x00" in item for item in (*items, *p.workspace_paths))
 
 
 def _evaluate_command_pretool(
@@ -571,9 +628,11 @@ def _evaluate_command_pretool(
     is_mutating, cmd_targets, unscoped = _extract_command_mutation_targets(
         repo_root, cmd_str, cwd_anchor
     )
-    if not is_mutating:
+    if not is_mutating and not payload.args_truncated:
         return _allow_pretool()
-    out = _evaluate_governed_targets(repo_root, cmd_targets, unscoped, mode)
+    out = _evaluate_governed_targets(
+        repo_root, cmd_targets, unscoped or payload.args_truncated, mode
+    )
     return _record_and_return_pretool(repo_root, out)
 
 
@@ -863,16 +922,11 @@ def _build_isolated_hook_parser() -> argparse.ArgumentParser:
         choices=tuple(m.value for m in PreToolEnforcementMode),
         default=PreToolEnforcementMode.DENY.value,
     )
-    p_pre.add_argument(
-        "--require-marker", dest="require_marker", action="store_true", default=False
-    )
-
+    p_pre.add_argument("--require-marker", dest="require_marker", action="store_true")
     p_stop = sub.add_parser("stop")
     p_stop.add_argument("--root", dest="workspace_root", type=Path, default=None)
     p_stop.add_argument("--max-continuations", dest="max_continuations", type=int, default=3)
-    p_stop.add_argument(
-        "--require-marker", dest="require_marker", action="store_true", default=False
-    )
+    p_stop.add_argument("--require-marker", dest="require_marker", action="store_true")
     p_stop.add_argument("--permit", type=Path, default=None)
     p_stop.add_argument("--as-of", dest="as_of", default=None)
     return parser
@@ -883,21 +937,20 @@ def _run_hooks_module_main(argv: Sequence[str] | None = None) -> int:
     in_s = sys.stdin if isinstance(sys.stdin, io.TextIOBase) else io.StringIO("")
     out_s = sys.stdout if isinstance(sys.stdout, io.TextIOBase) else io.StringIO()
     if str(ns.hook_event) == "pre-tool":
-        pre_cfg = PreToolHookConfig(
-            workspace_override=ns.workspace_root,
-            mode=PreToolEnforcementMode(str(ns.enforcement_mode)),
-            require_jezz_marker=bool(ns.require_marker),
+        mode = PreToolEnforcementMode(str(ns.enforcement_mode))
+        cfg = PreToolHookConfig(
+            workspace_override=ns.workspace_root, mode=mode, require_jezz_marker=ns.require_marker
         )
-        run_pretool_hook_stdio(in_s, out_s, config=pre_cfg)
+        run_pretool_hook_stdio(in_s, out_s, config=cfg)
         return 0
-    stop_cfg = StopHookConfig(
+    s_cfg = StopHookConfig(
         workspace_override=ns.workspace_root,
         max_continuations=int(ns.max_continuations),
         require_jezz_marker=bool(ns.require_marker),
         permit_path=ns.permit,
         as_of=str(ns.as_of) if ns.as_of is not None else None,
     )
-    run_stop_hook_stdio(in_s, out_s, config=stop_cfg)
+    run_stop_hook_stdio(in_s, out_s, config=s_cfg)
     return 0
 
 
