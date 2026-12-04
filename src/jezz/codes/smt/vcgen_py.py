@@ -11,11 +11,14 @@ from pydantic import Field
 
 from jezz.codes.ast_utils import (
     CallableContext,
-    CommentToken,
     GuardedSourceUnit,
     SourceUnit,
-    collect_split_subscript_pairs,
     dotted_expr_name,
+    has_strict_call_breaker,
+    resolve_aliased_dotted_name,
+)
+from jezz.codes.polyglot_cst import (
+    collect_split_subscript_pairs,
     extract_isinstance_bool_var,
     extract_open_suffix_slice,
     extract_re_literal_call,
@@ -23,13 +26,9 @@ from jezz.codes.ast_utils import (
     extract_simple_fstring_parts,
     extract_strip_receiver,
     extract_uf_call_arg_ids,
-    has_strict_call_breaker,
     match_optional_model_or_pair,
-    resolve_aliased_dotted_name,
 )
-from jezz.codes.polyglot_ir import SharedContractSpec, SupportedLanguage, classify_py_decorators
 from jezz.codes.smt.ir import (
-    ContractObligation,
     PureHelperSpec,
     SmtAssert,
     SmtAssign,
@@ -56,7 +55,7 @@ from jezz.codes.smt.ir import (
     SmtVar,
     SplitListBinding,
     SymbolicVar,
-    build_bound_exprs,
+    TypeBoundSpec,
     build_char_split_stmts,
     build_maxsplit1_stmts,
     build_pure_helper_spec,
@@ -66,17 +65,16 @@ from jezz.codes.smt.ir import (
 )
 from jezz.codes.smt.vcgen_py_ext import (
     CollectedPyParams,
+    GuardedCallableCtx,
     ModelClassSpec,
     ModuleSmtContext,
     attach_py_return_signature,
     build_model_ctor_return_stmts,
     collect_py_callable_params,
     extract_assign_name_val,
-    extract_comment_directives,
     extract_fn_defaults,
     extract_leading_raise_preconditions,
     extract_numeric_literal,
-    extract_pydantic_schema_obligation,
     is_docstring_stmt,
     is_final_or_upper_const,
     is_pure_raise_guard_body,
@@ -96,6 +94,19 @@ type _PureHelperSpec = PureHelperSpec
 
 
 @dataclass(frozen=True)
+class LoweredPyCallableFrame:
+    """Lowered parameters, body statements, and leading guard preconditions for a callable."""
+
+    params: CollectedPyParams
+    ret_spec: TypeBoundSpec | None
+    body_stmts: tuple[SmtStmt, ...] | None
+    opaque_reason: str
+    guard_pres: tuple[SmtExpr, ...]
+    extra_vars: dict[str, SymbolicVar]
+    strict_int_guard: bool
+
+
+@dataclass(frozen=True)
 class _PyExprEnv:
     var_sorts: Mapping[str, SmtSort]
     constants: Mapping[str, SmtExpr] = MappingProxyType({})
@@ -108,6 +119,7 @@ class _PyExprEnv:
     split_lists: Mapping[str, SplitListBinding] = MappingProxyType({})
     models: Mapping[str, ModelClassSpec] = MappingProxyType({})
     total_fn_sorts: Mapping[str, SmtSort] = MappingProxyType({})
+    total_fn_arities: Mapping[str, int] = MappingProxyType({})
     sym_aliases: Mapping[str, str] = MappingProxyType({})
     allow_uf_calls: bool = False
     strict_int_guard: bool = False
@@ -226,11 +238,13 @@ def _lower_helper_call(
 
 def _lower_uf_congruence_call(fn_name: str, call: ast.Call, env: _PyExprEnv) -> SmtExpr | None:
     ret_sort = env.total_fn_sorts.get(fn_name)
+    exp_arity = env.total_fn_arities.get(fn_name)
     known = frozenset(env.var_sorts)
     arg_ids = extract_uf_call_arg_ids(call, known) if env.allow_uf_calls else None
-    if ret_sort is None or arg_ids is None:
+    if ret_sort is None or arg_ids is None or (exp_arity is not None and len(arg_ids) != exp_arity):
         return None
-    uf_name = f"__uf_{fn_name}__{'__'.join(arg_ids)}"[:200]
+    enc_args = "__".join(f"{len(a)}a_{a}" for a in arg_ids)
+    uf_name = f"__uf_{len(fn_name)}f_{fn_name}__{enc_args}"[:200]
     if env.extra_vars is not None:
         env.extra_vars[uf_name] = SymbolicVar(name=uf_name, sort=ret_sort)
     return SmtVar(name=uf_name, sort=ret_sort)
@@ -441,6 +455,20 @@ def _lower_py_compare(node: ast.Compare, env: _PyExprEnv, max_depth: int) -> Smt
     return acc
 
 
+def _fold_value_boolop(is_and: bool, sort: SmtSort, valid: Sequence[SmtExpr]) -> SmtExpr:
+    acc = valid[-1]
+    for cur in reversed(valid[:-1]):
+        nz = (
+            SmtBinary(op=SmtBinaryOp.NE, left=cur, right=SmtConstInt(value=0))
+            if sort == SmtSort.INT
+            else SmtBinary(op=SmtBinaryOp.GT, left=SmtLen(operand=cur), right=SmtConstInt(value=0))
+        )
+        acc = SmtIte(
+            cond=nz, then_expr=(acc if is_and else cur), else_expr=(cur if is_and else acc)
+        )
+    return acc
+
+
 def _lower_py_boolop(node: ast.BoolOp, env: _PyExprEnv, max_depth: int) -> SmtExpr | None:
     if max_depth <= 0 or not node.values:
         return None
@@ -450,18 +478,15 @@ def _lower_py_boolop(node: ast.BoolOp, env: _PyExprEnv, max_depth: int) -> SmtEx
         if low is None:
             return None
         valid.append(low)
-    if (
-        isinstance(node.op, ast.Or)
-        and len(valid) == 2
-        and infer_smt_expr_sort(valid[0]) == SmtSort.INT
-        and infer_smt_expr_sort(valid[1]) == SmtSort.INT
-    ):
-        nz = SmtBinary(op=SmtBinaryOp.NE, left=valid[0], right=SmtConstInt(value=0))
-        return SmtIte(cond=nz, then_expr=valid[0], else_expr=valid[1])
+    sorts = {infer_smt_expr_sort(v) for v in valid}
+    if len(sorts) == 1 and next(iter(sorts)) in {SmtSort.INT, SmtSort.STRING}:
+        return _fold_value_boolop(isinstance(node.op, ast.And), next(iter(sorts)), valid)
+    if sorts != {SmtSort.BOOL}:
+        return None
     op = SmtBinaryOp.AND if isinstance(node.op, ast.And) else SmtBinaryOp.OR
-    acc = to_bool_smt_expr(valid[0], infer_smt_expr_sort(valid[0]))
+    acc = valid[0]
     for nxt in valid[1:]:
-        acc = SmtBinary(op=op, left=acc, right=to_bool_smt_expr(nxt, infer_smt_expr_sort(nxt)))
+        acc = SmtBinary(op=op, left=acc, right=nxt)
     return acc
 
 
@@ -793,58 +818,6 @@ def _lower_py_stmt_block(
     return tuple(out), ""
 
 
-@dataclass
-class _ContractAcc:
-    pres: list[SmtExpr]
-    posts: list[SmtExpr]
-    has_contract: bool = False
-    opaque_pre: bool = False
-    opaque_post: bool = False
-
-
-def _record_contract_expr(acc: _ContractAcc, expr: SmtExpr | None, *, is_req: bool) -> None:
-    if expr is None:
-        if is_req:
-            acc.opaque_pre = True
-        else:
-            acc.opaque_post = True
-        return
-    (acc.pres if is_req else acc.posts).append(to_bool_smt_expr(expr, infer_smt_expr_sort(expr)))
-
-
-def _extract_icontract_decorators(
-    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
-    pre_env: _PyExprEnv,
-    post_env: _PyExprEnv,
-    unit: SourceUnit,
-    shared_contracts: Mapping[str, SharedContractSpec],
-) -> _ContractAcc:
-    acc = _ContractAcc(pres=[], posts=[])
-    for kind, lam in classify_py_decorators(fn_node.decorator_list, unit, shared_contracts):
-        acc.has_contract = True
-        if kind not in {"require", "ensure"}:
-            acc.opaque_post = True
-        else:
-            is_req = kind == "require"
-            expr = _lower_py_ast_expr(lam.body, pre_env if is_req else post_env) if lam else None
-            _record_contract_expr(acc, expr, is_req=is_req)
-    return acc
-
-
-def _apply_comment_directives(
-    acc: _ContractAcc,
-    comments: Sequence[CommentToken],
-    start_line: int,
-    end_line: int,
-    var_sorts: Mapping[str, SmtSort],
-) -> None:
-    req_dirs, ens_dirs = extract_comment_directives(comments, max(1, start_line), max(1, end_line))
-    acc.has_contract = acc.has_contract or bool(req_dirs or ens_dirs)
-    for is_req, items in ((True, req_dirs), (False, ens_dirs)):
-        for raw in items:
-            _record_contract_expr(acc, parse_contract_directive_expr(raw, var_sorts), is_req=is_req)
-
-
 def _select_py_body_lowering(
     fn: ast.FunctionDef | ast.AsyncFunctionDef,
     param_env: _PyExprEnv,
@@ -884,16 +857,18 @@ def _maybe_register_pure_helper(
         helpers[ctx.node.name] = spec
 
 
-def _build_py_callable_obligation(
-    unit: SourceUnit,
-    ctx: CallableContext,
-    mod_ctx: ModuleSmtContext,
-    helpers: dict[str, _PureHelperSpec],
-    shared_contracts: Mapping[str, SharedContractSpec],
-) -> ContractObligation | None:
+@jezz_callable
+def lower_py_callable_frame(
+    unit: GuardedSourceUnit,
+    ctx: GuardedCallableCtx,
+    mod_ctx: Annotated[ModuleSmtContext, InstanceGuard(ModuleSmtContext)],
+    helpers: Annotated[dict[str, PureHelperSpec], InstanceGuard(dict)],
+) -> LoweredPyCallableFrame:
+    """Lower callable parameters, pure body statements, and leading raise guards."""
     fn, sym_aliases = ctx.node, unit.bindings.sym_aliases
     params = collect_py_callable_params(ctx, mod_ctx)
     extra_vars: dict[str, SymbolicVar] = {}
+    strict_int = has_strict_call_breaker(fn, sym_aliases)
     base_env = _PyExprEnv(
         dict(params.var_sorts),
         mod_ctx.constants,
@@ -905,53 +880,66 @@ def _build_py_callable_obligation(
         dict(params.dict_lookups),
         models=mod_ctx.models,
         total_fn_sorts=mod_ctx.total_fn_sorts,
+        total_fn_arities=mod_ctx.total_fn_arities,
         sym_aliases=sym_aliases,
         allow_uf_calls=True,
-        strict_int_guard=has_strict_call_breaker(fn, sym_aliases),
+        strict_int_guard=strict_int,
         extra_vars=extra_vars,
     )
     body_stmts, opaque_reason = _select_py_body_lowering(fn, base_env, params, extra_vars)
     if not params.unmodeled and not extra_vars:
         _maybe_register_pure_helper(ctx, params, body_stmts, base_env, helpers)
     ret_spec = attach_py_return_signature(fn.returns, mod_ctx, params)
-    post_env = dataclasses.replace(
-        base_env, var_sorts=params.var_sorts, field_exprs=params.field_exprs
+    pre_env = dataclasses.replace(
+        base_env,
+        var_sorts=params.var_sorts,
+        field_exprs=params.field_exprs,
+        allow_uf_calls=False,
     )
-    pre_env = dataclasses.replace(post_env, allow_uf_calls=False)
-    acc = _extract_icontract_decorators(fn, pre_env, post_env, unit, shared_contracts)
-    _apply_comment_directives(
-        acc,
-        unit.comments,
-        fn.lineno,
-        getattr(fn, "end_lineno", fn.lineno) or fn.lineno,
-        params.var_sorts,
-    )
-    has_ret_bound = (
-        ret_spec is not None and ret_spec.has_explicit_bound and ret_spec.sort != SmtSort.STRING
-    )
-    if not (acc.has_contract or has_ret_bound):
-        return None
-    if acc.opaque_pre:
-        body_stmts, opaque_reason = None, "Precondition uses opaque helper; callable unproved."
-    ret_posts = list(build_bound_exprs("result", ret_spec)) if ret_spec is not None else []
     guard_pres = extract_leading_raise_preconditions(
         fn.body, lambda n: _lower_py_ast_expr(n, pre_env)
     )
-    seen = {v.name for v in params.variables}
-    extra = [sv for name, sv in sorted(extra_vars.items()) if name not in seen]
-    return ContractObligation(
-        obligation_id=f"{unit.file_path}::{ctx.qualname}",
-        file_path=unit.file_path,
-        line=max(1, fn.lineno),
-        language=SupportedLanguage.PYTHON,
-        symbol=ctx.qualname,
-        variables=tuple([*params.variables, *extra]),
-        preconditions=tuple([*params.type_pres, *guard_pres, *acc.pres]),
-        postconditions=tuple([*ret_posts, *acc.posts]),
+    return LoweredPyCallableFrame(
+        params=params,
+        ret_spec=ret_spec,
         body_stmts=body_stmts,
-        has_opaque_postcondition=acc.opaque_post,
-        opaque_reason=opaque_reason[:2048],
+        opaque_reason=opaque_reason,
+        guard_pres=guard_pres,
+        extra_vars=extra_vars,
+        strict_int_guard=strict_int,
     )
+
+
+@jezz_callable
+def lower_py_contract_lambda(
+    lam_body: Annotated[ast.expr, InstanceGuard(ast.expr)],
+    frame: Annotated[LoweredPyCallableFrame, InstanceGuard(LoweredPyCallableFrame)],
+    mod_ctx: Annotated[ModuleSmtContext, InstanceGuard(ModuleSmtContext)],
+    sym_aliases: Annotated[Mapping[IdentifierStr, BoundedText], Field(max_length=50_000)],
+    helpers: Annotated[Mapping[str, PureHelperSpec], InstanceGuard(Mapping)],
+    *,
+    is_post: bool = False,
+) -> SmtExpr | None:
+    """Lower an ``icontract`` precondition or postcondition lambda body into ``SmtExpr``."""
+    params = frame.params
+    env = _PyExprEnv(
+        params.var_sorts,
+        mod_ctx.constants,
+        helpers,
+        mod_ctx.regex_constants,
+        mod_ctx.str_tuples,
+        params.field_exprs,
+        params.opt_exprs,
+        params.dict_lookups,
+        models=mod_ctx.models,
+        total_fn_sorts=mod_ctx.total_fn_sorts,
+        total_fn_arities=mod_ctx.total_fn_arities,
+        sym_aliases=sym_aliases,
+        allow_uf_calls=is_post,
+        strict_int_guard=frame.strict_int_guard,
+        extra_vars=frame.extra_vars if is_post else None,
+    )
+    return _lower_py_ast_expr(lam_body, env)
 
 
 @jezz_callable
@@ -967,29 +955,6 @@ def lower_py_expr_with_fields(
         var_sorts, constants=constants, field_exprs=field_exprs, sym_aliases=sym_aliases
     )
     return _lower_py_ast_expr(expr_ast, env)
-
-
-@jezz_callable
-def extract_py_unit_body_obligations(
-    unit: GuardedSourceUnit,
-    mod_ctx: Annotated[ModuleSmtContext, InstanceGuard(ModuleSmtContext)],
-    shared_contracts: Annotated[Mapping[BoundedText, SharedContractSpec], InstanceGuard(Mapping)],
-) -> tuple[ContractObligation, ...]:
-    """Extract BaseModel schema and callable obligations from ``unit``."""
-    helpers: dict[str, _PureHelperSpec] = {}
-    schemas = [
-        sc
-        for cls_n in unit.classes
-        if not classify_py_decorators(cls_n.decorator_list, unit, shared_contracts)
-        and (sc := extract_pydantic_schema_obligation(unit.file_path, cls_n, mod_ctx.type_aliases))
-    ]
-    fns = [
-        ob
-        for ctx in unit.callables
-        if not ctx.in_type_checking
-        and (ob := _build_py_callable_obligation(unit, ctx, mod_ctx, helpers, shared_contracts))
-    ]
-    return (*schemas, *fns)
 
 
 @jezz_callable

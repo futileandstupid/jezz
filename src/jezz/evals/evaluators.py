@@ -8,8 +8,13 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Final
 
-from pydantic import BaseModel, Field
-from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelResponse
+from pydantic import BaseModel, Field, ValidationError
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelMessagesTypeAdapter,
+    ModelResponse,
+    ToolCallPart,
+)
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
@@ -17,6 +22,8 @@ from pydantic_evals import Case, Dataset
 from pydantic_evals.evaluators import EvaluationReason, EvaluatorContext
 
 from jezz.agents.specialists import GuardedModel
+from jezz.codes.ast_utils import SourceUnit
+from jezz.codes.polyglot_ir import InspectedUnit
 from jezz.evals.schemas import (
     ArmRunOutcome,
     BenchmarkArm,
@@ -38,6 +45,7 @@ from jezz.guards import (
     LoopBudget,
     NonNegativeInt,
     PositiveInt,
+    SourceCodeText,
     jezz_callable,
     read_bounded_text,
 )
@@ -45,6 +53,15 @@ from jezz.guards import (
 _HOST_PATH_SCRUB_RE: Final[re.Pattern[str]] = re.compile(
     r"/(?:private/)?(?:[Uu]sers|[Hh]ome|var/folders|[Tt]mp)/[^\s\"'`<>|\\]+"
 )
+_PYTEST_PASSED_RE: Final[re.Pattern[str]] = re.compile(r"(\d+)\s+passed")
+_PYTEST_FAILED_RE: Final[re.Pattern[str]] = re.compile(r"(\d+)\s+(?:failed|error|errors)")
+_NODE_PASS_RE: Final[re.Pattern[str]] = re.compile(r"(?:\u2139|#)\s*pass\s+(\d+)")
+_NODE_FAIL_RE: Final[re.Pattern[str]] = re.compile(r"(?:\u2139|#)\s*fail\s+(\d+)")
+_CARGO_RESULT_RE: Final[re.Pattern[str]] = re.compile(
+    r"test result:.*?(\d+)\s+passed;\s+(\d+)\s+failed"
+)
+_GO_PASS_RE: Final[re.Pattern[str]] = re.compile(r"---\s+PASS:")
+_GO_FAIL_RE: Final[re.Pattern[str]] = re.compile(r"---\s+FAIL:")
 _EXCLUDED_WS_ROOTS: Final[frozenset[str]] = frozenset(
     {
         "node_modules",
@@ -67,6 +84,78 @@ type GuardedEvalContext = Annotated[
     InstanceGuard(EvaluatorContext),
 ]
 type GuardedEvalReason = Annotated[EvaluationReason, InstanceGuard(EvaluationReason)]
+
+
+@jezz_callable
+def is_scaffold_stub_unit(unit: InspectedUnit, package_name: IdentifierStr) -> bool:
+    """Return True iff ``unit`` is an unmodified workspace scaffold ``__init__.py`` stub."""
+    if not isinstance(unit, SourceUnit):
+        return False
+    norm = unit.file_path.replace("\\", "/").lstrip("./")
+    stripped = unit.source.strip()
+    if norm == f"src/{package_name}/__init__.py":
+        return stripped in {"", f'"""{package_name} domain package."""'}
+    if norm == "tests/__init__.py":
+        return stripped in {"", '"""Workspace test suite."""'}
+    return False
+
+
+@jezz_callable
+def filter_non_scaffold_units(
+    units: Annotated[Sequence[InspectedUnit], Field(max_length=100_000)],
+    package_name: IdentifierStr,
+) -> tuple[InspectedUnit, ...]:
+    """Filter out unmodified scaffold ``__init__.py`` stubs from ``units``."""
+    return tuple(u for u in units if not is_scaffold_stub_unit(u, package_name))
+
+
+@jezz_callable
+def parse_pytest_counts(
+    output: SourceCodeText,
+    returncode: Annotated[int, Field(ge=-1024, le=1024)],
+) -> tuple[NonNegativeInt, NonNegativeInt]:
+    """Extract ``(passed, failed)`` test counts from ``pytest`` CLI output."""
+    passed = sum(int(m) for m in _PYTEST_PASSED_RE.findall(output))
+    failed = sum(int(m) for m in _PYTEST_FAILED_RE.findall(output))
+    return passed, (1 if returncode != 0 and failed == 0 else failed)
+
+
+@jezz_callable
+def parse_node_counts(
+    output: SourceCodeText,
+    returncode: Annotated[int, Field(ge=-1024, le=1024)],
+) -> tuple[NonNegativeInt, NonNegativeInt]:
+    """Extract ``(passed, failed)`` test counts from ``node --test`` TAP/spec output."""
+    passed = sum(int(m) for m in _NODE_PASS_RE.findall(output))
+    failed = sum(int(m) for m in _NODE_FAIL_RE.findall(output))
+    if returncode == 0 and passed == 0:
+        passed = 1
+    if returncode != 0 and failed == 0:
+        failed = 1
+    return passed, failed
+
+
+@jezz_callable
+def parse_cargo_counts(
+    output: SourceCodeText,
+    returncode: Annotated[int, Field(ge=-1024, le=1024)],
+) -> tuple[NonNegativeInt, NonNegativeInt]:
+    """Extract ``(passed, failed)`` test counts from ``cargo test`` CLI output."""
+    matches = _CARGO_RESULT_RE.findall(output)
+    passed = sum(int(p) for p, _ in matches)
+    failed = sum(int(f) for _, f in matches)
+    return passed, (1 if returncode != 0 and failed == 0 else failed)
+
+
+@jezz_callable
+def parse_go_counts(
+    output: SourceCodeText,
+    returncode: Annotated[int, Field(ge=-1024, le=1024)],
+) -> tuple[NonNegativeInt, NonNegativeInt]:
+    """Extract ``(passed, failed)`` test counts from ``go test -v`` CLI output."""
+    passed = len(_GO_PASS_RE.findall(output))
+    failed = len(_GO_FAIL_RE.findall(output))
+    return passed, (1 if returncode != 0 and failed == 0 else failed)
 
 
 @jezz_callable
@@ -250,6 +339,42 @@ class TranscriptSink:
     turns: list[RecordedLlmTurn] = field(default_factory=list)
 
 
+def _count_turn_tool_calls(response_json: str) -> int:
+    try:
+        msgs = ModelMessagesTypeAdapter.validate_json(response_json.encode("utf-8"))
+    except ValidationError, ValueError:
+        return 0
+    return sum(
+        1
+        for msg in msgs
+        if isinstance(msg, ModelResponse)
+        for part in msg.parts
+        if isinstance(part, ToolCallPart) and not part.tool_name.startswith("final_result")
+    )
+
+
+@jezz_callable
+def summarize_transcript_turns(
+    turns: Annotated[Sequence[RecordedLlmTurn], Field(max_length=512)],
+) -> tuple[
+    NonNegativeInt,
+    NonNegativeInt,
+    NonNegativeInt,
+    NonNegativeInt,
+    NonNegativeInt,
+    NonNegativeInt,
+]:
+    """Return ``(requests, tool_calls, input_tokens, output_tokens, cache_read, cache_write)``."""
+    return (
+        len(turns),
+        sum(_count_turn_tool_calls(t.response_json) for t in turns),
+        sum(t.input_tokens for t in turns),
+        sum(t.output_tokens for t in turns),
+        sum(t.cache_read_tokens for t in turns),
+        sum(t.cache_write_tokens for t in turns),
+    )
+
+
 class _TranscriptRecordingModel(WrapperModel):
     """Transparent ``WrapperModel`` recording every LLM request and response turn."""
 
@@ -303,7 +428,7 @@ def expand_dataset_for_trials(
     trials_per_case: Annotated[PositiveInt, Field(le=16)] = 1,
     base_seed: NonNegativeInt = 0,
 ) -> GuardedDataset:
-    """Replicate ``dataset`` cases across ``trials_per_case`` with deterministic seeds."""
+    """Replicate ``dataset`` cases across stochastic trials with seeded property oracles."""
     if trials_per_case == 1 and base_seed == 0:
         return dataset
     expanded: list[Case[BenchmarkTaskSpec, ArmRunOutcome, BenchmarkCaseMetadata]] = []

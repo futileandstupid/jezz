@@ -3,6 +3,7 @@
 import ast
 from collections import deque
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from typing import Annotated, Final
 
 from pydantic import BaseModel, Field
@@ -19,6 +20,7 @@ from jezz.codes.complexity import compute_callable_metrics, strip_leading_docstr
 from jezz.guards import (
     STRICT_FROZEN_CONFIG,
     IdentifierStr,
+    InstanceGuard,
     LineNumber,
     LoopBudget,
     NonNegativeInt,
@@ -292,3 +294,373 @@ def compute_class_cohesion(cls_node: ast.ClassDef) -> ClassCohesionMetrics:
         lcom4=lcom4,
         stateless_methods=stateless,
     )
+
+
+_REFLECTIVE_MUT_TAILS: Final[frozenset[str]] = frozenset(
+    {
+        "locals",
+        "vars",
+        "eval",
+        "exec",
+        "setattr",
+        "delattr",
+        "__setattr__",
+        "__delattr__",
+        "__new__",
+        "_getframe",
+        "currentframe",
+    }
+)
+_SAFE_METHOD_DECORATOR_TAILS: Final[frozenset[str]] = frozenset(
+    {
+        "require",
+        "ensure",
+        "jezz_callable",
+        "jezz_generator",
+        "validate_call",
+        "property",
+        "cached_property",
+        "staticmethod",
+        "classmethod",
+        "abstractmethod",
+        "overload",
+        "override",
+        "final",
+        "lru_cache",
+    }
+)
+_FORBIDDEN_CLS_DUNDERS: Final[frozenset[str]] = frozenset(
+    {
+        "__setattr__",
+        "__delattr__",
+        "__getattribute__",
+        "__getattr__",
+        "__init_subclass__",
+        "__new__",
+    }
+)
+_PURE_UF_METHODS: Final[frozenset[str]] = frozenset(
+    {
+        "get",
+        "format",
+        "strip",
+        "lstrip",
+        "rstrip",
+        "lower",
+        "upper",
+        "startswith",
+        "endswith",
+        "removeprefix",
+        "removesuffix",
+        "replace",
+        "join",
+        "split",
+    }
+)
+_PURE_UF_BUILTINS: Final[frozenset[str]] = frozenset(
+    {"len", "min", "max", "abs", "bool", "int", "str", "tuple", "frozenset", "any", "all"}
+)
+_IMMUT_GLOBAL_CTORS: Final[frozenset[str]] = frozenset(
+    {"MappingProxyType", "frozenset", "tuple", "compile"}
+)
+_IMPURE_UF_NODES: Final[tuple[type[ast.AST], ...]] = (
+    ast.Raise,
+    ast.Yield,
+    ast.YieldFrom,
+    ast.Global,
+    ast.Nonlocal,
+    ast.Delete,
+    ast.AugAssign,
+    ast.Await,
+    ast.With,
+    ast.AsyncWith,
+    ast.Try,
+)
+
+
+def _has_reflective_mut_call(node: ast.AST) -> bool:
+    return any(
+        (
+            isinstance(sub, ast.Call)
+            and dotted_expr_name(sub.func).rsplit(".", maxsplit=1)[-1] in _REFLECTIVE_MUT_TAILS
+        )
+        or (isinstance(sub, ast.Attribute) and sub.attr.startswith("__"))
+        for sub in ast.walk(node)
+    )
+
+
+def _extract_self_attr_assign(stmt: ast.stmt, recv_id: str) -> tuple[str, ast.expr] | None:
+    tgt: ast.expr | None = None
+    val: ast.expr | None = None
+    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+        tgt, val = stmt.targets[0], stmt.value
+    elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+        tgt, val = stmt.target, stmt.value
+    if (
+        isinstance(tgt, ast.Attribute)
+        and isinstance(tgt.value, ast.Name)
+        and tgt.value.id == recv_id
+        and not tgt.attr.startswith("__")
+        and val is not None
+    ):
+        return tgt.attr, val
+    return None
+
+
+@jezz_callable
+def extract_init_self_assigns(
+    fn_node: Annotated[
+        ast.FunctionDef | ast.AsyncFunctionDef,
+        InstanceGuard((ast.FunctionDef, ast.AsyncFunctionDef)),
+    ],
+) -> tuple[tuple[IdentifierStr, ast.expr], ...] | None:
+    """Extract straight-line ``self.<attr> = <rhs>`` assignments after leading raise guards."""
+    pos_args = [*fn_node.args.posonlyargs, *fn_node.args.args]
+    if not pos_args or pos_args[0].arg != "self" or _has_reflective_mut_call(fn_node):
+        return None
+    recv_id = pos_args[0].arg
+    pairs: list[tuple[str, ast.expr]] = []
+    past_guards = False
+    for stmt in fn_node.body:
+        if (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        ):
+            continue
+        if (
+            not past_guards
+            and isinstance(stmt, ast.If)
+            and not stmt.orelse
+            and stmt.body
+            and isinstance(stmt.body[-1], ast.Raise)
+            and not any(isinstance(sub, ast.Name) and sub.id == recv_id for sub in ast.walk(stmt))
+        ):
+            continue
+        past_guards = True
+        hit = _extract_self_attr_assign(stmt, recv_id)
+        if hit is None:
+            return None
+        pairs.append(hit)
+    return tuple(pairs) if pairs else None
+
+
+def _is_safe_cls_body_assign(stmt: ast.stmt) -> bool:
+    if isinstance(stmt, ast.AnnAssign):
+        return (
+            isinstance(stmt.target, ast.Name)
+            and not stmt.target.id.startswith("__")
+            and (stmt.value is None or isinstance(stmt.value, ast.Constant))
+        )
+    if isinstance(stmt, ast.Assign):
+        return isinstance(stmt.value, ast.Constant) and all(
+            isinstance(t, ast.Name) and not t.id.startswith("__") for t in stmt.targets
+        )
+    return False
+
+
+def _is_pure_recv_projection(
+    sub: ast.Name,
+    parent_of: Mapping[int, ast.AST],
+    allowed_fields: AbstractSet[str] | None,
+) -> bool:
+    parent = parent_of.get(id(sub))
+    if not (
+        isinstance(sub.ctx, ast.Load)
+        and isinstance(parent, ast.Attribute)
+        and parent.value is sub
+        and isinstance(parent.ctx, ast.Load)
+    ):
+        return False
+    if parent.attr.startswith("__") or (
+        allowed_fields is not None and parent.attr not in allowed_fields
+    ):
+        return False
+    gp = parent_of.get(id(parent))
+    if isinstance(gp, ast.Call) and gp.func is parent:
+        return False
+    return not (
+        isinstance(gp, ast.Subscript | ast.Attribute)
+        and gp.value is parent
+        and not isinstance(gp.ctx, ast.Load)
+    )
+
+
+def _method_mutates_or_escapes_recv(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    allowed_fields: AbstractSet[str] | None,
+) -> bool:
+    if fn.name in _FORBIDDEN_CLS_DUNDERS:
+        return True
+    if fn.name == "__init__":
+        return False
+    tails = {
+        dotted_expr_name(d.func if isinstance(d, ast.Call) else d).rsplit(".", maxsplit=1)[-1]
+        for d in fn.decorator_list
+    }
+    if not tails.issubset(_SAFE_METHOD_DECORATOR_TAILS):
+        return True
+    if any(
+        isinstance(sub, ast.Attribute | ast.Subscript) and not isinstance(sub.ctx, ast.Load)
+        for sub in ast.walk(fn)
+    ):
+        return True
+    if tails & {"staticmethod", "classmethod"}:
+        return False
+    pos_args = [*fn.args.posonlyargs, *fn.args.args]
+    if not pos_args or pos_args[0].arg != "self" or fn.args.vararg is not None:
+        return True
+    recv = pos_args[0].arg
+    parent_of = {id(ch): p for p in ast.walk(fn) for ch in ast.iter_child_nodes(p)}
+    return any(
+        isinstance(sub, ast.Name)
+        and sub.id == recv
+        and not _is_pure_recv_projection(sub, parent_of, allowed_fields)
+        for sub in ast.walk(fn)
+    )
+
+
+def _returns_mapping_proxy(fn: ast.FunctionDef) -> bool:
+    rets = [s for s in ast.walk(fn) if isinstance(s, ast.Return)]
+    return bool(rets) and all(
+        r.value is not None
+        and isinstance(r.value, ast.Call)
+        and dotted_expr_name(r.value.func).rsplit(".", maxsplit=1)[-1] == "MappingProxyType"
+        for r in rets
+    )
+
+
+def _is_immut_global_rhs(val: ast.expr, safe_ctors: AbstractSet[str], max_depth: int = 8) -> bool:
+    if max_depth <= 0:
+        return False
+    if isinstance(val, ast.Constant | ast.Name | ast.Attribute):
+        return True
+    if isinstance(val, ast.Tuple):
+        return all(_is_immut_global_rhs(e, safe_ctors, max_depth - 1) for e in val.elts)
+    if (
+        isinstance(val, ast.BinOp)
+        and isinstance(val.op, ast.BitOr)
+        and not isinstance(val.left, ast.Set)
+    ):
+        rhs_ok = (
+            all(_is_immut_global_rhs(e, safe_ctors, max_depth - 1) for e in val.right.elts)
+            if isinstance(val.right, ast.Set)
+            else _is_immut_global_rhs(val.right, safe_ctors, max_depth - 1)
+        )
+        return _is_immut_global_rhs(val.left, safe_ctors, max_depth - 1) and rhs_ok
+    return (
+        isinstance(val, ast.Call)
+        and dotted_expr_name(val.func).rsplit(".", maxsplit=1)[-1] in safe_ctors
+    )
+
+
+def _extract_top_global_bind(stmt: ast.stmt) -> tuple[tuple[str, ...], ast.expr | None]:
+    if isinstance(stmt, ast.Assign):
+        return tuple(t.id for t in stmt.targets if isinstance(t, ast.Name)), stmt.value
+    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+        return (stmt.target.id,), stmt.value
+    return (), None
+
+
+@jezz_callable
+def collect_mutable_module_globals(
+    tree: Annotated[ast.Module, InstanceGuard(ast.Module)],
+) -> frozenset[str]:
+    """Return top-level names bound to mutable/stateful values or reassigned globals."""
+    safe_ctors = _IMMUT_GLOBAL_CTORS | {
+        s.name for s in tree.body if isinstance(s, ast.FunctionDef) and _returns_mapping_proxy(s)
+    }
+    mut: set[str] = {n for sub in ast.walk(tree) if isinstance(sub, ast.Global) for n in sub.names}
+    counts: dict[str, int] = {}
+    deps: list[tuple[str, str]] = []
+    for stmt in tree.body:
+        names, val = _extract_top_global_bind(stmt)
+        if val is None or not names:
+            continue
+        for nm in names:
+            counts[nm] = counts.get(nm, 0) + 1
+            deps.extend((nm, sub.id) for sub in ast.walk(val) if isinstance(sub, ast.Name))
+        if not _is_immut_global_rhs(val, safe_ctors):
+            mut.update(names)
+    mut.update(k for k, c in counts.items() if c > 1)
+    for _ in range(3):
+        mut.update(lhs for lhs, rhs in deps if rhs in mut)
+    return frozenset(mut)
+
+
+def _is_pure_uf_call(call: ast.Call, allowed_calls: AbstractSet[str]) -> bool:
+    if isinstance(call.func, ast.Attribute):
+        return call.func.attr in _PURE_UF_METHODS
+    return dotted_expr_name(call.func) in allowed_calls
+
+
+def _has_only_safe_uf_decorators(fn_node: ast.FunctionDef) -> bool:
+    return all(
+        dotted_expr_name(d.func if isinstance(d, ast.Call) else d).rsplit(".", maxsplit=1)[-1]
+        in {"jezz_callable", "ensure"}
+        for d in fn_node.decorator_list
+    )
+
+
+def _is_impure_uf_subnode(
+    sub: ast.AST,
+    mutable_globals: AbstractSet[str],
+    allowed_calls: AbstractSet[str],
+) -> bool:
+    if isinstance(sub, _IMPURE_UF_NODES):
+        return True
+    if isinstance(sub, ast.Attribute | ast.Subscript) and not isinstance(sub.ctx, ast.Load):
+        return True
+    if isinstance(sub, ast.Name) and sub.id in mutable_globals:
+        return True
+    return isinstance(sub, ast.Call) and not _is_pure_uf_call(sub, allowed_calls)
+
+
+@jezz_callable
+def is_pure_total_uf_body(
+    fn_node: Annotated[ast.FunctionDef, InstanceGuard(ast.FunctionDef)],
+    mutable_globals: Annotated[AbstractSet[str], Field(default_factory=frozenset)],
+    known_pure_fns: Annotated[AbstractSet[str], Field(default_factory=frozenset)],
+) -> bool:
+    """Return True iff ``fn_node`` is total, side-effect-free, and reads no mutable globals."""
+    a = fn_node.args
+    if (
+        a.vararg
+        or a.kwarg
+        or a.kwonlyargs
+        or a.defaults
+        or not _has_only_safe_uf_decorators(fn_node)
+    ):
+        return False
+    allowed_calls = _PURE_UF_BUILTINS | set(known_pure_fns)
+    return not any(
+        _is_impure_uf_subnode(sub, mutable_globals, allowed_calls)
+        for stmt in fn_node.body
+        for sub in ast.walk(stmt)
+    )
+
+
+@jezz_callable
+def class_has_self_mutator(
+    cls_node: Annotated[ast.ClassDef, InstanceGuard(ast.ClassDef)],
+    allowed_fields: Annotated[
+        AbstractSet[IdentifierStr] | None,
+        Field(default=None),
+    ] = None,
+) -> bool:
+    """Return True iff ``cls_node`` can mutate or escape ``self`` outside ``__init__``."""
+    if _has_reflective_mut_call(cls_node):
+        return True
+    for item in cls_node.body:
+        is_doc = (
+            isinstance(item, ast.Expr)
+            and isinstance(item.value, ast.Constant)
+            and isinstance(item.value.value, str)
+        )
+        if is_doc or isinstance(item, ast.Pass) or _is_safe_cls_body_assign(item):
+            continue
+        if not isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
+            return True
+        if _method_mutates_or_escapes_recv(item, allowed_fields):
+            return True
+    return False

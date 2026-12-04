@@ -10,6 +10,7 @@ from jezz.codes.ast_utils import (
     RawDiscrepancy,
     SourceSpan,
     SourceUnit,
+    dotted_expr_name,
     is_type_checking_guard,
 )
 from jezz.codes.cohesion import (
@@ -487,4 +488,67 @@ def check_cog_005(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
             continue
         metrics = compute_class_cohesion(cls_node)
         discrepancies.extend(_evaluate_class_metrics(unit.file_path, cls_node.col_offset, metrics))
+    return discrepancies
+
+
+_UNBOUNDED_READ_METHODS: Final[frozenset[str]] = frozenset({"fetchall", "read_text", "read_bytes"})
+
+
+def _is_unbounded_cache_decorator(dec: ast.expr) -> bool:
+    tail = dotted_expr_name(dec).rsplit(".", maxsplit=1)[-1]
+    if tail == "cache":
+        return True
+    if tail != "lru_cache" or not isinstance(dec, ast.Call):
+        return False
+    if dec.args and isinstance(dec.args[0], ast.Constant) and dec.args[0].value is None:
+        return True
+    return any(
+        kw.arg == "maxsize" and isinstance(kw.value, ast.Constant) and kw.value.value is None
+        for kw in dec.keywords
+    )
+
+
+def _is_unbounded_stream_slurp(call: ast.Call) -> bool:
+    if not isinstance(call.func, ast.Attribute):
+        return False
+    m = call.func.attr
+    return m in _UNBOUNDED_READ_METHODS or (
+        m in {"read", "readlines"} and not (call.args or call.keywords)
+    )
+
+
+@jezz_callable
+def check_flt_006(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
+    """Inspect ``unit`` for JBC-FLT-006 (bounded caches & capped stream/file/DB reads)."""
+    discrepancies = [
+        RawDiscrepancy(
+            code_id="JBC-FLT-006",
+            location=SourceSpan(
+                file_path=unit.file_path,
+                line=dec.lineno,
+                column=dec.col_offset,
+                symbol=ctx.qualname,
+            ),
+            message=f"Unbounded memoization cache on '{ctx.qualname}' leaks memory.",
+            remediation="Use @functools.lru_cache(maxsize=N) with a finite integer N.",
+        )
+        for ctx in unit.callables
+        for dec in ctx.node.decorator_list
+        if _is_unbounded_cache_decorator(dec)
+    ]
+    if unit.is_test_file:
+        return discrepancies
+    for node in unit.calls:
+        if _is_unbounded_stream_slurp(node):
+            method = node.func.attr if isinstance(node.func, ast.Attribute) else "read"
+            discrepancies.append(
+                RawDiscrepancy(
+                    code_id="JBC-FLT-006",
+                    location=SourceSpan(
+                        file_path=unit.file_path, line=node.lineno, column=node.col_offset
+                    ),
+                    message=f"Unbounded '.{method}()' call risks memory exhaustion (OOM).",
+                    remediation="Use read_bounded_text(), read(max_bytes), or fetchmany(limit).",
+                )
+            )
     return discrepancies

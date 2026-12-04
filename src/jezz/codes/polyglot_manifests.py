@@ -1,19 +1,29 @@
-"""Ecosystem manifest parsers (package.json, Cargo.toml, go.mod) for JBC-VRF-003."""
+"""Ecosystem manifest parsers (package.json, Cargo.toml, go.mod) and TS alias binders."""
 
 import re
 import tomllib
+from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Annotated, Final
 
-from pydantic import TypeAdapter, ValidationError
+import tree_sitter as ts
+from pydantic import Field, TypeAdapter, ValidationError
 
-from jezz.codes.polyglot_ir import EcosystemManifest
+from jezz.codes.polyglot_cst import (
+    iter_cst_nodes,
+    node_text,
+    unquote_cst_string,
+)
+from jezz.codes.polyglot_ir import EcosystemManifest, GuardedTsNode
 from jezz.guards import (
     WIRE_FROZENSET_VALIDATOR,
     BoundedText,
     ContainedPath,
     IdentifierStr,
+    InstanceGuard,
     LoopBudget,
     jezz_callable,
     read_bounded_text,
@@ -133,6 +143,103 @@ GO_STDLIB_ROOTS: Final[frozenset[str]] = frozenset(
         "weak",
     }
 )
+
+_TS_TRACKED_MOD_SPECS: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "child_process": "child_process",
+        "node:child_process": "child_process",
+        "fs": "fs",
+        "node:fs": "fs",
+        "fs/promises": "fs.promises",
+        "node:fs/promises": "fs.promises",
+        "path": "path",
+        "node:path": "path",
+        "undici": "undici",
+        "util": "util",
+        "node:util": "util",
+        "vm": "vm",
+        "node:vm": "vm",
+    }
+)
+_TS_GLOBAL_ROOTS: Final[frozenset[str]] = frozenset({"globalThis", "window", "global", "self"})
+TS_BANNED_EXEC_SINKS: Final[frozenset[str]] = frozenset(
+    {
+        "eval",
+        "Function",
+        "child_process.exec",
+        "child_process.execSync",
+        "exec",
+        "execSync",
+        "vm.runInContext",
+        "vm.runInNewContext",
+        "vm.runInThisContext",
+        "vm.compileFunction",
+        "runInContext",
+        "runInNewContext",
+        "runInThisContext",
+        "compileFunction",
+    }
+)
+TS_BANNED_NEW_CTORS: Final[frozenset[str]] = frozenset({"Function", "vm.Script", "Script"})
+TS_SHELL_OPT_SINKS: Final[frozenset[str]] = frozenset(
+    {
+        "child_process.spawn",
+        "child_process.spawnSync",
+        "child_process.execFile",
+        "child_process.execFileSync",
+        "spawn",
+        "spawnSync",
+        "execFile",
+        "execFileSync",
+        "Bun.spawn",
+        "Bun.spawnSync",
+    }
+)
+TS_RAW_FS_SINKS: Final[frozenset[str]] = frozenset(
+    {
+        "fs.readFileSync",
+        "fs.readFile",
+        "fs.promises.readFile",
+        "readFileSync",
+        "readFile",
+        "fs.unlinkSync",
+        "fs.unlink",
+        "fs.rmSync",
+        "fs.rm",
+    }
+)
+TS_SHELL_TRUE_RE: Final[re.Pattern[str]] = re.compile(
+    r"""(?:\bshell\b|["']shell["']|\[\s*["'`]shell["'`]\s*])\s*:\s*(?!false\b|undefined\b|0\b|""\b|''\b)\S"""
+)
+_TS_ENV_SHELL_PATHS: Final[frozenset[str]] = frozenset(
+    {"process.env.SHELL", "process.env.COMSPEC", "Bun.env.SHELL", "Bun.env.COMSPEC"}
+)
+TS_WRAPPER_EXPR_TYPES: Final[frozenset[str]] = frozenset(
+    {
+        "parenthesized_expression",
+        "non_null_expression",
+        "as_expression",
+        "satisfies_expression",
+        "type_assertion",
+        "await_expression",
+    }
+)
+
+
+@dataclass(frozen=True)
+class TsExecEnv:
+    """Pre-collected TypeScript import aliases, string constants, and array/option bindings."""
+
+    aliases: Mapping[str, str]
+    str_consts: Mapping[str, str]
+    arr_consts: Mapping[str, tuple[str | None, ...]]
+    shell_opt_vars: frozenset[str]
+    timed_opt_vars: frozenset[str] = frozenset()
+    signal_opt_vars: frozenset[str] = frozenset()
+    promisified_vars: frozenset[str] = frozenset()
+    falsy_vars: frozenset[str] = frozenset()
+    bad_timeout_vars: frozenset[str] = frozenset()
+    regex_vars: frozenset[str] = frozenset()
 
 
 @jezz_callable
@@ -445,3 +552,371 @@ def is_go_import_grounded(
         if trimmed == declared or trimmed.startswith(f"{declared}/"):
             return True
     return False
+
+
+def _normalize_ts_global_prefix(canonical: str) -> str:
+    head, dot, tail = canonical.partition(".")
+    if dot and head in _TS_GLOBAL_ROOTS:
+        return tail
+    return "fetch" if canonical == "undici.fetch" else canonical
+
+
+def _resolve_ts_alias_str(raw: str, aliases: Mapping[str, str]) -> str:
+    if not raw:
+        return ""
+    head, dot, tail = raw.partition(".")
+    mapped = aliases.get(head)
+    resolved = (f"{mapped}.{tail}" if dot else mapped) if mapped is not None else raw
+    return _normalize_ts_global_prefix(resolved)
+
+
+def _extract_ts_require_spec(call_node: ts.Node) -> str | None:
+    fn = call_node.child_by_field_name("function")
+    args = call_node.child_by_field_name("arguments")
+    if (
+        fn is None
+        or args is None
+        or not args.named_children
+        or node_text(fn).strip() not in {"require", "import"}
+    ):
+        return None
+    return _TS_TRACKED_MOD_SPECS.get(unquote_cst_string(node_text(args.named_children[0])).strip())
+
+
+@jezz_callable
+def extract_ts_index_prop(
+    idx_node: GuardedTsNode | None,
+    str_consts: Annotated[Mapping[BoundedText, BoundedText], Field(max_length=10_000)],
+) -> BoundedText:
+    """Resolve a static string or constant-identifier property key from a TS subscript."""
+    if idx_node is None:
+        return ""
+    if idx_node.type in {"string", "template_string"} and "${" not in node_text(idx_node):
+        return unquote_cst_string(node_text(idx_node)).strip()[:256]
+    return (
+        str_consts.get(node_text(idx_node).strip(), "")[:256]
+        if idx_node.type == "identifier"
+        else ""
+    )
+
+
+def _canonical_ts_prop_access(
+    node: ts.Node,
+    aliases: Mapping[str, str],
+    str_consts: Mapping[str, str],
+    remaining_depth: int,
+) -> str:
+    obj = _canonical_ts_raw(
+        node.child_by_field_name("object"),
+        aliases,
+        str_consts,
+        remaining_depth=remaining_depth - 1,
+    )
+    if node.type == "member_expression":
+        prop_n = node.child_by_field_name("property")
+        prop = node_text(prop_n).strip() if prop_n is not None else ""
+        return _resolve_ts_alias_str(f"{obj}.{prop}" if obj else prop, aliases)
+    prop = extract_ts_index_prop(node.child_by_field_name("index"), str_consts)
+    return _resolve_ts_alias_str(f"{obj}.{prop}", aliases) if (obj and prop) else ""
+
+
+def _canonical_ts_call_expr(
+    node: ts.Node,
+    aliases: Mapping[str, str],
+    str_consts: Mapping[str, str],
+    remaining_depth: int,
+) -> str:
+    req_mod = _extract_ts_require_spec(node)
+    if req_mod is not None:
+        return req_mod
+    fn_canon = _canonical_ts_raw(
+        node.child_by_field_name("function"),
+        aliases,
+        str_consts,
+        remaining_depth=remaining_depth - 1,
+    )
+    args = node.child_by_field_name("arguments")
+    if fn_canon in {"util.promisify", "promisify"} and args and args.named_children:
+        return _canonical_ts_raw(
+            args.named_children[0], aliases, str_consts, remaining_depth=remaining_depth - 1
+        )
+    return ""
+
+
+def _canonical_ts_raw(
+    node: ts.Node | None,
+    aliases: Mapping[str, str],
+    str_consts: Mapping[str, str],
+    *,
+    remaining_depth: int = 16,
+) -> str:
+    if node is None or remaining_depth <= 0 or node.type == "new_expression":
+        return ""
+    if node.type in TS_WRAPPER_EXPR_TYPES and node.named_children:
+        return _canonical_ts_raw(
+            node.named_children[0], aliases, str_consts, remaining_depth=remaining_depth - 1
+        )
+    if node.type == "identifier":
+        return _resolve_ts_alias_str(node_text(node).strip(), aliases)
+    if node.type == "call_expression":
+        return _canonical_ts_call_expr(node, aliases, str_consts, remaining_depth)
+    if node.type in {"member_expression", "subscript_expression"}:
+        return _canonical_ts_prop_access(node, aliases, str_consts, remaining_depth)
+    return re.sub(r"\s+", "", node_text(node))[:256]
+
+
+@jezz_callable
+def canonical_ts_expr(
+    node: GuardedTsNode | None,
+    env: Annotated[TsExecEnv, InstanceGuard(TsExecEnv)],
+) -> BoundedText:
+    """Resolve a TypeScript CST expression into its canonical module/global symbol name."""
+    return _canonical_ts_raw(node, env.aliases, env.str_consts)
+
+
+@jezz_callable
+def canonical_ts_from_maps(
+    node: GuardedTsNode | None,
+    aliases: Annotated[Mapping[BoundedText, BoundedText], Field(max_length=10_000)],
+    str_consts: Annotated[Mapping[BoundedText, BoundedText], Field(max_length=10_000)],
+) -> BoundedText:
+    """Resolve a TypeScript CST expression directly from alias and string-constant maps."""
+    return _canonical_ts_raw(node, aliases, str_consts)
+
+
+def _bind_ts_identifier_children(node: ts.Node, target: str, aliases: dict[str, str]) -> None:
+    for child in node.named_children:
+        if child.type == "identifier":
+            aliases[node_text(child).strip()] = target
+
+
+def _record_ts_import_specifier(sub: ts.Node, mod_canon: str, aliases: dict[str, str]) -> None:
+    orig_n = sub.child_by_field_name("name")
+    alias_n = sub.child_by_field_name("alias")
+    orig = node_text(orig_n).strip() if orig_n is not None else ""
+    local = node_text(alias_n).strip() if alias_n is not None else orig
+    if orig and local:
+        aliases[local] = _normalize_ts_global_prefix(f"{mod_canon}.{orig}")
+
+
+def _record_ts_tracked_import(stmt: ts.Node, aliases: dict[str, str]) -> None:
+    src_node = stmt.child_by_field_name("source")
+    if src_node is None:
+        return
+    mod_canon = _TS_TRACKED_MOD_SPECS.get(unquote_cst_string(node_text(src_node)).strip())
+    if mod_canon is None:
+        return
+    for sub in iter_cst_nodes(stmt):
+        if sub.type in {"namespace_import", "import_clause"}:
+            _bind_ts_identifier_children(sub, mod_canon, aliases)
+        if sub.type == "import_specifier":
+            _record_ts_import_specifier(sub, mod_canon, aliases)
+
+
+def _pair_from_ts_pattern_child(
+    child: ts.Node,
+    v_node: ts.Node,
+) -> tuple[str, ts.Node, str] | None:
+    if child.type == "shorthand_property_identifier_pattern":
+        ident = node_text(child).strip()
+        return (ident, v_node, ident) if ident else None
+    if child.type != "pair_pattern":
+        return None
+    k_n = child.child_by_field_name("key")
+    val_n = child.child_by_field_name("value")
+    key = unquote_cst_string(node_text(k_n)).strip() if k_n is not None else ""
+    lhs = node_text(val_n).strip() if (val_n and val_n.type == "identifier") else ""
+    return (lhs, v_node, key) if (key and lhs) else None
+
+
+def _ts_binary_op_tok(node: ts.Node) -> str:
+    for child in node.children:
+        if not child.is_named and (tok := node_text(child).strip()):
+            return tok
+    return ""
+
+
+def _resolve_ts_env_lookup(
+    node: ts.Node,
+    aliases: Mapping[str, str],
+    str_consts: Mapping[str, str],
+    remaining_depth: int,
+) -> str | None:
+    if remaining_depth <= 0:
+        return None
+    if node.type in {"member_expression", "subscript_expression"}:
+        return (
+            "$shell"
+            if _canonical_ts_raw(node, aliases, str_consts) in _TS_ENV_SHELL_PATHS
+            else None
+        )
+    if node.type == "call_expression":
+        fn = _canonical_ts_raw(node.child_by_field_name("function"), aliases, str_consts)
+        args = node.child_by_field_name("arguments")
+        if fn == "Deno.env.get" and args and args.named_children:
+            key = _resolve_ts_str_raw(
+                args.named_children[0], aliases, str_consts, remaining_depth=remaining_depth - 1
+            )
+            return "$shell" if (key or "").upper() in {"SHELL", "COMSPEC"} else None
+    return None
+
+
+def _resolve_ts_binary_str(
+    node: ts.Node,
+    aliases: Mapping[str, str],
+    str_consts: Mapping[str, str],
+    remaining_depth: int,
+) -> str | None:
+    op = _ts_binary_op_tok(node)
+    left = _resolve_ts_str_raw(
+        node.child_by_field_name("left"), aliases, str_consts, remaining_depth=remaining_depth - 1
+    )
+    right = _resolve_ts_str_raw(
+        node.child_by_field_name("right"), aliases, str_consts, remaining_depth=remaining_depth - 1
+    )
+    if op == "+":
+        return f"{left}{right}"[:256] if (left is not None and right is not None) else None
+    if op in {"??", "||"}:
+        return "$shell" if "$shell" in (left, right) else left
+    return None
+
+
+def _resolve_ts_str_raw(
+    node: ts.Node | None,
+    aliases: Mapping[str, str],
+    str_consts: Mapping[str, str],
+    *,
+    remaining_depth: int = 8,
+) -> str | None:
+    if node is None or remaining_depth <= 0:
+        return None
+    if node.type in TS_WRAPPER_EXPR_TYPES and node.named_children:
+        return _resolve_ts_str_raw(
+            node.named_children[0], aliases, str_consts, remaining_depth=remaining_depth - 1
+        )
+    if node.type in {"string", "template_string"} and "${" not in node_text(node):
+        return unquote_cst_string(node_text(node)).strip()[:256]
+    if node.type == "identifier":
+        return str_consts.get(node_text(node).strip())
+    if node.type == "binary_expression":
+        return _resolve_ts_binary_str(node, aliases, str_consts, remaining_depth)
+    if node.type == "ternary_expression":
+        c_tok = _resolve_ts_str_raw(
+            node.child_by_field_name("consequence"),
+            aliases,
+            str_consts,
+            remaining_depth=remaining_depth - 1,
+        )
+        a_tok = _resolve_ts_str_raw(
+            node.child_by_field_name("alternative"),
+            aliases,
+            str_consts,
+            remaining_depth=remaining_depth - 1,
+        )
+        return "$shell" if "$shell" in (c_tok, a_tok) else None
+    return _resolve_ts_env_lookup(node, aliases, str_consts, remaining_depth - 1)
+
+
+@jezz_callable
+def resolve_ts_str_token(
+    node: GuardedTsNode | None,
+    aliases: Annotated[Mapping[BoundedText, BoundedText], Field(max_length=10_000)],
+    str_consts: Annotated[Mapping[BoundedText, BoundedText], Field(max_length=10_000)],
+) -> BoundedText | None:
+    """Resolve a TypeScript string expression or SHELL/COMSPEC lookup to a bounded token."""
+    return _resolve_ts_str_raw(node, aliases, str_consts)
+
+
+def _is_ts_trackable_alias(resolved: str) -> bool:
+    return (
+        resolved in {"fetch", "eval", "Function", "exec", "execSync", "promisify"}
+        or resolved in TS_BANNED_EXEC_SINKS
+        or resolved in TS_BANNED_NEW_CTORS
+        or resolved in TS_SHELL_OPT_SINKS
+        or resolved in TS_RAW_FS_SINKS
+        or resolved.startswith(("child_process", "fs", "path", "util", "vm"))
+    )
+
+
+def _step_ts_rebind(
+    lhs: str,
+    rhs_node: ts.Node,
+    attr_suffix: str,
+    aliases: dict[str, str],
+    str_consts: dict[str, str],
+) -> None:
+    if not attr_suffix:
+        s_val = _resolve_ts_str_raw(rhs_node, aliases, str_consts)
+        if s_val is not None and lhs not in str_consts:
+            str_consts[lhs] = s_val
+            return
+    base = _canonical_ts_raw(rhs_node, aliases, str_consts)
+    if not base:
+        return
+    full = _normalize_ts_global_prefix(f"{base}.{attr_suffix}" if attr_suffix else base)
+    if lhs != full and _is_ts_trackable_alias(full):
+        aliases[lhs] = full
+
+
+def _propagate_ts_rebinds(
+    rebinds: Sequence[tuple[str, ts.Node, str]],
+    aliases: dict[str, str],
+    str_consts: dict[str, str],
+) -> None:
+    for _ in range(3):
+        for lhs, rhs_node, attr_suffix in rebinds:
+            _step_ts_rebind(lhs, rhs_node, attr_suffix, aliases, str_consts)
+
+
+def _record_ts_decl_pass1(
+    node: ts.Node,
+    str_consts: dict[str, str],
+    rebinds: list[tuple[str, ts.Node, str]],
+) -> None:
+    n_node = node.child_by_field_name("name")
+    v_node = node.child_by_field_name("value")
+    if n_node is None or v_node is None:
+        return
+    if n_node.type == "object_pattern":
+        rebinds.extend(
+            e
+            for c in n_node.named_children
+            if (e := _pair_from_ts_pattern_child(c, v_node)) is not None
+        )
+        return
+    if n_node.type != "identifier":
+        return
+    lhs = node_text(n_node).strip()
+    if v_node.type in {"string", "template_string"} and "${" not in node_text(v_node):
+        str_consts[lhs] = unquote_cst_string(node_text(v_node)).strip()[:256]
+        return
+    rebinds.append((lhs, v_node, ""))
+
+
+@jezz_callable
+def collect_ts_alias_and_str_env(
+    root: GuardedTsNode,
+) -> tuple[Mapping[str, str], Mapping[str, str], tuple[ts.Node, ...]]:
+    """Collect TypeScript pass-1 import aliases, string constants, and flattened CST nodes."""
+    aliases: dict[str, str] = {}
+    str_consts: dict[str, str] = {}
+    rebinds: list[tuple[str, ts.Node, str]] = []
+    cst_nodes = tuple(iter_cst_nodes(root))
+    for node in cst_nodes:
+        if node.type == "import_statement":
+            _record_ts_tracked_import(node, aliases)
+        if node.type == "variable_declarator":
+            _record_ts_decl_pass1(node, str_consts, rebinds)
+        if node.type == "assignment_expression":
+            left = node.child_by_field_name("left")
+            right = node.child_by_field_name("right")
+            if left is not None and left.type == "identifier" and right is not None:
+                rebinds.append((node_text(left).strip(), right, ""))
+            elif left is not None and left.type == "object_pattern" and right is not None:
+                rebinds.extend(
+                    e
+                    for c in left.named_children
+                    if (e := _pair_from_ts_pattern_child(c, right)) is not None
+                )
+    _propagate_ts_rebinds(rebinds, aliases, str_consts)
+    return MappingProxyType(aliases), MappingProxyType(str_consts), cst_nodes

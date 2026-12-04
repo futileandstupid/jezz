@@ -4,12 +4,20 @@ import ast
 import hashlib
 import time
 from collections.abc import Callable, Mapping, Sequence
-from typing import Annotated, Self
+from dataclasses import dataclass
+from typing import Annotated, Final, Self
 
 import icontract
 from pydantic import BaseModel, Field, model_validator
 
-from jezz.codes.ast_utils import GuardedSourceUnit, SourceUnit
+from jezz.codes.ast_utils import (
+    CallableContext,
+    CommentToken,
+    GuardedSourceUnit,
+    SourceUnit,
+    dotted_expr_name,
+    resolve_aliased_dotted_name,
+)
 from jezz.codes.permits import SealDigestStr
 from jezz.codes.polyglot_ir import (
     InspectedUnit,
@@ -27,6 +35,7 @@ from jezz.codes.smt.ir import (
     ContractObligation,
     ContractProofStatus,
     ObligationProofResult,
+    PureHelperSpec,
     SmtAssert,
     SmtAssign,
     SmtAssume,
@@ -60,8 +69,10 @@ from jezz.codes.smt.ir import (
 from jezz.codes.smt.solver import clamp_solver_timeout_ms, discharge_obligation
 from jezz.codes.smt.vcgen import extract_polyglot_unit_obligations
 from jezz.codes.smt.vcgen_py import (
+    LoweredPyCallableFrame,
     build_py_module_smt_context,
-    extract_py_unit_body_obligations,
+    lower_py_callable_frame,
+    lower_py_contract_lambda,
     lower_py_expr_with_fields,
     parse_contract_directive_expr,
 )
@@ -70,15 +81,69 @@ from jezz.codes.smt.vcgen_py_ext import (
     collect_py_callable_params,
     extract_comment_directives,
     extract_leading_raise_preconditions,
+    extract_pydantic_schema_obligation,
 )
 from jezz.guards import (
     STRICT_FROZEN_CONFIG,
     WIRE_TUPLE_VALIDATOR,
     BoundedText,
     IdentifierStr,
+    LoopBudget,
     NonNegativeInt,
     SourceCodeText,
     jezz_callable,
+)
+
+_DBC_ROOT_MARKERS: Final[frozenset[str]] = frozenset(
+    {"DBC", "icontract.DBC", "DBCMeta", "icontract.DBCMeta"}
+)
+_KNOWN_NON_DBC_BASES: Final[frozenset[str]] = frozenset(
+    {
+        "object",
+        "builtins.object",
+        "BaseModel",
+        "pydantic.BaseModel",
+        "Enum",
+        "enum.Enum",
+        "StrEnum",
+        "enum.StrEnum",
+        "IntEnum",
+        "enum.IntEnum",
+        "Flag",
+        "enum.Flag",
+        "IntFlag",
+        "enum.IntFlag",
+        "Protocol",
+        "typing.Protocol",
+        "typing_extensions.Protocol",
+        "ABC",
+        "abc.ABC",
+        "Generic",
+        "typing.Generic",
+        "Exception",
+        "BaseException",
+        "RuntimeError",
+        "ValueError",
+        "TypeError",
+        "LookupError",
+        "KeyError",
+        "IndexError",
+        "OSError",
+        "ArithmeticError",
+        "NodeVisitor",
+        "ast.NodeVisitor",
+        "NodeTransformer",
+        "ast.NodeTransformer",
+        "MetaPathFinder",
+        "importlib.abc.MetaPathFinder",
+        "Model",
+        "pydantic_ai.models.Model",
+        "WrapperModel",
+        "pydantic_ai.models.wrapper.WrapperModel",
+        "BaseNode",
+        "pydantic_graph.BaseNode",
+        "pydantic_graph.nodes.BaseNode",
+    }
 )
 
 
@@ -214,6 +279,228 @@ def prove_obligations(
     )
 
 
+@dataclass(frozen=True)
+class _ClsRecord:
+    key: str
+    unit: SourceUnit
+    cls_node: ast.ClassDef
+    mod_ctx: ModuleSmtContext
+    methods: Mapping[str, CallableContext]
+
+
+@dataclass(frozen=True)
+class _ResolvedHierarchy:
+    lineage: tuple[_ClsRecord, ...]
+    is_dbc: bool
+    has_unresolved_base: bool
+
+
+@dataclass(frozen=True)
+class _PyWorkspaceRegistry:
+    mod_ctxs: Mapping[str, ModuleSmtContext]
+    by_key: Mapping[str, _ClsRecord]
+    by_cls_id: Mapping[int, _ResolvedHierarchy]
+
+
+def _lookup_parent_record(
+    raw: str,
+    resolved: str,
+    current: _ClsRecord,
+    by_key: Mapping[str, _ClsRecord],
+) -> _ClsRecord | None:
+    same_file_key = f"{current.unit.file_path}::{raw}"
+    is_imported = raw in current.unit.bindings.sym_aliases
+    candidates = (
+        (resolved,)
+        if is_imported
+        else (same_file_key, resolved, f"{current.unit.module_name}.{raw}")
+    )
+    for cand in candidates:
+        rec = by_key.get(cand)
+        if rec is not None and rec.cls_node is not current.cls_node:
+            return rec
+    return None
+
+
+def _inspect_cls_metaclass(rec: _ClsRecord) -> tuple[bool, bool]:
+    for kw in rec.cls_node.keywords:
+        if kw.arg is None:
+            return False, True
+        if kw.arg != "metaclass":
+            continue
+        m_res = resolve_aliased_dotted_name(kw.value, rec.unit.bindings.sym_aliases)
+        m_raw = dotted_expr_name(kw.value)
+        if m_res in _DBC_ROOT_MARKERS or m_raw in _DBC_ROOT_MARKERS:
+            return True, False
+        if m_res not in {"ABCMeta", "abc.ABCMeta", "type", "builtins.type"}:
+            return False, True
+    return False, False
+
+
+def _inspect_direct_cls_bases(
+    rec: _ClsRecord,
+    by_key: Mapping[str, _ClsRecord],
+) -> tuple[list[_ClsRecord], bool, bool]:
+    parents: list[_ClsRecord] = []
+    direct_dbc, unresolved = _inspect_cls_metaclass(rec)
+    for base_expr in rec.cls_node.bases:
+        tgt = base_expr.value if isinstance(base_expr, ast.Subscript) else base_expr
+        raw = dotted_expr_name(tgt)
+        resolved = resolve_aliased_dotted_name(tgt, rec.unit.bindings.sym_aliases)
+        if resolved in _DBC_ROOT_MARKERS or raw in _DBC_ROOT_MARKERS:
+            direct_dbc = True
+            continue
+        parent = _lookup_parent_record(raw, resolved, rec, by_key)
+        if parent is not None:
+            parents.append(parent)
+            continue
+        is_known = resolved in _KNOWN_NON_DBC_BASES or (
+            raw in _KNOWN_NON_DBC_BASES and "." not in resolved
+        )
+        unresolved = unresolved or (not is_known)
+    return parents, direct_dbc, unresolved
+
+
+def _resolve_cls_hierarchy(
+    rec: _ClsRecord,
+    by_key: Mapping[str, _ClsRecord],
+) -> _ResolvedHierarchy:
+    lineage: list[_ClsRecord] = []
+    visited: set[str] = set()
+    stack: list[tuple[_ClsRecord, bool]] = [(rec, False)]
+    is_dbc = False
+    unresolved = False
+    budget = LoopBudget(max_steps=128)
+    while stack:
+        budget.tick()
+        cur, expanded = stack.pop()
+        if expanded:
+            lineage.append(cur)
+            continue
+        if cur.key in visited:
+            continue
+        visited.add(cur.key)
+        parents, d_dbc, d_unres = _inspect_direct_cls_bases(cur, by_key)
+        is_dbc = is_dbc or d_dbc
+        unresolved = unresolved or d_unres
+        stack.append((cur, True))
+        for p_rec in reversed(parents):
+            if p_rec.key not in visited:
+                stack.append((p_rec, False))
+    return _ResolvedHierarchy(
+        lineage=tuple(lineage),
+        is_dbc=is_dbc,
+        has_unresolved_base=unresolved,
+    )
+
+
+def _bind_unique_cls_key(
+    by_key: dict[str, _ClsRecord],
+    seen_keys: set[str],
+    key: str,
+    target: _ClsRecord | None,
+) -> None:
+    if key in seen_keys:
+        by_key.pop(key, None)
+        return
+    seen_keys.add(key)
+    if target is not None:
+        by_key[key] = target
+
+
+def _apply_unit_cls_alias_stmt(
+    unit: SourceUnit,
+    stmt: ast.stmt,
+    by_key: dict[str, _ClsRecord],
+    seen_keys: set[str],
+) -> None:
+    lhs_names: list[str] = []
+    val: ast.expr | None = None
+    if isinstance(stmt, ast.Assign):
+        lhs_names = [t.id for t in stmt.targets if isinstance(t, ast.Name)]
+        val = stmt.value
+    elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value:
+        lhs_names = [stmt.target.id]
+        val = stmt.value
+    if not lhs_names or val is None:
+        return
+    target: _ClsRecord | None = None
+    if isinstance(val, ast.Name | ast.Attribute):
+        rhs_res = resolve_aliased_dotted_name(val, unit.bindings.sym_aliases)
+        rhs_raw = dotted_expr_name(val)
+        target = (
+            by_key.get(f"{unit.file_path}::{rhs_raw}")
+            or by_key.get(rhs_res)
+            or by_key.get(f"{unit.module_name}.{rhs_raw}")
+        )
+    for nm in lhs_names:
+        _bind_unique_cls_key(by_key, seen_keys, f"{unit.file_path}::{nm}", target)
+        if unit.module_name:
+            _bind_unique_cls_key(by_key, seen_keys, f"{unit.module_name}.{nm}", target)
+
+
+def _register_module_cls_aliases(
+    py_units: Sequence[SourceUnit],
+    by_key: dict[str, _ClsRecord],
+    seen_keys: set[str],
+) -> None:
+    for unit in py_units:
+        if not unit.is_test_file:
+            for stmt in unit.tree.body:
+                _apply_unit_cls_alias_stmt(unit, stmt, by_key, seen_keys)
+
+
+def _index_unit_classes(
+    unit: SourceUnit,
+    m_ctx: ModuleSmtContext,
+    by_key: dict[str, _ClsRecord],
+    seen_keys: set[str],
+    all_recs: list[_ClsRecord],
+    nested_ids: set[int],
+) -> None:
+    top_set = {id(s) for s in unit.tree.body if isinstance(s, ast.ClassDef)}
+    for idx, cls_n in enumerate(unit.classes):
+        is_top = id(cls_n) in top_set
+        suffix = cls_n.name if is_top else f"__nested_{idx}_{cls_n.name}"
+        key = f"{unit.file_path}::{suffix}"
+        methods = {
+            c.node.name: c
+            for c in unit.callables
+            if c.enclosing_class is cls_n and not c.in_type_checking
+        }
+        rec = _ClsRecord(key, unit, cls_n, m_ctx, methods)
+        all_recs.append(rec)
+        _bind_unique_cls_key(by_key, seen_keys, key, rec)
+        if is_top and unit.module_name:
+            _bind_unique_cls_key(by_key, seen_keys, f"{unit.module_name}.{cls_n.name}", rec)
+        elif not is_top:
+            nested_ids.add(id(cls_n))
+
+
+def _build_py_workspace_registry(py_units: Sequence[SourceUnit]) -> _PyWorkspaceRegistry:
+    mod_ctxs = {u.file_path: build_py_module_smt_context(u) for u in py_units if not u.is_test_file}
+    by_key: dict[str, _ClsRecord] = {}
+    seen_keys: set[str] = set()
+    all_recs: list[_ClsRecord] = []
+    nested_ids: set[int] = set()
+    for unit in py_units:
+        if not unit.is_test_file:
+            _index_unit_classes(
+                unit, mod_ctxs[unit.file_path], by_key, seen_keys, all_recs, nested_ids
+            )
+    _register_module_cls_aliases(py_units, by_key, seen_keys)
+    by_cls_id = {
+        id(rec.cls_node): (
+            _ResolvedHierarchy(h.lineage, h.is_dbc, True)
+            if (id(rec.cls_node) in nested_ids and rec.cls_node.bases)
+            else h
+        )
+        for rec in all_recs
+        if (h := _resolve_cls_hierarchy(rec, by_key)) is not None
+    }
+    return _PyWorkspaceRegistry(mod_ctxs=mod_ctxs, by_key=by_key, by_cls_id=by_cls_id)
+
+
 def _opaque_py_cls_ob(unit: SourceUnit, cls_node: ast.ClassDef, reason: str) -> ContractObligation:
     return ContractObligation(
         obligation_id=f"{unit.file_path}::{cls_node.name}",
@@ -228,15 +515,13 @@ def _opaque_py_cls_ob(unit: SourceUnit, cls_node: ast.ClassDef, reason: str) -> 
 
 
 def _lower_py_cls_invariants(
-    cls_specs: Sequence[SharedContractSpec],
+    owned_specs: Sequence[tuple[_ClsRecord, SharedContractSpec]],
     fields: Mapping[str, SmtExpr],
     var_sorts: Mapping[str, SmtSort],
-    mod_ctx: ModuleSmtContext,
-    unit: SourceUnit,
 ) -> tuple[list[SmtExpr], bool]:
     posts: list[SmtExpr] = []
     opaque = False
-    for kind, lam in cls_specs:
+    for owner, (kind, lam) in owned_specs:
         if kind != "invariant" or lam is None or len(lam.args.args) != 1:
             opaque = True
             continue
@@ -246,7 +531,11 @@ def _lower_py_cls_invariants(
             for k, v in fields.items()
         }
         le = lower_py_expr_with_fields(
-            lam.body, var_sorts, fmap, mod_ctx.constants, unit.bindings.sym_aliases
+            lam.body,
+            var_sorts,
+            fmap,
+            owner.mod_ctx.constants,
+            owner.unit.bindings.sym_aliases,
         )
         if le is None:
             opaque = True
@@ -255,58 +544,333 @@ def _lower_py_cls_invariants(
     return posts, opaque
 
 
-def _extract_single_py_class_invariant_ob(
-    unit: SourceUnit,
-    cls_node: ast.ClassDef,
-    mod_ctx: ModuleSmtContext,
-    cls_specs: Sequence[SharedContractSpec],
+def _extract_invariant_cls_ob(
+    rec: _ClsRecord,
+    hier: _ResolvedHierarchy,
+    owned_specs: Sequence[tuple[_ClsRecord, SharedContractSpec]],
 ) -> ContractObligation:
-    init_ctx = next(
-        (c for c in unit.callables if c.enclosing_class is cls_node and c.node.name == "__init__"),
-        None,
-    )
+    init_owner = next((r for r in reversed(hier.lineage) if "__init__" in r.methods), None)
+    init_ctx = init_owner.methods["__init__"] if init_owner is not None else None
     assigns = extract_init_self_assigns(init_ctx.node) if init_ctx is not None else None
-    if init_ctx is None or assigns is None or init_ctx.node.args.vararg or init_ctx.node.args.kwarg:
-        return _opaque_py_cls_ob(unit, cls_node, "Class invariant requires decidable __init__.")
-    params = collect_py_callable_params(init_ctx, mod_ctx)
+    if (
+        init_owner is None
+        or init_ctx is None
+        or assigns is None
+        or init_ctx.node.args.vararg
+        or init_ctx.node.args.kwarg
+    ):
+        return _opaque_py_cls_ob(
+            rec.unit, rec.cls_node, "Class invariant requires decidable __init__."
+        )
+    params = collect_py_callable_params(init_ctx, init_owner.mod_ctx)
     if params.unmodeled:
-        return _opaque_py_cls_ob(unit, cls_node, f"Constructor arg '{params.unmodeled}' unmodeled.")
+        return _opaque_py_cls_ob(
+            rec.unit, rec.cls_node, f"Constructor arg '{params.unmodeled}' unmodeled."
+        )
     fields: dict[str, SmtExpr] = {}
     for attr, rhs in assigns:
         low = lower_py_expr_with_fields(
-            rhs, params.var_sorts, {}, mod_ctx.constants, unit.bindings.sym_aliases
+            rhs,
+            params.var_sorts,
+            {},
+            init_owner.mod_ctx.constants,
+            init_owner.unit.bindings.sym_aliases,
         )
         if low is None:
-            return _opaque_py_cls_ob(unit, cls_node, f"Constructor field 'self.{attr}' opaque.")
+            return _opaque_py_cls_ob(
+                rec.unit, rec.cls_node, f"Constructor field 'self.{attr}' opaque."
+            )
         fields[attr] = low
-    posts, inv_opaque = _lower_py_cls_invariants(cls_specs, fields, params.var_sorts, mod_ctx, unit)
+    posts, inv_opaque = _lower_py_cls_invariants(owned_specs, fields, {})
     if not posts:
-        return _opaque_py_cls_ob(unit, cls_node, "Class invariant predicate outside SMT fragment.")
+        return _opaque_py_cls_ob(
+            rec.unit, rec.cls_node, "Class invariant predicate outside SMT fragment."
+        )
     g_pres = extract_leading_raise_preconditions(
         init_ctx.node.body,
         lambda n: lower_py_expr_with_fields(
-            n, params.var_sorts, {}, mod_ctx.constants, unit.bindings.sym_aliases
+            n,
+            params.var_sorts,
+            {},
+            init_owner.mod_ctx.constants,
+            init_owner.unit.bindings.sym_aliases,
         ),
     )
-    opaque = inv_opaque or class_has_self_mutator(cls_node)
+    allowed_fields = frozenset(fields)
+    has_mut = hier.has_unresolved_base or any(
+        class_has_self_mutator(r.cls_node, allowed_fields) for r in hier.lineage
+    )
+    opaque = inv_opaque or has_mut
     rvars = [
         SymbolicVar(name=f"result__{k}", sort=infer_smt_expr_sort(v)) for k, v in fields.items()
     ]
     return ContractObligation(
-        obligation_id=f"{unit.file_path}::{cls_node.name}",
-        file_path=unit.file_path,
-        line=max(1, cls_node.lineno),
+        obligation_id=f"{rec.unit.file_path}::{rec.cls_node.name}",
+        file_path=rec.unit.file_path,
+        line=max(1, rec.cls_node.lineno),
         language=SupportedLanguage.PYTHON,
-        symbol=cls_node.name,
+        symbol=rec.cls_node.name,
         variables=tuple([*params.variables, *rvars]),
         preconditions=tuple([*params.type_pres, *g_pres]),
         postconditions=tuple(posts),
         body_stmts=(SmtReturn(value=SmtConstBool(value=True), fields=fields),),
         has_opaque_postcondition=opaque,
-        opaque_reason="Class methods mutate self; invariant preservation unproved."
+        opaque_reason="Class methods mutate or escape self; invariant preservation unproved."
         if opaque
         else "",
     )
+
+
+@dataclass
+class _ContractAcc:
+    pres: list[SmtExpr]
+    posts: list[SmtExpr]
+    has_contract: bool = False
+    opaque_pre: bool = False
+    opaque_post: bool = False
+
+
+def _record_contract_expr(acc: _ContractAcc, expr: SmtExpr | None, *, is_req: bool) -> None:
+    if expr is None:
+        if is_req:
+            acc.opaque_pre = True
+        else:
+            acc.opaque_post = True
+        return
+    (acc.pres if is_req else acc.posts).append(to_bool_smt_expr(expr, infer_smt_expr_sort(expr)))
+
+
+def _fold_binary_chain(op: SmtBinaryOp, items: Sequence[SmtExpr]) -> SmtExpr:
+    acc = items[0]
+    for nxt in items[1:]:
+        acc = SmtBinary(op=op, left=acc, right=nxt)
+    return acc
+
+
+def _collect_single_method_specs(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    owner_unit: SourceUnit,
+    owner_mod_ctx: ModuleSmtContext,
+    frame: LoweredPyCallableFrame,
+    helpers: Mapping[str, PureHelperSpec],
+    shared_contracts: Mapping[str, SharedContractSpec],
+) -> tuple[bool, list[SmtExpr], list[SmtExpr], bool, bool]:
+    reqs: list[SmtExpr] = []
+    posts: list[SmtExpr] = []
+    had_req = False
+    op_pre = False
+    op_post = False
+    specs = classify_py_decorators(fn_node.decorator_list, owner_unit, shared_contracts)
+    for kind, lam in specs:
+        if kind not in {"require", "ensure"}:
+            op_post = True
+            continue
+        is_req = kind == "require"
+        expr = (
+            lower_py_contract_lambda(
+                lam.body,
+                frame,
+                owner_mod_ctx,
+                owner_unit.bindings.sym_aliases,
+                helpers,
+                is_post=not is_req,
+            )
+            if lam is not None
+            else None
+        )
+        if is_req:
+            had_req = True
+            if expr is None:
+                op_pre = True
+            else:
+                reqs.append(to_bool_smt_expr(expr, infer_smt_expr_sort(expr)))
+        elif expr is None:
+            op_post = True
+        else:
+            posts.append(to_bool_smt_expr(expr, infer_smt_expr_sort(expr)))
+    return bool(specs), (reqs if had_req else []), posts, op_pre, op_post
+
+
+def _extract_method_chain_contracts(
+    chain: Sequence[tuple[SourceUnit, ModuleSmtContext, ast.FunctionDef | ast.AsyncFunctionDef]],
+    frame: LoweredPyCallableFrame,
+    helpers: Mapping[str, PureHelperSpec],
+    shared_contracts: Mapping[str, SharedContractSpec],
+) -> _ContractAcc:
+    acc = _ContractAcc(pres=[], posts=[])
+    req_groups: list[list[SmtExpr]] = []
+    unguarded_anc = False
+    for idx, (o_unit, o_ctx, fn_n) in enumerate(chain):
+        has_any, reqs, posts, op_pre, op_post = _collect_single_method_specs(
+            fn_n, o_unit, o_ctx, frame, helpers, shared_contracts
+        )
+        acc.has_contract = acc.has_contract or has_any
+        acc.opaque_pre = acc.opaque_pre or op_pre
+        acc.opaque_post = acc.opaque_post or op_post
+        acc.posts.extend(posts)
+        if reqs:
+            if unguarded_anc:
+                acc.opaque_pre = True
+            req_groups.append(reqs)
+        elif idx < len(chain) - 1 and not op_pre:
+            unguarded_anc = True
+    if len(req_groups) == 1:
+        acc.pres.extend(req_groups[0])
+    elif len(req_groups) >= 2:
+        conjs = [_fold_binary_chain(SmtBinaryOp.AND, grp) for grp in req_groups]
+        acc.pres.append(_fold_binary_chain(SmtBinaryOp.OR, conjs))
+    return acc
+
+
+def _apply_comment_directives(
+    acc: _ContractAcc,
+    comments: Sequence[CommentToken],
+    start_line: int,
+    end_line: int,
+    var_sorts: Mapping[str, SmtSort],
+) -> None:
+    req_dirs, ens_dirs = extract_comment_directives(comments, max(1, start_line), max(1, end_line))
+    acc.has_contract = acc.has_contract or bool(req_dirs or ens_dirs)
+    for raw in req_dirs:
+        _record_contract_expr(acc, parse_contract_directive_expr(raw, var_sorts), is_req=True)
+    for raw in ens_dirs:
+        _record_contract_expr(acc, parse_contract_directive_expr(raw, var_sorts), is_req=False)
+
+
+def _method_inheritance_chain(
+    unit: SourceUnit,
+    mod_ctx: ModuleSmtContext,
+    ctx: CallableContext,
+    reg: _PyWorkspaceRegistry,
+) -> tuple[list[tuple[SourceUnit, ModuleSmtContext, ast.FunctionDef | ast.AsyncFunctionDef]], bool]:
+    if ctx.enclosing_class is None:
+        return [(unit, mod_ctx, ctx.node)], False
+    hier = reg.by_cls_id.get(id(ctx.enclosing_class))
+    if hier is None:
+        return [(unit, mod_ctx, ctx.node)], False
+    if not hier.is_dbc or ctx.node.name == "__init__":
+        return [(unit, mod_ctx, ctx.node)], hier.has_unresolved_base
+    ancs = [
+        (r.unit, r.mod_ctx, r.methods[ctx.node.name].node)
+        for r in hier.lineage[:-1]
+        if ctx.node.name in r.methods
+    ]
+    return [*ancs, (unit, mod_ctx, ctx.node)], hier.has_unresolved_base
+
+
+def _has_unguarded_dbc_param_narrowing(
+    chain: Sequence[tuple[SourceUnit, ModuleSmtContext, ast.FunctionDef | ast.AsyncFunctionDef]],
+    frame: LoweredPyCallableFrame,
+) -> bool:
+    if len(chain) < 2 or frame.strict_int_guard or not frame.params.type_pres:
+        return False
+    sub_pres = set(frame.params.type_pres)
+    for anc_unit, anc_ctx, anc_fn in chain[:-1]:
+        anc_c = next((c for c in anc_unit.callables if c.node is anc_fn), None)
+        if anc_c is None:
+            return True
+        anc_params = collect_py_callable_params(anc_c, anc_ctx)
+        if sub_pres - set(anc_params.type_pres):
+            return True
+    return False
+
+
+def _build_py_callable_obligation(
+    unit: SourceUnit,
+    ctx: CallableContext,
+    mod_ctx: ModuleSmtContext,
+    reg: _PyWorkspaceRegistry,
+    helpers: dict[str, PureHelperSpec],
+    shared_contracts: Mapping[str, SharedContractSpec],
+) -> ContractObligation | None:
+    fn = ctx.node
+    frame = lower_py_callable_frame(unit, ctx, mod_ctx, helpers)
+    chain, unres_base = _method_inheritance_chain(unit, mod_ctx, ctx, reg)
+    acc = _extract_method_chain_contracts(chain, frame, helpers, shared_contracts)
+    if _has_unguarded_dbc_param_narrowing(chain, frame):
+        acc.opaque_post = True
+    _apply_comment_directives(
+        acc,
+        unit.comments,
+        fn.lineno,
+        getattr(fn, "end_lineno", fn.lineno) or fn.lineno,
+        frame.params.var_sorts,
+    )
+    ret_spec = frame.ret_spec
+    has_ret_bound = (
+        ret_spec is not None and ret_spec.has_explicit_bound and ret_spec.sort != SmtSort.STRING
+    )
+    if not (acc.has_contract or has_ret_bound):
+        return None
+    body_stmts, opaque_reason = frame.body_stmts, frame.opaque_reason
+    if acc.opaque_pre:
+        body_stmts, opaque_reason = None, "Precondition uses opaque helper; callable unproved."
+    if unres_base:
+        acc.opaque_post = True
+        opaque_reason = (
+            opaque_reason or "Base class outside workspace; inherited contracts unproved."
+        )
+    ret_posts = list(build_bound_exprs("result", ret_spec)) if ret_spec is not None else []
+    seen = {v.name for v in frame.params.variables}
+    extra = [sv for name, sv in sorted(frame.extra_vars.items()) if name not in seen]
+    return ContractObligation(
+        obligation_id=f"{unit.file_path}::{ctx.qualname}",
+        file_path=unit.file_path,
+        line=max(1, fn.lineno),
+        language=SupportedLanguage.PYTHON,
+        symbol=ctx.qualname,
+        variables=tuple([*frame.params.variables, *extra]),
+        preconditions=tuple([*frame.params.type_pres, *frame.guard_pres, *acc.pres]),
+        postconditions=tuple([*ret_posts, *acc.posts]),
+        body_stmts=body_stmts,
+        has_opaque_postcondition=acc.opaque_post,
+        opaque_reason=opaque_reason[:2048],
+    )
+
+
+def _extract_py_unit_with_registry(
+    unit: SourceUnit,
+    reg: _PyWorkspaceRegistry,
+    shared_contracts: Mapping[str, SharedContractSpec],
+) -> tuple[ContractObligation, ...]:
+    if unit.is_test_file:
+        return ()
+    mod_ctx = reg.mod_ctxs[unit.file_path]
+    cls_obs: list[ContractObligation] = []
+    schemas: list[ContractObligation] = []
+    for cls_n in unit.classes:
+        hier = reg.by_cls_id[id(cls_n)]
+        rec = hier.lineage[-1]
+        owned_specs = [
+            (r, spec)
+            for r in hier.lineage
+            for spec in classify_py_decorators(r.cls_node.decorator_list, r.unit, shared_contracts)
+        ]
+        if owned_specs:
+            cls_obs.append(_extract_invariant_cls_ob(rec, hier, owned_specs))
+            continue
+        sc = extract_pydantic_schema_obligation(unit.file_path, cls_n, mod_ctx.type_aliases)
+        if sc is not None:
+            schemas.append(sc)
+            continue
+        if hier.has_unresolved_base and rec.methods:
+            cls_obs.append(
+                _opaque_py_cls_ob(
+                    unit,
+                    cls_n,
+                    "Base class outside workspace; inherited contracts unverified.",
+                )
+            )
+    helpers: dict[str, PureHelperSpec] = {}
+    fns = [
+        ob
+        for ctx in unit.callables
+        if not ctx.in_type_checking
+        and (
+            ob := _build_py_callable_obligation(unit, ctx, mod_ctx, reg, helpers, shared_contracts)
+        )
+    ]
+    return (*cls_obs, *schemas, *fns)
 
 
 @jezz_callable
@@ -320,13 +884,8 @@ def extract_python_unit_obligations(
     if unit.is_test_file:
         return ()
     eff = collect_unit_shared_contracts(unit) if shared_contracts is None else shared_contracts
-    mod_ctx = build_py_module_smt_context(unit)
-    cls_obs = [
-        _extract_single_py_class_invariant_ob(unit, cls_n, mod_ctx, specs)
-        for cls_n in unit.classes
-        if (specs := classify_py_decorators(cls_n.decorator_list, unit, eff))
-    ]
-    return (*cls_obs, *extract_py_unit_body_obligations(unit, mod_ctx, eff))
+    reg = _build_py_workspace_registry((unit,))
+    return _extract_py_unit_with_registry(unit, reg, eff)
 
 
 @jezz_callable
@@ -356,9 +915,15 @@ def extract_workspace_obligations(
     )
     py_units = [u for u in units if isinstance(u, SourceUnit)]
     shared_contracts = build_workspace_shared_contracts(py_units)
+    py_reg = _build_py_workspace_registry(py_units)
     collected: list[ContractObligation] = []
     for unit in sorted(units, key=lambda item: item.file_path):
-        for ob in extract_unit_obligations(unit, shared_contracts=shared_contracts):
+        unit_obs = (
+            _extract_py_unit_with_registry(unit, py_reg, shared_contracts)
+            if isinstance(unit, SourceUnit)
+            else extract_polyglot_unit_obligations(unit)
+        )
+        for ob in unit_obs:
             if wanted is not None and not (wanted & {ob.symbol, ob.obligation_id}):
                 continue
             collected.append(ob)

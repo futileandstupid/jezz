@@ -66,7 +66,7 @@ nav:
       - Pillar 3B — PCE Methodology: pillar-3b-pce-methodology.md
       - Pillar 4 — Pydantic AI Runtime: pillar-4-pydantic-ai-runtime.md
   - Empirical Trials & Benchmarks:
-      - Validation Roadmap (Tracks 1–26): empirical-testing-roadmap.md
+      - Validation Roadmap (Tracks 1–31): empirical-testing-roadmap.md
       - Track 2 — 7.41M Python LOC Audit: track-2-brownfield-field-trial.md
       - Track 3 — Live Occupancy Probes: track-3-live-occupancy-trial.md
       - Track 4 — Python SDD-vs-PCE A/B: track-4-sdd-vs-pce-benchmark.md

@@ -10,7 +10,11 @@ from typing import Annotated, Final
 from pydantic import Field
 
 from jezz.codes.ast_utils import CallableContext, CommentToken, dotted_expr_name
-from jezz.codes.polyglot_ir import SupportedLanguage
+from jezz.codes.polyglot_ir import (
+    SupportedLanguage,
+    collect_mutable_module_globals,
+    is_pure_total_uf_body,
+)
 from jezz.codes.smt.ir import (
     BUILTIN_PYTHON_TYPE_SPECS,
     ContractObligation,
@@ -139,6 +143,7 @@ class ModuleSmtContext:
     str_tuples: dict[str, tuple[str, ...]] = field(default_factory=dict)
     models: dict[str, ModelClassSpec] = field(default_factory=dict)
     total_fn_sorts: dict[str, SmtSort] = field(default_factory=dict)
+    total_fn_arities: dict[str, int] = field(default_factory=dict)
 
 
 BUILTIN_MODEL_SPECS: Final[Mapping[str, ModelClassSpec]] = MappingProxyType(
@@ -518,15 +523,20 @@ def extract_pydantic_schema_obligation(
     )
 
 
-def _collect_total_fn_signature(fn_node: ast.FunctionDef, ctx: ModuleSmtContext) -> None:
-    if fn_node.returns is None:
-        return
-    if any(isinstance(sub, ast.Raise | ast.Yield | ast.YieldFrom) for sub in ast.walk(fn_node)):
+def _collect_total_fn_signature(
+    fn_node: ast.FunctionDef,
+    ctx: ModuleSmtContext,
+    mutable_globals: frozenset[str],
+) -> None:
+    if fn_node.returns is None or not is_pure_total_uf_body(
+        fn_node, mutable_globals, frozenset(ctx.total_fn_sorts)
+    ):
         return
     ret_tail = dotted_expr_name(fn_node.returns).rsplit(".", maxsplit=1)[-1]
     spec = ctx.type_aliases.get(ret_tail) or BUILTIN_PYTHON_TYPE_SPECS.get(ret_tail)
     if spec is not None and spec.sort in {SmtSort.BOOL, SmtSort.STRING}:
         ctx.total_fn_sorts[fn_node.name] = spec.sort
+        ctx.total_fn_arities[fn_node.name] = len(fn_node.args.posonlyargs) + len(fn_node.args.args)
 
 
 def _collect_pattern_or_tuple_stmt(stmt: ast.stmt, ctx: ModuleSmtContext) -> None:
@@ -549,6 +559,7 @@ def populate_module_patterns_and_enums(
 ) -> None:
     """Populate ``StrEnum`` domains, type aliases, ``re.compile`` patterns, and total signatures."""
     ctx.models.update(BUILTIN_MODEL_SPECS)
+    mut_globals = collect_mutable_module_globals(tree)
     for stmt in tree.body:
         if isinstance(stmt, ast.ClassDef):
             _collect_strenum_class(stmt, ctx)
@@ -560,7 +571,7 @@ def populate_module_patterns_and_enums(
             _collect_pattern_or_tuple_stmt(stmt, ctx)
     for stmt in tree.body:
         if isinstance(stmt, ast.FunctionDef):
-            _collect_total_fn_signature(stmt, ctx)
+            _collect_total_fn_signature(stmt, ctx, mut_globals)
 
 
 def _match_ord_bound(comp: ast.Compare, ch_name: str) -> int | None:

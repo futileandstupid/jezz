@@ -28,6 +28,7 @@ from jezz.evals.evaluators import (
     build_track4_dataset,
     expand_dataset_for_trials,
     persist_arm_run_bundle,
+    summarize_transcript_turns,
     wrap_model_with_transcript,
 )
 from jezz.evals.schemas import (
@@ -55,6 +56,7 @@ from jezz.guards import (
     InstanceGuard,
     LoopBudget,
     jezz_callable,
+    read_bounded_text,
 )
 
 _RECOVERABLE_ARM_ERRORS = (
@@ -90,21 +92,34 @@ def _extract_recoverable_group_note(group: ExceptionGroup[Exception]) -> str | N
     return f"ExceptionGroup({type(first).__name__}): {str(first)[:260]}"
 
 
+def _count_disk_sdd_spec_lines(ws_root: Path) -> int:
+    total = 0
+    for rel in ("specs/spec.md", "specs/design.md", "specs/tasks.md"):
+        cand = ContainedPath.from_parts(ws_root, rel)
+        if cand.resolved_path.is_file():
+            total += len(read_bounded_text(cand).splitlines())
+    return total
+
+
 def _failed_arm_metrics(
     arm: BenchmarkArm,
     spec_lines: int,
     elapsed: float,
     note: str,
+    sink: TranscriptSink,
 ) -> ArmExecutionMetrics:
+    reqs, tcalls, in_tok, out_tok, cr_tok, cw_tok = summarize_transcript_turns(sink.turns)
     return ArmExecutionMetrics(
         arm=arm,
         completed_cleanly=False,
         sdd_markdown_valid=False,
         spec_review_lines=spec_lines,
-        requests=0,
-        tool_calls=0,
-        input_tokens=0,
-        output_tokens=0,
+        requests=reqs,
+        tool_calls=tcalls,
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        cache_read_tokens=cr_tok,
+        cache_write_tokens=cw_tok,
         wall_clock_sec=elapsed,
         failure_note=note[:320],
     )
@@ -213,9 +228,9 @@ def _maybe_persist_bundle(
     arm: BenchmarkArm,
     task: BenchmarkTaskSpec,
     ws_path: Path,
-    sink: TranscriptSink | None,
+    sink: TranscriptSink,
 ) -> tuple[str, str]:
-    if deps.artifacts_dir is None or sink is None:
+    if deps.artifacts_dir is None:
         return "", ""
     req = ArtifactBundleRequest(
         artifacts_root=deps.artifacts_dir,
@@ -267,10 +282,9 @@ async def run_sdd_control_case(
         language=task.language,
     )
     arch_model, impl_model = _resolve_sdd_arm_models(model, deps)
-    sink = TranscriptSink() if deps.artifacts_dir is not None else None
-    if sink is not None:
-        arch_model = wrap_model_with_transcript(arch_model, sink)
-        impl_model = wrap_model_with_transcript(impl_model, sink)
+    sink = TranscriptSink()
+    arch_model = wrap_model_with_transcript(arch_model, sink)
+    impl_model = wrap_model_with_transcript(impl_model, sink)
     t0 = time.perf_counter()
     try:
         tel = await execute_sdd_prose_pipeline(
@@ -299,16 +313,23 @@ async def run_sdd_control_case(
         elapsed = time.perf_counter() - t0
         metrics = _failed_arm_metrics(
             BenchmarkArm.SDD_PROSE,
-            0,
+            _count_disk_sdd_spec_lines(ws.resolved_path),
             elapsed,
             f"{type(exc).__name__}: {str(exc)[:300]}",
+            sink,
         )
     except ExceptionGroup as group_exc:
         note = _extract_recoverable_group_note(group_exc)
         if note is None:
             raise
         elapsed = time.perf_counter() - t0
-        metrics = _failed_arm_metrics(BenchmarkArm.SDD_PROSE, 0, elapsed, note)
+        metrics = _failed_arm_metrics(
+            BenchmarkArm.SDD_PROSE,
+            _count_disk_sdd_spec_lines(ws.resolved_path),
+            elapsed,
+            note,
+            sink,
+        )
     art_dir, sha = _maybe_persist_bundle(deps, BenchmarkArm.SDD_PROSE, task, ws.resolved_path, sink)
     if art_dir or sha:
         metrics = metrics.model_copy(update={"artifact_rel_dir": art_dir, "transcript_sha256": sha})
@@ -420,9 +441,8 @@ async def run_pce_treatment_case(
         },
     )
     suite = _build_isolated_model_suite(model, deps)
-    sink = TranscriptSink() if deps.artifacts_dir is not None else None
-    if sink is not None:
-        suite = _wrap_pce_suite_transcript(suite, sink)
+    sink = TranscriptSink()
+    suite = _wrap_pce_suite_transcript(suite, sink)
     orchestrator = PceWorkflowOrchestrator(
         suite,
         inspector=_build_pce_inspector(ws.resolved_path, task.package_name, task.language),
@@ -456,13 +476,20 @@ async def run_pce_treatment_case(
             mandate_lines,
             elapsed,
             f"{type(exc).__name__}: {str(exc)[:300]}",
+            sink,
         )
     except ExceptionGroup as group_exc:
         note = _extract_recoverable_group_note(group_exc)
         if note is None:
             raise
         elapsed = time.perf_counter() - t0
-        metrics = _failed_arm_metrics(BenchmarkArm.JEZZ_PCE, mandate_lines, elapsed, note)
+        metrics = _failed_arm_metrics(
+            BenchmarkArm.JEZZ_PCE,
+            mandate_lines,
+            elapsed,
+            note,
+            sink,
+        )
     art_dir, sha = _maybe_persist_bundle(deps, BenchmarkArm.JEZZ_PCE, task, ws.resolved_path, sink)
     if art_dir or sha:
         metrics = metrics.model_copy(update={"artifact_rel_dir": art_dir, "transcript_sha256": sha})

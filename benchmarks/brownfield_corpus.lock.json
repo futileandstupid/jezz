@@ -84,7 +84,7 @@
       "expected_ruling": "red_tag",
       "recorded_units": 700,
       "recorded_loc": 294370,
-      "recorded_life_safety": 425
+      "recorded_life_safety": 434
     },
     {
       "id": "aws_kiro_sample",
@@ -120,7 +120,7 @@
       "expected_ruling": "red_tag",
       "recorded_units": 192,
       "recorded_loc": 65337,
-      "recorded_life_safety": 297
+      "recorded_life_safety": 299
     },
     {
       "id": "pydantic",
@@ -144,7 +144,7 @@
       "expected_ruling": "red_tag",
       "recorded_units": 14852,
       "recorded_loc": 7369730,
-      "recorded_life_safety": 14166
+      "recorded_life_safety": 14220
     }
   ]
 }

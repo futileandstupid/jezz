@@ -21,6 +21,12 @@ from jezz.codes.ast_utils import (
     extract_icontract_cond_lambda,
     resolve_aliased_dotted_name,
 )
+from jezz.codes.cohesion import (
+    class_has_self_mutator,
+    collect_mutable_module_globals,
+    extract_init_self_assigns,
+    is_pure_total_uf_body,
+)
 from jezz.guards import (
     STRICT_FROZEN_CONFIG,
     WIRE_FROZENSET_VALIDATOR,
@@ -410,10 +416,21 @@ def read_regex_escaped_char(
 
 @dataclass(frozen=True)
 class UnicodeAlphabetMap:
-    """Order-preserving bijection from astral landmarks in U+20000..U+10FFFF onto Z3 Plane 2."""
+    """Order-preserving landmark quotient map from U+20000..U+10FFFF onto Z3 Plane 2."""
 
     fwd: Mapping[int, int]
     rev: Mapping[int, int]
+    intervals: tuple[tuple[int, int, int], ...] = ()
+
+
+def _decode_plane2_cp(cp: int, umap: UnicodeAlphabetMap) -> int:
+    hit = umap.rev.get(cp)
+    if hit is not None:
+        return hit
+    for p2_lo, p2_hi, uni_lo in umap.intervals:
+        if p2_lo <= cp <= p2_hi:
+            return uni_lo + (cp - p2_lo)
+    return cp
 
 
 @jezz_callable
@@ -432,15 +449,17 @@ def decode_z3_smtlib_str(
     smtlib_str: BoundedText,
     umap: Annotated[UnicodeAlphabetMap, InstanceGuard(UnicodeAlphabetMap)],
 ) -> BoundedText:
-    """Unescape Z3 ``\\u{HEX}`` tokens and invert Plane-2 landmarks back to U+0000..U+10FFFF."""
+    """Unescape Z3 ``\\u{HEX}`` tokens and lift Plane-2 quotient representatives to Unicode."""
     raw = _Z3_SMTLIB_ESC_RE.sub(lambda m: chr(int(m.group(1), 16)), smtlib_str)
-    return "".join(chr(c if (c := ord(ch)) < _PLANE2_BASE else umap.rev.get(c, c)) for ch in raw)
+    return "".join(
+        chr(c if (c := ord(ch)) < _PLANE2_BASE else _decode_plane2_cp(c, umap)) for ch in raw
+    )
 
 
 def _collect_pattern_landmarks(pattern: str, pts: set[int]) -> None:
     pos = 0
-    budget = LoopBudget(max_steps=520)
-    while pos < len(pattern) and pos < 512:
+    budget = LoopBudget(max_steps=65_600)
+    while pos < len(pattern):
         budget.tick()
         if pattern[pos] == "\\":
             try:
@@ -458,10 +477,11 @@ def _collect_pattern_landmarks(pattern: str, pts: set[int]) -> None:
 def _allocate_plane2_gaps(ordered: Sequence[int]) -> list[int]:
     m = len(ordered)
     total_slots = (_Z3_MAX_CP - _PLANE2_BASE + 1) - m
-    if total_slots < 0:
-        raise ValueError("Astral landmark count exceeds Z3 Plane-2 alphabet capacity.")
     gaps = [ordered[i + 1] - ordered[i] - 1 for i in range(m - 1)]
-    base_cap = max(1, total_slots // max(1, m - 1))
+    non_zero = sum(1 for g in gaps if g > 0)
+    if total_slots < non_zero:
+        raise ValueError("Astral landmark count exceeds Z3 Plane-2 alphabet capacity.")
+    base_cap = max(1, total_slots // max(1, non_zero))
     allocs = [min(g, base_cap) for g in gaps]
     rem = total_slots - sum(allocs)
     for i, g in enumerate(gaps):
@@ -478,7 +498,7 @@ def build_unicode_alphabet_map(
     literals: Annotated[Sequence[BoundedText], Field(max_length=10_000)],
     patterns: Annotated[Sequence[BoundedText], Field(max_length=10_000)],
 ) -> Annotated[UnicodeAlphabetMap, InstanceGuard(UnicodeAlphabetMap)]:
-    """Build an order-preserving U+0000..U+10FFFF -> U+0000..U+2FFFF alphabet map."""
+    """Build an order-preserving landmark quotient map from U+20000..U+10FFFF into Plane 2."""
     pts: set[int] = {_PLANE2_BASE, _Z3_MAX_CP, 0x30000, _UNICODE_MAX_CP}
     for lit in literals:
         pts.update(ord(c) for c in lit if ord(c) >= _PLANE2_BASE)
@@ -488,22 +508,28 @@ def build_unicode_alphabet_map(
     allocs = _allocate_plane2_gaps(ordered)
     fwd: dict[int, int] = {}
     rev: dict[int, int] = {}
+    intervals: list[tuple[int, int, int]] = []
     cursor = _PLANE2_BASE
     for i, cp in enumerate(ordered):
         fwd[cp] = cursor
         rev[cursor] = cp
         cursor += 1
-        if i < len(allocs):
+        if i < len(allocs) and allocs[i] > 0:
+            intervals.append((cursor, cursor + allocs[i] - 1, cp + 1))
             for k in range(min(allocs[i], 64)):
                 rev[cursor + k] = cp + 1 + k
             cursor += allocs[i]
-    return UnicodeAlphabetMap(fwd=MappingProxyType(fwd), rev=MappingProxyType(rev))
+    return UnicodeAlphabetMap(
+        fwd=MappingProxyType(fwd),
+        rev=MappingProxyType(rev),
+        intervals=tuple(intervals),
+    )
 
 
 type SharedContractSpec = tuple[str, ast.Lambda | None]
 
 TRANSPARENT_PY_DECORATORS: Final[frozenset[str]] = frozenset(
-    {
+    [
         "jezz_callable",
         "jezz.guards.jezz_callable",
         "jezz_generator",
@@ -544,7 +570,7 @@ TRANSPARENT_PY_DECORATORS: Final[frozenset[str]] = frozenset(
         "contextlib.asynccontextmanager",
         "total_ordering",
         "functools.total_ordering",
-    }
+    ]
 )
 
 
@@ -678,6 +704,13 @@ def _classify_single_py_decorator(
     return "opaque", None
 
 
+def _is_property_decorator(dec: ast.expr, sym_aliases: Mapping[str, str]) -> bool:
+    target = dec.func if isinstance(dec, ast.Call) else dec
+    raw_tail = dotted_expr_name(target).rsplit(".", maxsplit=1)[-1]
+    res_tail = resolve_aliased_dotted_name(target, sym_aliases).rsplit(".", maxsplit=1)[-1]
+    return bool({raw_tail, res_tail} & {"property", "cached_property", "classmethod"})
+
+
 @jezz_callable
 def classify_py_decorators(
     decorators: Annotated[
@@ -689,90 +722,39 @@ def classify_py_decorators(
     ] = MappingProxyType({}),
 ) -> tuple[SharedContractSpec, ...]:
     """Classify Python decorators into ``('require'|'ensure'|'invariant'|'opaque', lambda)``."""
-    return tuple(
-        spec
-        for dec in decorators
-        if (spec := _classify_single_py_decorator(dec, unit, shared_contracts)) is not None
-    )
-
-
-def _extract_self_attr_assign(stmt: ast.stmt, recv_id: str) -> tuple[str, ast.expr] | None:
-    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-        tgt = stmt.targets[0]
-        if (
-            isinstance(tgt, ast.Attribute)
-            and isinstance(tgt.value, ast.Name)
-            and tgt.value.id == recv_id
-        ):
-            return tgt.attr, stmt.value
-    if isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
-        tgt = stmt.target
-        if (
-            isinstance(tgt, ast.Attribute)
-            and isinstance(tgt.value, ast.Name)
-            and tgt.value.id == recv_id
-        ):
-            return tgt.attr, stmt.value
-    return None
-
-
-@jezz_callable
-def extract_init_self_assigns(
-    fn_node: Annotated[
-        ast.FunctionDef | ast.AsyncFunctionDef,
-        InstanceGuard((ast.FunctionDef, ast.AsyncFunctionDef)),
-    ],
-) -> tuple[tuple[IdentifierStr, ast.expr], ...] | None:
-    """Extract straight-line ``self.<attr> = <rhs>`` assignments after leading raise guards."""
-    if not fn_node.args.args:
-        return None
-    recv_id = fn_node.args.args[0].arg
-    pairs: list[tuple[str, ast.expr]] = []
-    past_guards = False
-    for stmt in fn_node.body:
-        if (
-            isinstance(stmt, ast.Expr)
-            and isinstance(stmt.value, ast.Constant)
-            and isinstance(stmt.value.value, str)
-        ):
+    out: list[SharedContractSpec] = []
+    seen_contract = False
+    for dec in decorators:
+        if _is_property_decorator(dec, unit.bindings.sym_aliases):
+            if seen_contract:
+                return (("opaque", None),)
             continue
-        if (
-            not past_guards
-            and isinstance(stmt, ast.If)
-            and not stmt.orelse
-            and stmt.body
-            and isinstance(stmt.body[-1], ast.Raise)
-        ):
-            continue
-        past_guards = True
-        hit = _extract_self_attr_assign(stmt, recv_id)
-        if hit is None:
-            return None
-        pairs.append(hit)
-    return tuple(pairs) if pairs else None
+        spec = _classify_single_py_decorator(dec, unit, shared_contracts)
+        if spec is not None:
+            seen_contract = True
+            out.append(spec)
+    return tuple(out)
 
 
-def _node_mutates_recv(sub: ast.AST, recv: str) -> bool:
-    targets: Sequence[ast.expr] = ()
-    if isinstance(sub, ast.Assign):
-        targets = sub.targets
-    elif isinstance(sub, ast.AugAssign | ast.AnnAssign):
-        targets = (sub.target,)
-    return any(
-        isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == recv
-        for t in targets
-    )
-
-
-@jezz_callable
-def class_has_self_mutator(
-    cls_node: Annotated[ast.ClassDef, InstanceGuard(ast.ClassDef)],
-) -> bool:
-    """Return True iff any non-``__init__`` method on ``cls_node`` mutates ``self.<attr>``."""
-    for item in cls_node.body:
-        if not isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef) or item.name == "__init__":
-            continue
-        recv = item.args.args[0].arg if item.args.args else "self"
-        if any(_node_mutates_recv(sub, recv) for sub in ast.walk(item)):
-            return True
-    return False
+__all__ = [
+    "LANGUAGE_DISPLAY_NAMES",
+    "SUPPORTED_SOURCE_EXTENSIONS",
+    "TRANSPARENT_PY_DECORATORS",
+    "EcosystemManifest",
+    "GuardedTsLanguage",
+    "GuardedTsNode",
+    "PolyglotCallable",
+    "PolyglotImport",
+    "PolyglotUnit",
+    "SharedContractSpec",
+    "SupportedLanguage",
+    "UnicodeAlphabetMap",
+    "build_unicode_alphabet_map",
+    "build_workspace_shared_contracts",
+    "class_has_self_mutator",
+    "classify_py_decorators",
+    "collect_mutable_module_globals",
+    "collect_unit_shared_contracts",
+    "extract_init_self_assigns",
+    "is_pure_total_uf_body",
+]

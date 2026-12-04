@@ -327,6 +327,23 @@ def _run_sdd_draft_verification(
     return "\n".join(lines)[:4096]
 
 
+def _render_sdd_verify_guidance(*, has_verify: bool, require_verify: bool) -> str:
+    if not has_verify:
+        return ""
+    if require_verify:
+        return (
+            " MANDATORY: You MUST call `verify_workspace_draft` on your candidate `patches` at "
+            "least once to execute the ecosystem static typechecker/compiler and unit test suite "
+            "before returning `SddImplementationBundle`; any submission returned without invoking "
+            "`verify_workspace_draft` will be rejected."
+        )
+    return (
+        " Call `verify_workspace_draft` on your candidate `patches` to execute the ecosystem "
+        "static typechecker/compiler and unit test suite, fix any reported errors, and return "
+        "the final `SddImplementationBundle` once checks pass."
+    )
+
+
 @jezz_callable
 def build_sdd_implement_agent(
     model: GuardedModel,
@@ -339,12 +356,8 @@ def build_sdd_implement_agent(
     """Build Stage 4 SDD implementation agent with optional ecosystem verify tool."""
     lang_label = LANGUAGE_DISPLAY_NAMES[language]
     has_verify = ws_dir is not None and gate_runner is not None
-    verify_guidance = (
-        " Call `verify_workspace_draft` on your candidate `patches` to execute the ecosystem "
-        "static typechecker/compiler and unit test suite, fix any reported errors, and return "
-        "the final `SddImplementationBundle` once checks pass."
-        if has_verify
-        else ""
+    verify_guidance = _render_sdd_verify_guidance(
+        has_verify=has_verify, require_verify=require_verify
     )
     agent = Agent[None, SddImplementationBundle](
         model,

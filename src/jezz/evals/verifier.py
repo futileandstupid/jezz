@@ -27,6 +27,13 @@ from jezz.codes.inspector import BuildingInspector, ManifestDependencies, load_w
 from jezz.codes.permits import CodePermit, GateAttestation, GateKind, InspectionReport
 from jezz.codes.polyglot_ir import InspectedUnit, PolyglotUnit, SupportedLanguage
 from jezz.codes.taxonomy import CodeSeverity
+from jezz.evals.evaluators import (
+    filter_non_scaffold_units,
+    parse_cargo_counts,
+    parse_go_counts,
+    parse_node_counts,
+    parse_pytest_counts,
+)
 from jezz.evals.schemas import (
     ArmRunOutcome,
     BenchmarkArm,
@@ -45,15 +52,6 @@ from jezz.guards import (
 )
 from jezz.methodology.dossier import extract_compiled_symbols
 
-_PYTEST_PASSED_RE: Final[re.Pattern[str]] = re.compile(r"(\d+)\s+passed")
-_PYTEST_FAILED_RE: Final[re.Pattern[str]] = re.compile(r"(\d+)\s+(?:failed|error|errors)")
-_NODE_PASS_RE: Final[re.Pattern[str]] = re.compile(r"(?:\u2139|#)\s*pass\s+(\d+)")
-_NODE_FAIL_RE: Final[re.Pattern[str]] = re.compile(r"(?:\u2139|#)\s*fail\s+(\d+)")
-_CARGO_RESULT_RE: Final[re.Pattern[str]] = re.compile(
-    r"test result:.*?(\d+)\s+passed;\s+(\d+)\s+failed"
-)
-_GO_PASS_RE: Final[re.Pattern[str]] = re.compile(r"---\s+PASS:")
-_GO_FAIL_RE: Final[re.Pattern[str]] = re.compile(r"---\s+FAIL:")
 _HOST_SCRUB_RE: Final[re.Pattern[str]] = re.compile(
     r"/(?:private/)?(?:[Uu]sers|[Hh]ome|var/folders|[Tt]mp)/[^\s\"'`<>|\\]+"
 )
@@ -284,6 +282,21 @@ def provision_scratch_workspace(
     return ws_target
 
 
+def _load_raw_ws_units(resolved_ws: Path, language: SupportedLanguage) -> tuple[InspectedUnit, ...]:
+    if language == SupportedLanguage.PYTHON:
+        return load_workspace_units(resolved_ws, target_dirs=("src", "tests"))
+    return discover_workspace_units(resolved_ws, languages=frozenset({language}))
+
+
+def _workspace_has_prod_impl(resolved_ws: Path, task: BenchmarkTaskSpec) -> bool:
+    try:
+        raw_units = _load_raw_ws_units(resolved_ws, task.language)
+    except SyntaxError, ValueError, OSError:
+        return False
+    emitted = filter_non_scaffold_units(raw_units, task.package_name)
+    return any(not u.is_test_file for u in emitted)
+
+
 def _count_unit_elifs(unit: SourceUnit) -> int:
     return sum(
         1
@@ -381,41 +394,6 @@ class WorkspaceVerifierPort(Protocol):
         ...
 
 
-def _parse_pytest_counts(output: str, returncode: int) -> tuple[int, int]:
-    passed = sum(int(m) for m in _PYTEST_PASSED_RE.findall(output))
-    failed = sum(int(m) for m in _PYTEST_FAILED_RE.findall(output))
-    if returncode != 0 and failed == 0:
-        failed = 1
-    return passed, failed
-
-
-def _parse_node_counts(output: str, returncode: int) -> tuple[int, int]:
-    passed = sum(int(m) for m in _NODE_PASS_RE.findall(output))
-    failed = sum(int(m) for m in _NODE_FAIL_RE.findall(output))
-    if returncode == 0 and passed == 0:
-        passed = 1
-    if returncode != 0 and failed == 0:
-        failed = 1
-    return passed, failed
-
-
-def _parse_cargo_counts(output: str, returncode: int) -> tuple[int, int]:
-    matches = _CARGO_RESULT_RE.findall(output)
-    passed = sum(int(p) for p, _ in matches)
-    failed = sum(int(f) for _, f in matches)
-    if returncode != 0 and failed == 0:
-        failed = 1
-    return passed, failed
-
-
-def _parse_go_counts(output: str, returncode: int) -> tuple[int, int]:
-    passed = len(_GO_PASS_RE.findall(output))
-    failed = len(_GO_FAIL_RE.findall(output))
-    if returncode != 0 and failed == 0:
-        failed = 1
-    return passed, failed
-
-
 def _ts_src_clean(static_rc: int, static_out: str) -> bool:
     if static_rc == 0:
         return True
@@ -501,7 +479,7 @@ class UvWorkspaceVerifier:
             if oracle_dir.resolved_path.exists():
                 shutil.rmtree(oracle_dir.resolved_path)
 
-        passed_n, failed_n = _parse_pytest_counts(oracle_out, oracle_rc)
+        passed_n, failed_n = parse_pytest_counts(oracle_out, oracle_rc)
         oracle_ok = oracle_rc == 0 and passed_n > 0 and failed_n == 0
         summary = f"oracle={oracle_out[-240:]}; mypy_rc={mypy_rc} ({mypy_out[-160:]})"
         return OracleSuiteVerdict(
@@ -539,7 +517,7 @@ class UvWorkspaceVerifier:
             if oracle_dir.resolved_path.exists():
                 shutil.rmtree(oracle_dir.resolved_path)
 
-        passed_n, failed_n = _parse_node_counts(oracle_out, oracle_rc)
+        passed_n, failed_n = parse_node_counts(oracle_out, oracle_rc)
         oracle_ok = oracle_rc == 0 and passed_n > 0 and failed_n == 0
         summary = f"oracle={oracle_out[-240:]}; ts_static_rc={static_rc} ({static_out[-160:]})"
         return OracleSuiteVerdict(
@@ -573,7 +551,7 @@ class UvWorkspaceVerifier:
             if oracle_file.resolved_path.exists():
                 oracle_file.resolved_path.unlink()
 
-        passed_n, failed_n = _parse_cargo_counts(oracle_out, oracle_rc)
+        passed_n, failed_n = parse_cargo_counts(oracle_out, oracle_rc)
         oracle_ok = oracle_rc == 0 and passed_n > 0 and failed_n == 0
         summary = f"oracle={oracle_out[-240:]}; cargo_check_rc={static_rc} ({static_out[-160:]})"
         return OracleSuiteVerdict(
@@ -601,7 +579,7 @@ class UvWorkspaceVerifier:
             if oracle_file.resolved_path.exists():
                 oracle_file.resolved_path.unlink()
 
-        passed_n, failed_n = _parse_go_counts(oracle_out, oracle_rc)
+        passed_n, failed_n = parse_go_counts(oracle_out, oracle_rc)
         oracle_ok = oracle_rc == 0 and passed_n > 0 and failed_n == 0
         summary = f"oracle={oracle_out[-240:]}; go_vet_rc={static_rc} ({static_out[-160:]})"
         return OracleSuiteVerdict(
@@ -622,6 +600,7 @@ class UvWorkspaceVerifier:
     ) -> OracleSuiteVerdict:
         """Execute ecosystem typecheck, workspace self-tests, and held-out property oracle."""
         resolved_ws = ws_dir.resolve()
+        has_prod = _workspace_has_prod_impl(resolved_ws, task)
         dispatch: dict[
             SupportedLanguage,
             Callable[[Path, BenchmarkTaskSpec], OracleSuiteVerdict],
@@ -631,7 +610,16 @@ class UvWorkspaceVerifier:
             SupportedLanguage.RUST: self._verify_rust_ws,
             SupportedLanguage.GO: self._verify_go_ws,
         }
-        return dispatch[task.language](resolved_ws, task)
+        verdict = dispatch[task.language](resolved_ws, task)
+        if not has_prod:
+            return verdict.model_copy(
+                update={
+                    "mypy_strict_passed": False,
+                    "src_typecheck_passed": False,
+                    "self_tests_passed": False,
+                }
+            )
+        return verdict
 
 
 PolyglotWorkspaceVerifier = UvWorkspaceVerifier
@@ -753,7 +741,9 @@ def _verify_polyglot_inprocess(
             summary=f"Polyglot CST parse failed: {exc}"[:2000],
         )
 
-    if not units:
+    emitted = filter_non_scaffold_units(units, task.package_name)
+    has_prod = any(not u.is_test_file for u in emitted)
+    if not emitted or not has_prod:
         return OracleSuiteVerdict(
             passed=False,
             tests_passed=0,
@@ -761,7 +751,7 @@ def _verify_polyglot_inprocess(
             mypy_strict_passed=False,
             src_typecheck_passed=False,
             self_tests_passed=False,
-            summary="Zero polyglot source units discovered.",
+            summary="Zero production source units discovered.",
         )
 
     compiled = extract_compiled_symbols(units)
@@ -840,6 +830,7 @@ class InProcessWorkspaceVerifier:
                 hook=self._polyglot_oracle_hook,
             )
 
+        has_prod = _workspace_has_prod_impl(resolved_ws, task)
         src_dir = ContainedPath.from_parts(resolved_ws, "src")
         oracle_dir = ContainedPath.from_parts(resolved_ws, "_heldout_oracle")
         scratch_dir = ContainedPath.from_parts(resolved_ws, "_oracle_tmp")
@@ -872,13 +863,14 @@ class InProcessWorkspaceVerifier:
                 shutil.rmtree(scratch_dir.resolved_path)
 
         oracle_ok = passed_n > 0 and failed_n == 0
+        type_ok = self._assume_mypy_clean and has_prod
         return OracleSuiteVerdict(
             passed=oracle_ok,
             tests_passed=passed_n,
             tests_failed=failed_n,
-            mypy_strict_passed=self._assume_mypy_clean,
-            src_typecheck_passed=self._assume_mypy_clean,
-            self_tests_passed=self_ok,
+            mypy_strict_passed=type_ok,
+            src_typecheck_passed=type_ok,
+            self_tests_passed=(self_ok and has_prod),
             summary=summary[:2000],
         )
 
@@ -941,22 +933,20 @@ def grade_workspace_artifacts(
 ) -> ArmRunOutcome:
     """Run deterministic JBC v1.3 full-book inspection and held-out oracle on ``ws_dir``."""
     resolved_ws = ws_dir.resolve()
-    units: tuple[InspectedUnit, ...] = (
-        load_workspace_units(resolved_ws, target_dirs=("src", "tests"))
-        if task.language == SupportedLanguage.PYTHON
-        else discover_workspace_units(resolved_ws, languages=frozenset({task.language}))
-    )
+    raw_units = _load_raw_ws_units(resolved_ws, task.language)
+    emitted = filter_non_scaffold_units(raw_units, task.package_name)
     oracle = verifier.verify_workspace(resolved_ws, task)
-    structural = compute_structural_health(units)
-    code_lines = sum(len(u.source.splitlines()) for u in units)
 
-    if not units:
+    if not emitted:
+        structural = compute_structural_health(())
         is_occ, ls_v, st_v, mn_v, tot_v = False, 1, 1, 0, 2
         cited_ids: tuple[str, ...] = ("JBC-VRF-005", "JBC-VRF-006")
         completed, code_lines = False, 0
         note = metrics.failure_note or "Zero source units emitted."
     else:
-        report = _inspect_workspace_full_jbc(resolved_ws, task, units, oracle)
+        structural = compute_structural_health(raw_units)
+        code_lines = sum(len(u.source.splitlines()) for u in emitted)
+        report = _inspect_workspace_full_jbc(resolved_ws, task, raw_units, oracle)
         unwaived = report.unwaived_violations()
         is_occ = report.is_occupiable
         ls_v = sum(1 for f in unwaived if f.severity == CodeSeverity.LIFE_SAFETY)

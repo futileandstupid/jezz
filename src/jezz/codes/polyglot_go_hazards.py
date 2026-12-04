@@ -10,6 +10,10 @@ import tree_sitter as ts
 
 from jezz.codes.ast_utils import RawDiscrepancy, SourceSpan
 from jezz.codes.polyglot_cst import (
+    GO_DOT_IMPORT_EXPORTS,
+    GO_EXEC_ARGV_CALLS,
+    GO_TRACKED_PKGS,
+    check_go_test_tautology_if,
     has_shell_exec_vector,
     is_sensitive_identifier,
     iter_cst_nodes,
@@ -18,61 +22,16 @@ from jezz.codes.polyglot_cst import (
     node_text,
     unquote_cst_string,
 )
+from jezz.codes.polyglot_cst import (
+    GO_RAW_FS_CALLS as GO_RAW_FS_CALLS,
+)
 from jezz.codes.polyglot_ir import GuardedTsNode
 from jezz.guards import IdentifierStr, LoopBudget, jezz_callable
 
 GO_SCOPE_BOUNDARIES: Final[frozenset[str]] = frozenset(
     {"function_declaration", "method_declaration", "func_literal"}
 )
-
-_GO_EXEC_ARGV_CALLS: Final[frozenset[str]] = frozenset(
-    {
-        "os.StartProcess",
-        "syscall.Exec",
-        "syscall.ForkExec",
-        "syscall.StartProcess",
-        "unix.Exec",
-    }
-)
-_GO_TRACKED_PKGS: Final[Mapping[str, str]] = MappingProxyType(
-    {
-        "os/exec": "exec",
-        "net/http": "http",
-        "os": "os",
-        "syscall": "syscall",
-        "golang.org/x/sys/unix": "unix",
-        "database/sql": "sql",
-        "io": "io",
-        "io/ioutil": "ioutil",
-        "encoding/json": "json",
-        "path/filepath": "filepath",
-        "fmt": "fmt",
-    }
-)
-_GO_DOT_IMPORT_EXPORTS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
-    {
-        "exec": ("Command", "CommandContext", "Cmd"),
-        "http": ("Get", "Post", "Head", "PostForm", "DefaultClient"),
-        "os": (
-            "Open",
-            "ReadFile",
-            "WriteFile",
-            "Remove",
-            "RemoveAll",
-            "Create",
-            "Setenv",
-            "StartProcess",
-        ),
-        "syscall": ("Exec", "ForkExec", "StartProcess"),
-        "unix": ("Exec",),
-        "sql": ("Open",),
-        "io": ("ReadAll",),
-        "json": ("NewDecoder", "Unmarshal"),
-    }
-)
-GO_RAW_FS_CALLS: Final[frozenset[str]] = frozenset(
-    {"os.Open", "os.ReadFile", "os.WriteFile", "os.Remove", "os.RemoveAll", "os.Create"}
-)
+_GO_ENV_GETTERS: Final[frozenset[str]] = frozenset({"os.Getenv", "os.LookupEnv", "syscall.Getenv"})
 _GO_CLOSE_REQUIRED_CALLS: Final[frozenset[str]] = frozenset({"os.Open", "os.Create", "sql.Open"})
 _GO_UNBOUNDED_READ_CALLS: Final[frozenset[str]] = frozenset(
     {"io.ReadAll", "ioutil.ReadAll", "os.ReadFile"}
@@ -102,13 +61,13 @@ def _record_go_import_spec(node: ts.Node, aliases: dict[str, str]) -> None:
     path_node = node.child_by_field_name("path")
     if path_node is None:
         return
-    pkg_canon = _GO_TRACKED_PKGS.get(unquote_cst_string(node_text(path_node)).strip())
+    pkg_canon = GO_TRACKED_PKGS.get(unquote_cst_string(node_text(path_node)).strip())
     if pkg_canon is None:
         return
     name_node = node.child_by_field_name("name")
     alias = node_text(name_node).strip() if name_node is not None else ""
     if alias == ".":
-        for sym in _GO_DOT_IMPORT_EXPORTS.get(pkg_canon, ()):
+        for sym in GO_DOT_IMPORT_EXPORTS.get(pkg_canon, ()):
             aliases[sym] = f"{pkg_canon}.{sym}"
     elif alias and alias != "_":
         aliases[alias] = pkg_canon
@@ -131,6 +90,9 @@ class _GoExecEnv:
     aliases: Mapping[str, str]
     str_consts: Mapping[str, str]
     slice_consts: Mapping[str, tuple[str | None, ...]]
+    cmd_paths: Mapping[str, str | None] = MappingProxyType({})
+    unbounded_ctx_vars: frozenset[str] = frozenset()
+    raw_cmd_vars: frozenset[str] = frozenset()
 
 
 def _unwrap_go_lit_elem(node: ts.Node) -> ts.Node:
@@ -139,93 +101,314 @@ def _unwrap_go_lit_elem(node: ts.Node) -> ts.Node:
     return node
 
 
-def _resolve_go_str_arg(arg_node: ts.Node, str_consts: Mapping[str, str]) -> str | None:
+def _resolve_go_env_call(
+    call_node: ts.Node,
+    aliases: Mapping[str, str],
+    str_consts: Mapping[str, str],
+    remaining_depth: int,
+) -> str | None:
+    if remaining_depth <= 0:
+        return None
+    callee = _resolve_go_alias_str(_go_callee_name(call_node), aliases)
+    args = call_node.child_by_field_name("arguments")
+    if callee not in _GO_ENV_GETTERS or args is None or not args.named_children:
+        return None
+    key = _resolve_go_str_arg(
+        args.named_children[0], aliases, str_consts, remaining_depth=remaining_depth - 1
+    )
+    return "$shell" if (key or "").upper() in {"SHELL", "COMSPEC"} else None
+
+
+def _resolve_go_binary_concat(
+    node: ts.Node,
+    aliases: Mapping[str, str],
+    str_consts: Mapping[str, str],
+    remaining_depth: int,
+) -> str | None:
+    if "+" not in node_text(node):
+        return None
+    left = node.child_by_field_name("left")
+    right = node.child_by_field_name("right")
+    if left is None or right is None:
+        return None
+    l_s = _resolve_go_str_arg(left, aliases, str_consts, remaining_depth=remaining_depth - 1)
+    r_s = _resolve_go_str_arg(right, aliases, str_consts, remaining_depth=remaining_depth - 1)
+    return f"{l_s}{r_s}"[:256] if (l_s is not None and r_s is not None) else None
+
+
+def _resolve_go_str_arg(
+    arg_node: ts.Node,
+    aliases: Mapping[str, str],
+    str_consts: Mapping[str, str],
+    *,
+    remaining_depth: int = 6,
+) -> str | None:
+    if remaining_depth <= 0:
+        return None
     inner = _unwrap_go_lit_elem(arg_node)
+    if inner.type == "parenthesized_expression" and inner.named_children:
+        return _resolve_go_str_arg(
+            inner.named_children[0], aliases, str_consts, remaining_depth=remaining_depth - 1
+        )
     if inner.type in {"interpreted_string_literal", "raw_string_literal"}:
         return unquote_cst_string(node_text(inner))[:256]
     if inner.type == "identifier":
         return str_consts.get(node_text(inner).strip())
+    if inner.type == "call_expression":
+        return _resolve_go_env_call(inner, aliases, str_consts, remaining_depth - 1)
+    if inner.type == "binary_expression":
+        return _resolve_go_binary_concat(inner, aliases, str_consts, remaining_depth)
     return None
 
 
 def _extract_go_composite_slice_tokens(
     comp_node: ts.Node,
+    aliases: Mapping[str, str],
     str_consts: Mapping[str, str],
-) -> tuple[str | None, ...]:
+) -> list[str | None]:
     body = comp_node.child_by_field_name("body")
     if body is None:
-        return ()
-    return tuple(_resolve_go_str_arg(c, str_consts) for c in body.named_children[:64])
+        return []
+    return [_resolve_go_str_arg(c, aliases, str_consts) for c in body.named_children[:64]]
 
 
-def _record_go_assign_entry(
-    node: ts.Node,
-    str_consts: dict[str, str],
-    slice_nodes: dict[str, ts.Node],
-    rebinds: list[tuple[str, str]],
-) -> None:
+def _eval_go_append_call(
+    args: Sequence[ts.Node],
+    aliases: Mapping[str, str],
+    str_consts: Mapping[str, str],
+    slice_lists: Mapping[str, Sequence[str | None]],
+    remaining_depth: int,
+) -> list[str | None]:
+    base = _eval_go_slice_expr(
+        args[0], aliases, str_consts, slice_lists, remaining_depth=remaining_depth - 1
+    )
+    out: list[str | None] = list(base) if base is not None else [None]
+    for extra in args[1:64]:
+        if extra.type == "variadic_argument" and extra.named_children:
+            sub = _eval_go_slice_expr(
+                extra.named_children[0],
+                aliases,
+                str_consts,
+                slice_lists,
+                remaining_depth=remaining_depth - 1,
+            )
+            out.extend(sub if sub is not None else [None])
+            continue
+        out.append(_resolve_go_str_arg(extra, aliases, str_consts))
+    return out[:64]
+
+
+def _eval_go_slice_expr(
+    expr: ts.Node | None,
+    aliases: Mapping[str, str],
+    str_consts: Mapping[str, str],
+    slice_lists: Mapping[str, Sequence[str | None]],
+    *,
+    remaining_depth: int = 6,
+) -> list[str | None] | None:
+    if expr is None or remaining_depth <= 0:
+        return None
+    inner = _unwrap_go_lit_elem(expr)
+    if inner.type == "nil":
+        return []
+    if inner.type == "composite_literal":
+        return _extract_go_composite_slice_tokens(inner, aliases, str_consts)
+    if inner.type == "identifier":
+        ident = node_text(inner).strip()
+        return list(slice_lists[ident][:64]) if ident in slice_lists else None
+    if inner.type != "call_expression":
+        return None
+    fn_name = _go_callee_name(inner)
+    args_node = inner.child_by_field_name("arguments")
+    args = args_node.named_children if args_node is not None else []
+    if fn_name == "make" and args and args[0].type == "slice_type":
+        return []
+    if fn_name == "append" and args:
+        return _eval_go_append_call(args, aliases, str_consts, slice_lists, remaining_depth)
+    return None
+
+
+def _extract_go_assign_lhs_rhs(node: ts.Node) -> tuple[str, ts.Node] | None:
     left = node.child_by_field_name("left")
     right = node.child_by_field_name("right")
-    if left is None or right is None:
-        return
-    if len(left.named_children) != 1 or len(right.named_children) != 1:
-        return
+    if left is None or right is None or not left.named_children or len(right.named_children) != 1:
+        return None
     lhs_node = left.named_children[0]
-    rhs_node = right.named_children[0]
     if lhs_node.type != "identifier":
+        return None
+    return node_text(lhs_node).strip(), right.named_children[0]
+
+
+def _record_go_assign_pass1(
+    node: ts.Node,
+    str_consts: dict[str, str],
+    expr_assigns: list[tuple[str, ts.Node]],
+    rebinds: list[tuple[str, str]],
+) -> None:
+    pair = _extract_go_assign_lhs_rhs(node)
+    if pair is None:
         return
-    lhs = node_text(lhs_node).strip()
+    lhs, rhs_node = pair
     if rhs_node.type in {"interpreted_string_literal", "raw_string_literal"}:
         str_consts[lhs] = unquote_cst_string(node_text(rhs_node))[:256]
         return
-    if rhs_node.type == "composite_literal":
-        slice_nodes[lhs] = rhs_node
-        return
+    expr_assigns.append((lhs, rhs_node))
     if rhs_node.type in {"identifier", "selector_expression"}:
         rebinds.append((lhs, re.sub(r"\s+", "", node_text(rhs_node))[:256]))
 
 
-def _propagate_go_rebinds(
-    rebinds: Sequence[tuple[str, str]],
+def _step_go_alias_rebind(
+    lhs: str,
+    rhs: str,
+    tracked_heads: frozenset[str],
     aliases: dict[str, str],
     str_consts: dict[str, str],
 ) -> None:
-    tracked_heads = frozenset(_GO_TRACKED_PKGS.values())
+    if rhs in str_consts and lhs not in str_consts:
+        str_consts[lhs] = str_consts[rhs]
+        return
+    resolved = _resolve_go_alias_str(rhs, aliases)
+    if lhs != resolved and resolved.partition(".")[0] in tracked_heads:
+        aliases[lhs] = resolved
+
+
+def _propagate_go_rebinds(
+    rebinds: Sequence[tuple[str, str]],
+    expr_assigns: Sequence[tuple[str, ts.Node]],
+    aliases: dict[str, str],
+    str_consts: dict[str, str],
+) -> None:
+    tracked_heads = frozenset(GO_TRACKED_PKGS.values())
     for _ in range(3):
         for lhs, rhs in rebinds:
-            if rhs in str_consts and lhs not in str_consts:
-                str_consts[lhs] = str_consts[rhs]
-                continue
-            resolved = _resolve_go_alias_str(rhs, aliases)
-            head = resolved.partition(".")[0]
-            if lhs != resolved and head in tracked_heads:
-                aliases[lhs] = resolved
+            _step_go_alias_rebind(lhs, rhs, tracked_heads, aliases, str_consts)
+        for lhs, rhs_node in expr_assigns:
+            s_val = _resolve_go_str_arg(rhs_node, aliases, str_consts)
+            if s_val is not None and lhs not in str_consts:
+                str_consts[lhs] = s_val
+
+
+def _apply_go_var_spec_slice(
+    spec: ts.Node,
+    aliases: Mapping[str, str],
+    str_consts: Mapping[str, str],
+    slice_lists: dict[str, list[str | None]],
+) -> None:
+    n_node = spec.child_by_field_name("name")
+    if n_node is None:
+        return
+    lhs = node_text(n_node).strip()
+    v_node = spec.child_by_field_name("value")
+    t_node = spec.child_by_field_name("type")
+    if v_node is None and t_node is not None and t_node.type == "slice_type":
+        slice_lists[lhs] = []
+        return
+    if v_node is not None and len(v_node.named_children) == 1:
+        elts = _eval_go_slice_expr(v_node.named_children[0], aliases, str_consts, slice_lists)
+        if elts is not None:
+            slice_lists[lhs] = elts
+
+
+def _step_go_pass1_node(
+    node: ts.Node,
+    aliases: dict[str, str],
+    str_consts: dict[str, str],
+    expr_assigns: list[tuple[str, ts.Node]],
+    rebinds: list[tuple[str, str]],
+) -> None:
+    if node.type == "import_spec":
+        _record_go_import_spec(node, aliases)
+        return
+    if node.type in {"const_spec", "var_spec"}:
+        pair = _extract_go_spec_str_pair(node)
+        if pair is not None:
+            str_consts[pair[0]] = pair[1][:256]
+            return
+        n_n = node.child_by_field_name("name")
+        v_n = node.child_by_field_name("value")
+        if n_n is not None and v_n is not None and len(v_n.named_children) == 1:
+            rhs_n = v_n.named_children[0]
+            if rhs_n.type in {"identifier", "selector_expression"}:
+                rebinds.append((node_text(n_n).strip(), re.sub(r"\s+", "", node_text(rhs_n))[:256]))
+        return
+    if node.type in {"short_var_declaration", "assignment_statement"}:
+        _record_go_assign_pass1(node, str_consts, expr_assigns, rebinds)
+
+
+def _step_go_pass2_node(
+    node: ts.Node,
+    aliases: Mapping[str, str],
+    str_consts: Mapping[str, str],
+    slice_lists: dict[str, list[str | None]],
+) -> None:
+    if node.type == "var_spec":
+        _apply_go_var_spec_slice(node, aliases, str_consts, slice_lists)
+        return
+    if node.type in {"short_var_declaration", "assignment_statement"}:
+        a_pair = _extract_go_assign_lhs_rhs(node)
+        if a_pair is not None:
+            elts = _eval_go_slice_expr(a_pair[1], aliases, str_consts, slice_lists)
+            if elts is not None:
+                slice_lists[a_pair[0]] = elts
+
+
+@dataclass
+class _GoCmdAcc:
+    cmd_paths: dict[str, str | None]
+    unbounded_ctxs: set[str]
+    raw_cmds: set[str]
+
+
+def _record_go_cmd_or_ctx_rhs(
+    lhs: str,
+    rhs: ts.Node,
+    aliases: Mapping[str, str],
+    str_consts: Mapping[str, str],
+    acc: _GoCmdAcc,
+) -> None:
+    rhs_txt = re.sub(r"\s+", "", node_text(rhs))
+    if rhs.type == "call_expression":
+        callee = _resolve_go_alias_str(_go_callee_name(rhs), aliases)
+        c_args = rhs.child_by_field_name("arguments")
+        args = c_args.named_children if c_args is not None else ()
+        if callee in {"context.Background", "context.TODO"}:
+            acc.unbounded_ctxs.add(lhs)
+            return
+        if callee == "exec.Command" and args:
+            acc.cmd_paths[lhs] = _resolve_go_str_arg(args[0], aliases, str_consts)
+            return
+        if callee == "exec.CommandContext" and len(args) >= 2:
+            acc.cmd_paths[lhs] = _resolve_go_str_arg(args[1], aliases, str_consts)
+        return
+    if rhs.type == "identifier" and rhs_txt in acc.unbounded_ctxs:
+        acc.unbounded_ctxs.add(lhs)
+        return
+    if "exec.Cmd{" in rhs_txt or "Cmd{" in rhs_txt:
+        acc.raw_cmds.add(lhs)
 
 
 def _collect_go_exec_env(root: ts.Node) -> _GoExecEnv:
     aliases: dict[str, str] = {}
     str_consts: dict[str, str] = {}
-    slice_nodes: dict[str, ts.Node] = {}
+    expr_assigns: list[tuple[str, ts.Node]] = []
     rebinds: list[tuple[str, str]] = []
-    for node in iter_cst_nodes(root):
-        if node.type == "import_spec":
-            _record_go_import_spec(node, aliases)
-            continue
-        if node.type in {"const_spec", "var_spec"}:
-            pair = _extract_go_spec_str_pair(node)
-            if pair is not None:
-                str_consts[pair[0]] = pair[1][:256]
-            continue
-        if node.type in {"short_var_declaration", "assignment_statement"}:
-            _record_go_assign_entry(node, str_consts, slice_nodes, rebinds)
-    _propagate_go_rebinds(rebinds, aliases, str_consts)
-    slice_consts = {
-        k: _extract_go_composite_slice_tokens(v, str_consts) for k, v in slice_nodes.items()
-    }
+    cst_nodes = tuple(iter_cst_nodes(root))
+    for node in cst_nodes:
+        _step_go_pass1_node(node, aliases, str_consts, expr_assigns, rebinds)
+    _propagate_go_rebinds(rebinds, expr_assigns, aliases, str_consts)
+    slice_lists: dict[str, list[str | None]] = {}
+    acc = _GoCmdAcc(cmd_paths={}, unbounded_ctxs=set(), raw_cmds=set())
+    for node in cst_nodes:
+        _step_go_pass2_node(node, aliases, str_consts, slice_lists)
+    for lhs, rhs in expr_assigns:
+        _record_go_cmd_or_ctx_rhs(lhs, rhs, aliases, str_consts, acc)
     return _GoExecEnv(
         aliases=MappingProxyType(aliases),
         str_consts=MappingProxyType(str_consts),
-        slice_consts=MappingProxyType(slice_consts),
+        slice_consts=MappingProxyType({k: tuple(v) for k, v in slice_lists.items()}),
+        cmd_paths=MappingProxyType(acc.cmd_paths),
+        unbounded_ctx_vars=frozenset(acc.unbounded_ctxs),
+        raw_cmd_vars=frozenset(acc.raw_cmds),
     )
 
 
@@ -280,6 +463,10 @@ def _check_go_assign_node(file_path: str, node: ts.Node, is_test: bool) -> list[
     return out
 
 
+def _go_disc(code_id: str, loc: SourceSpan, message: str, remediation: str) -> RawDiscrepancy:
+    return RawDiscrepancy(code_id=code_id, location=loc, message=message, remediation=remediation)
+
+
 def _check_go_for_node(file_path: str, node: ts.Node, _is_test: bool) -> list[RawDiscrepancy]:
     if any(c.type in {"for_clause", "range_clause"} for c in node.named_children):
         return []
@@ -287,30 +474,26 @@ def _check_go_for_node(file_path: str, node: ts.Node, _is_test: bool) -> list[Ra
     if body is not None and (".Tick(" in node_text(body) or ".tick(" in node_text(body)):
         return []
     return [
-        RawDiscrepancy(
-            code_id="JBC-FLT-004",
-            location=node_span(file_path, node),
-            message="Condition/infinite 'for' loop omits a deterministic '.Tick()' step budget.",
-            remediation="Use 'for range' / bounded index clause or tick a LoopBudget.",
+        _go_disc(
+            "JBC-FLT-004",
+            node_span(file_path, node),
+            "Condition/infinite 'for' loop omits a deterministic '.Tick()' step budget.",
+            "Use 'for range' / bounded index clause or tick a LoopBudget.",
         )
     ]
 
 
-def _check_go_goroutine_node(
-    file_path: str,
-    node: ts.Node,
-    _is_test: bool,
-) -> list[RawDiscrepancy]:
+def _check_go_goroutine_node(file_path: str, node: ts.Node, _is_test: bool) -> list[RawDiscrepancy]:
     enclosing_body = _enclosing_go_func_body(node)
     body_txt = node_text(enclosing_body) if enclosing_body is not None else ""
     if "WaitGroup" in body_txt or ".Add(" in body_txt or "errgroup" in body_txt:
         return []
     return [
-        RawDiscrepancy(
-            code_id="JBC-FLT-005",
-            location=node_span(file_path, node),
-            message="Unstructured 'go' spawn lacks WaitGroup or errgroup lifecycle supervision.",
-            remediation="Coordinate workers with errgroup.WithContext or sync.WaitGroup.",
+        _go_disc(
+            "JBC-FLT-005",
+            node_span(file_path, node),
+            "Unstructured 'go' spawn lacks WaitGroup or errgroup lifecycle supervision.",
+            "Coordinate workers with errgroup.WithContext or sync.WaitGroup.",
         )
     ]
 
@@ -324,33 +507,30 @@ def _check_go_top_var_node(file_path: str, node: ts.Node, is_test: bool) -> list
             continue
         n_node = spec.child_by_field_name("name")
         v_name = node_text(n_node).strip() if n_node is not None else ""
-        spec_txt = node_text(spec)
-        if v_name == "_" or v_name.startswith("Err") or "errors.New" in spec_txt:
+        if v_name == "_" or v_name.startswith("Err") or "errors.New" in node_text(spec):
             continue
         out.append(
-            RawDiscrepancy(
-                code_id="JBC-OBS-002",
-                location=node_span(file_path, spec, v_name),
-                message=f"Package-level mutable 'var {v_name}' introduces global state.",
-                remediation="Use 'const' or pass explicit dependency structs.",
+            _go_disc(
+                "JBC-OBS-002",
+                node_span(file_path, spec, v_name),
+                f"Package-level mutable 'var {v_name}' introduces global state.",
+                "Use 'const' or pass explicit dependency structs.",
             )
         )
     return out
 
 
 def _check_go_unsafe_ptr_node(
-    file_path: str,
-    node: ts.Node,
-    _is_test: bool,
+    file_path: str, node: ts.Node, _is_test: bool
 ) -> list[RawDiscrepancy]:
     if node_text(node).strip() != "unsafe.Pointer":
         return []
     return [
-        RawDiscrepancy(
-            code_id="JBC-SEC-001",
-            location=node_span(file_path, node),
-            message="'unsafe.Pointer' bypasses Go type and memory safety.",
-            remediation="Eliminate unsafe pointer cast or attach a narrow CodeVariance.",
+        _go_disc(
+            "JBC-SEC-001",
+            node_span(file_path, node),
+            "'unsafe.Pointer' bypasses Go type and memory safety.",
+            "Eliminate unsafe pointer cast or attach a narrow CodeVariance.",
         )
     ]
 
@@ -369,11 +549,7 @@ def _is_inside_go_err_if(node: ts.Node) -> bool:
 
 
 def _check_go_panic_or_err_call(
-    span: SourceSpan,
-    call: ts.Node,
-    callee: str,
-    args_txt: str,
-    is_test: bool,
+    span: SourceSpan, call: ts.Node, callee: str, args_txt: str, is_test: bool
 ) -> list[RawDiscrepancy]:
     out: list[RawDiscrepancy] = []
     if not is_test and callee == "panic":
@@ -384,21 +560,14 @@ def _check_go_panic_or_err_call(
             if code == "JBC-VRF-002"
             else "'panic()' in library Go code crashes process instead of returning error."
         )
-        out.append(
-            RawDiscrepancy(
-                code_id=code,
-                location=span,
-                message=msg,
-                remediation="Return an explicit typed 'error' value to callers.",
-            )
-        )
+        out.append(_go_disc(code, span, msg, "Return an explicit typed 'error' value to callers."))
     if callee == "errors.New" and args_txt.strip() in {'("")', "('')", "()"}:
         out.append(
-            RawDiscrepancy(
-                code_id="JBC-FLT-002",
-                location=span,
-                message="'errors.New(\"\")' constructed with an empty diagnostic message.",
-                remediation="Provide an actionable message naming the violated invariant.",
+            _go_disc(
+                "JBC-FLT-002",
+                span,
+                "'errors.New(\"\")' constructed with an empty diagnostic message.",
+                "Provide an actionable message naming the violated invariant.",
             )
         )
     if (
@@ -408,40 +577,64 @@ def _check_go_panic_or_err_call(
         and _is_inside_go_err_if(call)
     ):
         out.append(
-            RawDiscrepancy(
-                code_id="JBC-FLT-002",
-                location=span,
-                message="'fmt.Errorf' inside error handler omits '%w' causal error wrapping.",
-                remediation="Wrap the underlying cause with '%w' to preserve errors.Is/As.",
+            _go_disc(
+                "JBC-FLT-002",
+                span,
+                "'fmt.Errorf' inside error handler omits '%w' causal error wrapping.",
+                "Wrap the underlying cause with '%w' to preserve errors.Is/As.",
             )
         )
     return out
 
 
+def _is_go_unbounded_proc_call(call: ts.Node, callee: str, args_txt: str, env: _GoExecEnv) -> bool:
+    if callee in {"exec.Command", "os.StartProcess"}:
+        return True
+    if callee == "exec.CommandContext":
+        c_args = call.child_by_field_name("arguments")
+        a0 = node_text(c_args.named_children[0]).strip() if c_args and c_args.named_children else ""
+        return (
+            "context.Background()" in args_txt
+            or "context.TODO()" in args_txt
+            or a0 in env.unbounded_ctx_vars
+        )
+    if callee.endswith((".Run", ".Output", ".CombinedOutput", ".Wait")):
+        recv = callee.rsplit(".", maxsplit=1)[0]
+        return "exec.Cmd{" in recv or "Cmd{" in recv or recv in env.raw_cmd_vars
+    return False
+
+
 def _check_go_resource_call(
-    span: SourceSpan,
-    call: ts.Node,
-    callee: str,
-    args_txt: str,
-    is_test: bool,
+    span: SourceSpan, call: ts.Node, callee: str, args_txt: str, is_test: bool, env: _GoExecEnv
 ) -> list[RawDiscrepancy]:
     out: list[RawDiscrepancy] = []
-    if callee in {
-        "http.Get",
-        "http.Post",
-        "http.Head",
-        "http.PostForm",
-        "http.DefaultClient.Get",
-        "http.DefaultClient.Post",
-        "http.DefaultClient.Head",
-        "http.DefaultClient.PostForm",
-    }:
+    if callee in frozenset(
+        [
+            "http.Get",
+            "http.Post",
+            "http.Head",
+            "http.PostForm",
+            "http.DefaultClient.Get",
+            "http.DefaultClient.Post",
+            "http.DefaultClient.Head",
+            "http.DefaultClient.PostForm",
+        ]
+    ):
         out.append(
-            RawDiscrepancy(
-                code_id="JBC-FLT-003",
-                location=span,
-                message=f"'{callee}()' uses http.DefaultClient with zero timeout.",
-                remediation="Use '&http.Client{Timeout: ...}' and NewRequestWithContext.",
+            _go_disc(
+                "JBC-FLT-003",
+                span,
+                f"'{callee}()' uses http.DefaultClient with zero timeout.",
+                "Use '&http.Client{Timeout: ...}' and NewRequestWithContext.",
+            )
+        )
+    if not is_test and _is_go_unbounded_proc_call(call, callee, args_txt, env):
+        out.append(
+            _go_disc(
+                "JBC-FLT-003",
+                span,
+                f"Subprocess '{callee}()' omits a deadline-bounded Context.",
+                "Pass a context.WithTimeout / context.WithDeadline to CommandContext.",
             )
         )
     if not is_test and callee in _GO_CLOSE_REQUIRED_CALLS:
@@ -449,20 +642,20 @@ def _check_go_resource_call(
         body_txt = node_text(fn_body) if fn_body is not None else ""
         if "defer " not in body_txt or ".Close(" not in body_txt:
             out.append(
-                RawDiscrepancy(
-                    code_id="JBC-FLT-003",
-                    location=span,
-                    message=f"Resource '{callee}()' acquired without a 'defer ...Close()' guard.",
-                    remediation="Register 'defer handle.Close()' immediately after error check.",
+                _go_disc(
+                    "JBC-FLT-003",
+                    span,
+                    f"Resource '{callee}()' acquired without a 'defer ...Close()' guard.",
+                    "Register 'defer handle.Close()' immediately after error check.",
                 )
             )
     if not is_test and callee in _GO_UNBOUNDED_READ_CALLS and "LimitReader" not in args_txt:
         out.append(
-            RawDiscrepancy(
-                code_id="JBC-FLT-006",
-                location=span,
-                message=f"Unbounded '{callee}()' slurp risks memory exhaustion (OOM).",
-                remediation="Wrap stream in 'io.LimitReader(r, maxBytes)' before reading.",
+            _go_disc(
+                "JBC-FLT-006",
+                span,
+                f"Unbounded '{callee}()' slurp risks memory exhaustion (OOM).",
+                "Wrap stream in 'io.LimitReader(r, maxBytes)' before reading.",
             )
         )
     return out
@@ -487,12 +680,17 @@ def _go_arg_is_dynamic_sql_alias(call: ts.Node, args_txt: str) -> bool:
 
 
 def _resolve_go_slice_arg(arg_node: ts.Node, env: _GoExecEnv) -> Sequence[str | None]:
-    inner = _unwrap_go_lit_elem(arg_node)
-    if inner.type == "composite_literal":
-        return _extract_go_composite_slice_tokens(inner, env.str_consts)
-    if inner.type == "identifier":
-        return env.slice_consts.get(node_text(inner).strip(), ())
-    return ()
+    evaluated = _eval_go_slice_expr(arg_node, env.aliases, env.str_consts, env.slice_consts)
+    return evaluated if evaluated is not None else ()
+
+
+def _has_go_path_argv_shell(bin_tok: str | None, argv_toks: Sequence[str | None]) -> bool:
+    replaced_arg0 = [bin_tok, *argv_toks[1:]] if argv_toks else [bin_tok]
+    return (
+        has_shell_exec_vector(replaced_arg0)
+        or has_shell_exec_vector([bin_tok, *argv_toks])
+        or has_shell_exec_vector(argv_toks)
+    )
 
 
 def _collect_go_command_tokens(args: Sequence[ts.Node], env: _GoExecEnv) -> list[str | None]:
@@ -501,7 +699,7 @@ def _collect_go_command_tokens(args: Sequence[ts.Node], env: _GoExecEnv) -> list
         if arg.type == "variadic_argument" and arg.named_children:
             toks.extend(_resolve_go_slice_arg(arg.named_children[0], env))
         else:
-            toks.append(_resolve_go_str_arg(arg, env.str_consts))
+            toks.append(_resolve_go_str_arg(arg, env.aliases, env.str_consts))
     return toks
 
 
@@ -515,12 +713,10 @@ def _is_go_exec_shell_hazard(call: ts.Node, callee: str, env: _GoExecEnv) -> boo
         if len(args) <= start_idx + 1:
             return False
         return has_shell_exec_vector(_collect_go_command_tokens(args[start_idx:], env))
-    if callee in _GO_EXEC_ARGV_CALLS and len(args) >= 2:
-        bin_tok = _resolve_go_str_arg(args[0], env.str_consts)
+    if callee in GO_EXEC_ARGV_CALLS and len(args) >= 2:
+        bin_tok = _resolve_go_str_arg(args[0], env.aliases, env.str_consts)
         argv_toks = _resolve_go_slice_arg(args[1], env)
-        return has_shell_exec_vector([bin_tok, *argv_toks]) or (
-            bin_tok is None and has_shell_exec_vector(argv_toks)
-        )
+        return _has_go_path_argv_shell(bin_tok, argv_toks)
     return False
 
 
@@ -556,11 +752,7 @@ def _check_go_injection_call(
 
 
 def _check_go_wire_json_call(
-    span: SourceSpan,
-    call: ts.Node,
-    callee: str,
-    args_txt: str,
-    is_test: bool,
+    span: SourceSpan, call: ts.Node, callee: str, args_txt: str, is_test: bool
 ) -> list[RawDiscrepancy]:
     if is_test:
         return []
@@ -570,32 +762,29 @@ def _check_go_wire_json_call(
         body_txt = node_text(fn_body) if fn_body is not None else ""
         if "DisallowUnknownFields(" not in body_txt:
             out.append(
-                RawDiscrepancy(
-                    code_id="JBC-SEC-003",
-                    location=span,
-                    message="'json.NewDecoder' used without '.DisallowUnknownFields()'.",
-                    remediation="Call 'dec.DisallowUnknownFields()' before 'dec.Decode(&dst)'.",
+                _go_disc(
+                    "JBC-SEC-003",
+                    span,
+                    "'json.NewDecoder' used without '.DisallowUnknownFields()'.",
+                    "Call 'dec.DisallowUnknownFields()' before 'dec.Decode(&dst)'.",
                 )
             )
     if callee == "json.Unmarshal" and (
         "map[string]" in args_txt or "any" in args_txt or "interface{}" in args_txt
     ):
         out.append(
-            RawDiscrepancy(
-                code_id="JBC-SEC-004",
-                location=span,
-                message="'json.Unmarshal' decodes into untyped map/any target.",
-                remediation="Decode JSON via a strict typed struct with DisallowUnknownFields.",
+            _go_disc(
+                "JBC-SEC-004",
+                span,
+                "'json.Unmarshal' decodes into untyped map/any target.",
+                "Decode JSON via a strict typed struct with DisallowUnknownFields.",
             )
         )
     return out
 
 
 def _check_go_fs_and_path_call(
-    span: SourceSpan,
-    callee: str,
-    first_arg: ts.Node | None,
-    is_test: bool,
+    span: SourceSpan, callee: str, first_arg: ts.Node | None, is_test: bool
 ) -> list[RawDiscrepancy]:
     if is_test or first_arg is None:
         return []
@@ -608,11 +797,11 @@ def _check_go_fs_and_path_call(
     }
     if callee in GO_RAW_FS_CALLS and first_arg.type in raw_types:
         out.append(
-            RawDiscrepancy(
-                code_id="JBC-SEC-005",
-                location=span,
-                message=f"Filesystem sink '{callee}()' invoked with uncontained raw path.",
-                remediation="Use os.OpenRoot / canonical root containment before file access.",
+            _go_disc(
+                "JBC-SEC-005",
+                span,
+                f"Filesystem sink '{callee}()' invoked with uncontained raw path.",
+                "Use os.OpenRoot / canonical root containment before file access.",
             )
         )
     if callee in {"filepath.Abs", "path.Join", "filepath.Join"} and first_arg.type in {
@@ -622,11 +811,11 @@ def _check_go_fs_and_path_call(
         lit = unquote_cst_string(node_text(first_arg))
         if lit.startswith(("/", "~")):
             out.append(
-                RawDiscrepancy(
-                    code_id="JBC-SEC-006",
-                    location=span,
-                    message=f"Path helper '{callee}()' anchored on hardcoded literal '{lit[:48]}'.",
-                    remediation="Anchor paths from os.Getwd(), os.UserConfigDir(), or root.",
+                _go_disc(
+                    "JBC-SEC-006",
+                    span,
+                    f"Path helper '{callee}()' anchored on hardcoded literal '{lit[:48]}'.",
+                    "Anchor paths from os.Getwd(), os.UserConfigDir(), or root.",
                 )
             )
     return out
@@ -688,12 +877,10 @@ def _check_go_cmd_composite_node(
             key = node_text(_unwrap_go_lit_elem(elem.named_children[0])).strip()
             val_node = elem.named_children[1]
             if key == "Path":
-                path_tok = _resolve_go_str_arg(val_node, env.str_consts)
+                path_tok = _resolve_go_str_arg(val_node, env.aliases, env.str_consts)
             elif key == "Args":
                 args_toks = _resolve_go_slice_arg(val_node, env)
-    if has_shell_exec_vector([path_tok, *args_toks]) or (
-        path_tok is None and has_shell_exec_vector(args_toks)
-    ):
+    if _has_go_path_argv_shell(path_tok, args_toks):
         return [
             RawDiscrepancy(
                 code_id="JBC-SEC-001",
@@ -718,42 +905,12 @@ def _check_go_call_node(
     span = node_span(file_path, call)
     return [
         *_check_go_panic_or_err_call(span, call, callee, args_txt, is_test),
-        *_check_go_resource_call(span, call, callee, args_txt, is_test),
+        *_check_go_resource_call(span, call, callee, args_txt, is_test, env),
         *_check_go_injection_call(span, call, callee, args_txt, env),
         *_check_go_wire_json_call(span, call, callee, args_txt, is_test),
         *_check_go_fs_and_path_call(span, callee, first_arg, is_test),
         *_check_go_obs_and_vrf_call(span, callee, is_test),
     ]
-
-
-def _check_go_test_tautology_if(
-    file_path: str,
-    node: ts.Node,
-    is_test: bool,
-) -> list[RawDiscrepancy]:
-    if not is_test:
-        return []
-    cond = node.child_by_field_name("condition")
-    if cond is None or cond.type != "binary_expression":
-        return []
-    left = cond.child_by_field_name("left")
-    right = cond.child_by_field_name("right")
-    op = cond.child_by_field_name("operator")
-    if left is None or right is None or op is None:
-        return []
-    if (
-        node_text(op).strip() in {"==", "!="}
-        and node_text(left).strip() == node_text(right).strip()
-    ):
-        return [
-            RawDiscrepancy(
-                code_id="JBC-VRF-001",
-                location=node_span(file_path, cond),
-                message=f"Reflexive tautological comparison '{node_text(cond).strip()[:64]}'.",
-                remediation="Compare actual output against an independent expected value.",
-            )
-        ]
-    return []
 
 
 _GO_NODE_SCANNERS: Final[Mapping[str, _GoNodeScanner]] = MappingProxyType(
@@ -764,9 +921,41 @@ _GO_NODE_SCANNERS: Final[Mapping[str, _GoNodeScanner]] = MappingProxyType(
         "go_statement": _check_go_goroutine_node,
         "var_declaration": _check_go_top_var_node,
         "qualified_type": _check_go_unsafe_ptr_node,
-        "if_statement": _check_go_test_tautology_if,
+        "if_statement": check_go_test_tautology_if,
     }
 )
+
+
+def _check_go_cmd_field_mut(
+    file_path: str,
+    node: ts.Node,
+    env: _GoExecEnv,
+) -> list[RawDiscrepancy]:
+    left = node.child_by_field_name("left")
+    right = node.child_by_field_name("right")
+    if left is None or right is None or not left.named_children or not right.named_children:
+        return []
+    lhs_txt = re.sub(r"\s+", "", node_text(left.named_children[0]))
+    if not lhs_txt.endswith(".Args"):
+        return []
+    recv = lhs_txt.removesuffix(".Args")
+    argv_toks = _resolve_go_slice_arg(right.named_children[0], env)
+    bin_tok = env.cmd_paths.get(recv)
+    is_sh = (
+        _has_go_path_argv_shell(bin_tok, argv_toks)
+        if recv in env.cmd_paths
+        else has_shell_exec_vector(argv_toks)
+    )
+    if is_sh:
+        return [
+            RawDiscrepancy(
+                code_id="JBC-SEC-001",
+                location=node_span(file_path, node),
+                message=f"Field mutation '{lhs_txt}' configures shell '-c' execution.",
+                remediation="Assign discrete non-shell binary arguments to Cmd.Args.",
+            )
+        ]
+    return []
 
 
 @jezz_callable
@@ -783,9 +972,11 @@ def scan_go_cst_hazards(
         if node.type == "call_expression":
             out.extend(_check_go_call_node(file_path, node, is_test, env))
             continue
-        if node.type == "composite_literal" and not is_test:
+        if node.type == "composite_literal":
             out.extend(_check_go_cmd_composite_node(file_path, node, env))
             continue
+        if node.type == "assignment_statement":
+            out.extend(_check_go_cmd_field_mut(file_path, node, env))
         scanner = _GO_NODE_SCANNERS.get(node.type)
         if scanner is not None:
             out.extend(scanner(file_path, node, is_test))

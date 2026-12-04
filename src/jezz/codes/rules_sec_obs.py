@@ -9,20 +9,20 @@ from typing import Final
 from jezz.codes.ast_utils import (
     CallableContext,
     GuardedSourceUnit,
+    PartialSpec,
     RawDiscrepancy,
     SourceSpan,
     SourceUnit,
     dotted_expr_name,
+    effective_call_view,
     is_enum_class,
     is_pydantic_model_class,
     iter_effective_call_keywords,
     resolve_aliased_dotted_name,
 )
+from jezz.codes.complexity import eval_python_const_str
 from jezz.codes.polyglot_cst import (
     CREDENTIAL_LITERAL_RE as _CREDENTIAL_LITERAL_RE,
-)
-from jezz.codes.polyglot_cst import (
-    HARDCODED_FS_PATH_RE as _HARDCODED_FS_PATH_RE,
 )
 from jezz.codes.polyglot_cst import (
     NON_SECRET_PREFIXES as _NON_SECRET_NAME_PREFIXES,
@@ -33,7 +33,13 @@ from jezz.codes.polyglot_cst import (
 from jezz.codes.polyglot_cst import (
     has_shell_exec_vector,
 )
-from jezz.codes.rules_vrf import check_obs_001, check_obs_002, check_obs_003
+from jezz.codes.rules_vrf import (
+    check_obs_001,
+    check_obs_002,
+    check_obs_003,
+    check_sec_005,
+    check_sec_006,
+)
 from jezz.guards import jezz_callable
 
 __all__ = [
@@ -71,6 +77,7 @@ _BANNED_EXEC_CALLS: Final[frozenset[str]] = frozenset(
         "os.system",
         "os.popen",
         "pty.spawn",
+        "runpy.run_path",
         "subprocess.getoutput",
         "subprocess.getstatusoutput",
         "asyncio.create_subprocess_shell",
@@ -80,7 +87,7 @@ _OS_EXECV_CALLS: Final[frozenset[str]] = frozenset(
     {"os.execv", "os.execve", "os.execvp", "os.execvpe", "os.posix_spawn", "os.posix_spawnp"}
 )
 _OS_EXECL_CALLS: Final[frozenset[str]] = frozenset(
-    {"os.execl", "os.execle", "os.execlp", "os.execlpe"}
+    {"os.execl", "os.execle", "os.execlp", "os.execclpe", "os.execlpe"}
 )
 _OS_SPAWNV_CALLS: Final[frozenset[str]] = frozenset(
     {"os.spawnv", "os.spawnve", "os.spawnvp", "os.spawnvpe"}
@@ -88,16 +95,42 @@ _OS_SPAWNV_CALLS: Final[frozenset[str]] = frozenset(
 _OS_SPAWNL_CALLS: Final[frozenset[str]] = frozenset(
     {"os.spawnl", "os.spawnle", "os.spawnlp", "os.spawnlpe"}
 )
+_ALL_OS_PROC_CALLS: Final[frozenset[str]] = (
+    _OS_EXECV_CALLS | _OS_EXECL_CALLS | _OS_SPAWNV_CALLS | _OS_SPAWNL_CALLS
+)
+_DYN_MOD_PREFIXES: Final[tuple[str, ...]] = (
+    "__dynamic_sys_module__.",
+    "importlib.import_module.",
+    "__import__.",
+)
+_DYN_MOD_EXEC_TAILS: Final[frozenset[str]] = frozenset(
+    {
+        "system",
+        "popen",
+        "eval",
+        "exec",
+        "getoutput",
+        "getstatusoutput",
+        "create_subprocess_shell",
+        "unsafe_load",
+        "unsafe_load_all",
+        "full_load",
+        "full_load_all",
+        "loads",
+        "load",
+        "Unpickler",
+        "InteractiveInterpreter",
+        "InteractiveConsole",
+        "interact",
+    }
+)
+_SUBPROCESS_EXEC_TAILS: Final[frozenset[str]] = frozenset(
+    {"run", "Popen", "call", "check_call", "check_output"}
+)
 _SQL_SINK_METHODS: Final[frozenset[str]] = frozenset(
     {"execute", "executemany", "executescript", "raw"}
 )
 _SAFE_YAML_LOADERS: Final[frozenset[str]] = frozenset({"SafeLoader", "CSafeLoader"})
-_SAFE_ANCHOR_TYPES: Final[frozenset[str]] = frozenset(
-    {"Path", "PurePath", "PurePosixPath", "ContainedPath", "HttpUrl", "AnyHttpUrl"}
-)
-_PATH_METHOD_SINKS: Final[frozenset[str]] = frozenset(
-    {"open", "read_text", "read_bytes", "write_text", "write_bytes", "unlink", "rmdir"}
-)
 
 _SENSITIVE_NAME_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:^|_)(?:password|passwd|secret|api_key|apikey|access_token|"
@@ -111,25 +144,6 @@ _STRICT_CONFIG_PRESETS: Final[frozenset[str]] = frozenset(
     {"STRICT_FROZEN_CONFIG", "STRICT_MUTABLE_CONFIG"}
 )
 _UNTYPED_JSON_CALLS: Final[frozenset[str]] = frozenset({"json.loads", "json.load"})
-_RAW_PATH_SINKS: Final[frozenset[str]] = frozenset(
-    {"open", "os.remove", "os.unlink", "shutil.rmtree"}
-)
-_RAW_URL_SINKS: Final[frozenset[str]] = frozenset(
-    {"urllib.request.urlopen", "requests.get", "requests.post", "httpx.get", "httpx.post"}
-)
-_UNANCHORED_PATH_CTORS: Final[frozenset[str]] = frozenset(
-    {
-        "Path",
-        "pathlib.Path",
-        "PosixPath",
-        "pathlib.PosixPath",
-        "WindowsPath",
-        "pathlib.WindowsPath",
-        "os.path.abspath",
-        "os.path.realpath",
-        "os.path.expanduser",
-    }
-)
 
 
 def _node_hit(
@@ -185,26 +199,74 @@ def _extract_assign_pair(stmt: ast.AST) -> tuple[str, ast.expr | None]:
 class _Sec001Context:
     sql_vars: frozenset[str]
     falsy_vars: frozenset[str]
+    env_shell_vars: frozenset[str]
     sym_aliases: Mapping[str, str]
     str_vars: Mapping[str, str]
     dict_vars: Mapping[str, Mapping[str, ast.expr]]
     seq_vars: Mapping[str, tuple[ast.expr, ...]]
 
 
-def _collect_falsy_vars(pairs: Sequence[tuple[str, ast.expr]]) -> frozenset[str]:
+def _record_assign_mut_counts(
+    targets: Sequence[ast.expr],
+    counts: dict[str, int],
+    mut: set[str],
+) -> None:
+    for t in targets:
+        if isinstance(t, ast.Name):
+            counts[t.id] = counts.get(t.id, 0) + 1
+        else:
+            mut.update(sub.id for sub in ast.walk(t) if isinstance(sub, ast.Name))
+
+
+def _collect_mutated_names(nodes: Sequence[ast.AST]) -> set[str]:
+    counts: dict[str, int] = {}
+    mut: set[str] = set()
+    for n in nodes:
+        if isinstance(
+            n,
+            ast.AugAssign
+            | ast.Delete
+            | ast.For
+            | ast.AsyncFor
+            | ast.NamedExpr
+            | ast.With
+            | ast.AsyncWith,
+        ):
+            mut.update(
+                sub.id
+                for sub in ast.walk(n)
+                if isinstance(sub, ast.Name) and not isinstance(sub.ctx, ast.Load)
+            )
+            continue
+        if isinstance(n, ast.MatchAs | ast.ExceptHandler) and n.name:
+            mut.add(n.name)
+            continue
+        if isinstance(n, ast.Global | ast.Nonlocal):
+            mut.update(n.names)
+            continue
+        if isinstance(n, ast.Assign):
+            _record_assign_mut_counts(n.targets, counts, mut)
+            continue
+        if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.value is not None:
+            counts[n.target.id] = counts.get(n.target.id, 0) + 1
+    mut.update(k for k, c in counts.items() if c > 1)
+    return mut
+
+
+def _collect_falsy_vars(
+    pairs: Sequence[tuple[str, ast.expr]],
+    all_nodes: Sequence[ast.AST] = (),
+) -> frozenset[str]:
+    mutated = _collect_mutated_names(all_nodes)
     falsy_vars: set[str] = set()
-    non_falsy: set[str] = set()
     for lhs, rhs in pairs:
         if (
-            isinstance(rhs, ast.Constant)
+            lhs not in mutated
+            and isinstance(rhs, ast.Constant)
             and rhs.value in (False, 0, "", None)
             and rhs.value is not True
-            and lhs not in non_falsy
         ):
             falsy_vars.add(lhs)
-            continue
-        falsy_vars.discard(lhs)
-        non_falsy.add(lhs)
     return frozenset(falsy_vars)
 
 
@@ -217,42 +279,141 @@ def _collect_sql_vars(pairs: Sequence[tuple[str, ast.expr]]) -> frozenset[str]:
     return frozenset(sql_vars)
 
 
-def _collect_sql_and_falsy_vars(nodes: Sequence[ast.AST]) -> tuple[frozenset[str], frozenset[str]]:
+def _is_direct_env_shell_lookup(
+    expr: ast.expr,
+    sym_aliases: Mapping[str, str],
+    str_vars: Mapping[str, str],
+) -> bool:
+    if isinstance(expr, ast.Subscript):
+        base = resolve_aliased_dotted_name(expr.value, sym_aliases)
+        key = (eval_python_const_str(expr.slice, str_vars) or "").upper()
+        return base in {"os.environ", "environ"} and key in {"SHELL", "COMSPEC"}
+    if isinstance(expr, ast.Call) and expr.args:
+        callee = resolve_aliased_dotted_name(expr.func, sym_aliases)
+        key = (eval_python_const_str(expr.args[0], str_vars) or "").upper()
+        return callee in {"os.getenv", "getenv", "os.environ.get", "environ.get"} and key in {
+            "SHELL",
+            "COMSPEC",
+        }
+    return False
+
+
+def _is_py_env_shell_expr(
+    expr: ast.expr,
+    sym_aliases: Mapping[str, str],
+    str_vars: Mapping[str, str],
+    *,
+    remaining_depth: int = 6,
+) -> bool:
+    if remaining_depth <= 0:
+        return False
+    if _is_direct_env_shell_lookup(expr, sym_aliases, str_vars):
+        return True
+    if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
+        return any(
+            _is_py_env_shell_expr(v, sym_aliases, str_vars, remaining_depth=remaining_depth - 1)
+            for v in expr.values
+        )
+    if isinstance(expr, ast.IfExp):
+        return _is_py_env_shell_expr(
+            expr.body, sym_aliases, str_vars, remaining_depth=remaining_depth - 1
+        ) or _is_py_env_shell_expr(
+            expr.orelse, sym_aliases, str_vars, remaining_depth=remaining_depth - 1
+        )
+    return False
+
+
+def _collect_env_shell_vars(
+    pairs: Sequence[tuple[str, ast.expr]],
+    sym_aliases: Mapping[str, str],
+    str_vars: Mapping[str, str],
+) -> frozenset[str]:
+    sh_vars: set[str] = {
+        lhs for lhs, rhs in pairs if _is_py_env_shell_expr(rhs, sym_aliases, str_vars)
+    }
+    for _ in range(3):
+        for lhs, rhs in pairs:
+            if isinstance(rhs, ast.Name) and rhs.id in sh_vars:
+                sh_vars.add(lhs)
+    return frozenset(sh_vars)
+
+
+def _build_sec_001_context(unit: SourceUnit) -> _Sec001Context:
+    b = unit.bindings
     pairs = [
         (lhs, rhs)
-        for n in nodes
+        for n in unit.all_nodes
         if (rhs := (p := _extract_assign_pair(n))[1]) is not None and (lhs := p[0])
     ]
-    return _collect_sql_vars(pairs), _collect_falsy_vars(pairs)
+    return _Sec001Context(
+        sql_vars=_collect_sql_vars(pairs),
+        falsy_vars=_collect_falsy_vars(pairs, unit.all_nodes),
+        env_shell_vars=_collect_env_shell_vars(pairs, b.sym_aliases, b.str_vars),
+        sym_aliases=b.sym_aliases,
+        str_vars=b.str_vars,
+        dict_vars=b.dict_vars,
+        seq_vars=b.seq_vars,
+    )
 
 
-def _resolve_py_str_elt(node: ast.expr, str_vars: Mapping[str, str]) -> str | None:
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-    return str_vars.get(node.id) if isinstance(node, ast.Name) else None
+def _resolve_py_str_elt(node: ast.expr, ctx: _Sec001Context) -> str | None:
+    folded = eval_python_const_str(node, ctx.str_vars)
+    if folded is not None:
+        return folded
+    if isinstance(node, ast.Name) and node.id in ctx.env_shell_vars:
+        return "$shell"
+    if _is_py_env_shell_expr(node, ctx.sym_aliases, ctx.str_vars):
+        return "$shell"
+    return None
+
+
+def _expand_starred_seq(
+    elts: Sequence[ast.expr],
+    seq_vars: Mapping[str, tuple[ast.expr, ...]],
+    remaining_depth: int,
+) -> tuple[ast.expr, ...]:
+    out: list[ast.expr] = []
+    for elt in elts[:64]:
+        if not isinstance(elt, ast.Starred):
+            out.append(elt)
+            continue
+        sub = _resolve_py_seq_elts(elt.value, seq_vars, remaining_depth=remaining_depth - 1)
+        out.extend(sub if sub else (ast.Name(id="__dyn__", ctx=ast.Load()),))
+    return tuple(out[:64])
 
 
 def _resolve_py_seq_elts(
     expr: ast.expr | None,
     seq_vars: Mapping[str, tuple[ast.expr, ...]],
-) -> Sequence[ast.expr]:
+    *,
+    remaining_depth: int = 6,
+) -> tuple[ast.expr, ...]:
+    if expr is None or remaining_depth <= 0:
+        return ()
     if isinstance(expr, ast.List | ast.Tuple):
-        return expr.elts
+        return _expand_starred_seq(expr.elts, seq_vars, remaining_depth)
     if isinstance(expr, ast.Name):
         return seq_vars.get(expr.id, ())
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        left = _resolve_py_seq_elts(expr.left, seq_vars, remaining_depth=remaining_depth - 1)
+        right = _resolve_py_seq_elts(expr.right, seq_vars, remaining_depth=remaining_depth - 1)
+        return (*left, *right)[:64] if (left or right) else ()
     return ()
 
 
 def _is_exec_path_argv_shell(
     path_expr: ast.expr,
     argv_elts: Sequence[ast.expr],
-    str_vars: Mapping[str, str],
+    ctx: _Sec001Context,
 ) -> bool:
-    exec_tok = _resolve_py_str_elt(path_expr, str_vars)
-    argv_toks = [_resolve_py_str_elt(e, str_vars) for e in argv_elts]
-    if has_shell_exec_vector([exec_tok, *argv_toks]):
-        return True
-    return exec_tok is None and has_shell_exec_vector(argv_toks)
+    exec_tok = _resolve_py_str_elt(path_expr, ctx)
+    argv_toks = [_resolve_py_str_elt(e, ctx) for e in argv_elts]
+    replaced_arg0 = [exec_tok, *argv_toks[1:]] if argv_toks else [exec_tok]
+    return (
+        has_shell_exec_vector(replaced_arg0)
+        or has_shell_exec_vector([exec_tok, *argv_toks])
+        or has_shell_exec_vector(argv_toks)
+    )
 
 
 def _is_falsy_shell_expr(expr: ast.expr, falsy_vars: frozenset[str]) -> bool:
@@ -291,8 +452,8 @@ def _is_subprocess_shell_hazard(
     )
     argv_elts = _resolve_py_seq_elts(args_expr, ctx.seq_vars)
     if exec_expr is not None:
-        return _is_exec_path_argv_shell(exec_expr, argv_elts, ctx.str_vars)
-    return has_shell_exec_vector([_resolve_py_str_elt(e, ctx.str_vars) for e in argv_elts])
+        return _is_exec_path_argv_shell(exec_expr, argv_elts, ctx)
+    return has_shell_exec_vector([_resolve_py_str_elt(e, ctx) for e in argv_elts])
 
 
 def _is_os_or_async_shell_hazard(
@@ -300,26 +461,27 @@ def _is_os_or_async_shell_hazard(
     callee: str,
     ctx: _Sec001Context,
 ) -> bool:
-    if callee in _OS_EXECV_CALLS and len(call.args) >= 2:
+    pos_args = _expand_starred_seq(call.args, ctx.seq_vars, remaining_depth=4)
+    if callee in _OS_EXECV_CALLS and len(pos_args) >= 2:
         return _is_exec_path_argv_shell(
-            call.args[0], _resolve_py_seq_elts(call.args[1], ctx.seq_vars), ctx.str_vars
+            pos_args[0], _resolve_py_seq_elts(pos_args[1], ctx.seq_vars), ctx
         )
-    if callee in _OS_EXECL_CALLS and len(call.args) >= 2:
-        return _is_exec_path_argv_shell(call.args[0], call.args[1:], ctx.str_vars)
-    if callee in _OS_SPAWNV_CALLS and len(call.args) >= 3:
+    if callee in _OS_EXECL_CALLS and len(pos_args) >= 2:
+        return _is_exec_path_argv_shell(pos_args[0], pos_args[1:], ctx)
+    if callee in _OS_SPAWNV_CALLS and len(pos_args) >= 3:
         return _is_exec_path_argv_shell(
-            call.args[1], _resolve_py_seq_elts(call.args[2], ctx.seq_vars), ctx.str_vars
+            pos_args[1], _resolve_py_seq_elts(pos_args[2], ctx.seq_vars), ctx
         )
-    if callee in _OS_SPAWNL_CALLS and len(call.args) >= 3:
-        return _is_exec_path_argv_shell(call.args[1], call.args[2:], ctx.str_vars)
-    if callee == "asyncio.create_subprocess_exec" and call.args:
-        return has_shell_exec_vector([_resolve_py_str_elt(a, ctx.str_vars) for a in call.args])
+    if callee in _OS_SPAWNL_CALLS and len(pos_args) >= 3:
+        return _is_exec_path_argv_shell(pos_args[1], pos_args[2:], ctx)
+    if callee == "asyncio.create_subprocess_exec" and pos_args:
+        return has_shell_exec_vector([_resolve_py_str_elt(a, ctx) for a in pos_args])
     if (
         isinstance(call.func, ast.Attribute)
         and call.func.attr == "subprocess_exec"
-        and len(call.args) >= 2
+        and len(pos_args) >= 2
     ):
-        return has_shell_exec_vector([_resolve_py_str_elt(a, ctx.str_vars) for a in call.args[1:]])
+        return has_shell_exec_vector([_resolve_py_str_elt(a, ctx) for a in pos_args[1:]])
     return False
 
 
@@ -336,77 +498,150 @@ def _has_safe_yaml_loader(call: ast.Call, ctx: _Sec001Context) -> bool:
     )
 
 
+def _normalize_sec_001_callee(callee: str) -> str:
+    if not callee.startswith(_DYN_MOD_PREFIXES):
+        return callee
+    tail = callee.rsplit(".", maxsplit=1)[-1]
+    if tail in _DYN_MOD_EXEC_TAILS:
+        return f"__banned_dyn_mod__.{tail}"
+    if tail in _SUBPROCESS_EXEC_TAILS:
+        return f"subprocess.{tail}"
+    if f"os.{tail}" in _ALL_OS_PROC_CALLS:
+        return f"os.{tail}"
+    return callee
+
+
+def _is_banned_exec_callee(
+    callee: str,
+    eff_call: ast.Call,
+    cite_node: ast.Call,
+    ctx: _Sec001Context,
+    *,
+    is_test: bool,
+) -> bool:
+    if callee in _BANNED_EXEC_CALLS:
+        return True
+    if callee == "runpy.run_module":
+        return (
+            not is_test
+            or not eff_call.args
+            or (eval_python_const_str(eff_call.args[0], ctx.str_vars) is None)
+        )
+    if callee.startswith(("__dynamic_getattr__.", "__banned_dyn_mod__.")):
+        return True
+    return isinstance(cite_node.func, ast.Attribute) and cite_node.func.attr == "subprocess_shell"
+
+
 def _inspect_sec_001_call(
     unit: SourceUnit,
-    call: ast.Call,
+    cite_node: ast.Call,
+    eff_call: ast.Call,
+    raw_callee: str,
     ctx: _Sec001Context,
 ) -> RawDiscrepancy | None:
-    callee = unit.bindings.call_callees.get(id(call), "")
-    is_loop_shell = isinstance(call.func, ast.Attribute) and call.func.attr == "subprocess_shell"
-    if callee in _BANNED_EXEC_CALLS or is_loop_shell:
-        label = callee or ".subprocess_shell"
+    callee = _normalize_sec_001_callee(raw_callee)
+    if _is_banned_exec_callee(callee, eff_call, cite_node, ctx, is_test=unit.is_test_file):
+        label = raw_callee or ".subprocess_shell"
         return _node_hit(
             "JBC-SEC-001",
             unit,
-            call,
+            cite_node,
             f"Prohibited dynamic execution or deserialization sink '{label}()'.",
             "Use safe typed parsers (tomllib/Pydantic) or arg-list subprocesses.",
         )
-    if callee in {"yaml.load", "yaml.load_all"} and not _has_safe_yaml_loader(call, ctx):
+    if callee in {"yaml.load", "yaml.load_all"} and not _has_safe_yaml_loader(eff_call, ctx):
         return _node_hit(
             "JBC-SEC-001",
             unit,
-            call,
+            cite_node,
             f"{callee}() invoked without SafeLoader/CSafeLoader.",
             "Use yaml.safe_load() / yaml.safe_load_all() or pass Loader=yaml.SafeLoader.",
         )
     if (
         callee.startswith("subprocess.")
-        and _is_subprocess_shell_hazard(call, ctx, unit.is_test_file)
-    ) or (not unit.is_test_file and _is_os_or_async_shell_hazard(call, callee, ctx)):
-        label = callee or _dotted_expr(call.func)
+        and _is_subprocess_shell_hazard(eff_call, ctx, unit.is_test_file)
+    ) or (not unit.is_test_file and _is_os_or_async_shell_hazard(eff_call, callee, ctx)):
+        label = raw_callee or _dotted_expr(cite_node.func)
         return _node_hit(
             "JBC-SEC-001",
             unit,
-            call,
+            cite_node,
             f"'{label}()' invoked with shell=True or '-c' command-injection hazard.",
             "Pass an explicit non-shell argument sequence with shell=False.",
         )
+    sql_arg = (
+        eff_call.args[0]
+        if eff_call.args
+        else next(
+            (
+                v
+                for k, v in iter_effective_call_keywords(eff_call, ctx.dict_vars)
+                if k in {"sql", "query", "statement", "stmt"} and v is not None
+            ),
+            None,
+        )
+    )
     if (
-        isinstance(call.func, ast.Attribute)
-        and call.func.attr in _SQL_SINK_METHODS
-        and call.args
+        isinstance(cite_node.func, ast.Attribute)
+        and cite_node.func.attr in _SQL_SINK_METHODS
+        and sql_arg is not None
         and (
-            _is_dynamic_sql_query(call.args[0])
-            or (isinstance(call.args[0], ast.Name) and call.args[0].id in ctx.sql_vars)
+            _is_dynamic_sql_query(sql_arg)
+            or (isinstance(sql_arg, ast.Name) and sql_arg.id in ctx.sql_vars)
         )
     ):
         return _node_hit(
             "JBC-SEC-001",
             unit,
-            call,
-            f"SQL sink '.{call.func.attr}()' receives a dynamically interpolated query.",
+            cite_node,
+            f"SQL sink '.{cite_node.func.attr}()' receives a dynamically interpolated query.",
             "Use parameterized query placeholders and bound parameter tuples/dicts.",
         )
     return None
 
 
+def _uninvoked_partial_ids(unit: SourceUnit) -> set[int]:
+    b = unit.bindings
+    if not b.partial_calls:
+        return set()
+    invoked_ids = {id(c.func) for c in unit.calls if isinstance(c.func, ast.Call)}
+    invoked_vars = {
+        c.func.id
+        for c in unit.calls
+        if isinstance(c.func, ast.Name) and c.func.id in b.partial_vars
+    }
+    bound_invoked_specs = {id(b.partial_vars[v]) for v in invoked_vars}
+    return {
+        cid
+        for cid, spec in b.partial_calls.items()
+        if cid not in invoked_ids and id(spec) not in bound_invoked_specs
+    }
+
+
+def _synth_partial_call(node: ast.Call, spec: PartialSpec) -> ast.Call:
+    fn = node.args[0] if node.args else node.func
+    synth = ast.Call(func=fn, args=list(spec.args), keywords=list(spec.keywords))
+    return ast.copy_location(synth, node)
+
+
 @jezz_callable
 def check_sec_001(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
     """Inspect ``unit`` for JBC-SEC-001 (injection immunity & eval/deserialization ban)."""
-    sql_vars, falsy_vars = _collect_sql_and_falsy_vars(unit.all_nodes)
+    ctx = _build_sec_001_context(unit)
     b = unit.bindings
-    ctx = _Sec001Context(
-        sql_vars=sql_vars,
-        falsy_vars=falsy_vars,
-        sym_aliases=b.sym_aliases,
-        str_vars=b.str_vars,
-        dict_vars=b.dict_vars,
-        seq_vars=b.seq_vars,
-    )
+    uninvoked_partials = _uninvoked_partial_ids(unit)
     discrepancies: list[RawDiscrepancy] = []
     for node in unit.calls:
-        finding = _inspect_sec_001_call(unit, node, ctx)
+        if id(node) in uninvoked_partials:
+            pspec = b.partial_calls[id(node)]
+            p_hit = _inspect_sec_001_call(
+                unit, node, _synth_partial_call(node, pspec), pspec.target_callee, ctx
+            )
+            if p_hit is not None:
+                discrepancies.append(p_hit)
+                continue
+        eff_call = effective_call_view(node, b)
+        finding = _inspect_sec_001_call(unit, node, eff_call, b.call_callees.get(id(node), ""), ctx)
         if finding is not None:
             discrepancies.append(finding)
     return discrepancies
@@ -706,262 +941,4 @@ def check_sec_004(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
     for ctx in unit.callables:
         if not ctx.node.name.startswith("_"):
             discrepancies.extend(_check_public_bag_signatures(unit, ctx))
-    return discrepancies
-
-
-def _names_in_expr(expr: ast.expr) -> set[str]:
-    return {sub.id for sub in ast.walk(expr) if isinstance(sub, ast.Name)}
-
-
-def _is_sanitizer_call(expr: ast.expr) -> bool:
-    if not isinstance(expr, ast.Call):
-        return False
-    callee = _dotted_expr(expr.func)
-    return callee.endswith(("ContainedPath.from_parts", "HttpUrl", "AnyHttpUrl"))
-
-
-def _is_path_wrap_expr(expr: ast.expr) -> bool:
-    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
-        return True
-    if not isinstance(expr, ast.Call):
-        return False
-    callee = _dotted_expr(expr.func)
-    return callee in _UNANCHORED_PATH_CTORS or callee.endswith((".joinpath", ".resolve", "join"))
-
-
-def _seed_untrusted_param_names(ctx: CallableContext) -> set[str]:
-    args = [*ctx.node.args.posonlyargs, *ctx.node.args.args, *ctx.node.args.kwonlyargs]
-    tainted: set[str] = set()
-    for arg in args:
-        if arg.arg in {"self", "cls"}:
-            continue
-        ann_names = _names_in_expr(arg.annotation) if arg.annotation is not None else set()
-        if not (ann_names & _SAFE_ANCHOR_TYPES):
-            tainted.add(arg.arg)
-    return tainted
-
-
-def _has_resolved_path_attr(expr: ast.expr) -> bool:
-    return any(isinstance(s, ast.Attribute) and s.attr == "resolved_path" for s in ast.walk(expr))
-
-
-def _collect_callable_path_taint(ctx: CallableContext) -> tuple[frozenset[str], frozenset[str]]:
-    tainted_strs = _seed_untrusted_param_names(ctx)
-    uncontained_paths: set[str] = set()
-    assigns = [
-        (lhs, _names_in_expr(rhs), _is_path_wrap_expr(rhs))
-        for n in ctx.local_nodes
-        if (rhs := (p := _extract_assign_pair(n))[1]) is not None
-        and (lhs := p[0])
-        and not (_is_sanitizer_call(rhs) or _has_resolved_path_attr(rhs))
-    ]
-    for _ in range(4):
-        for lhs, refs, is_wrap in assigns:
-            if is_wrap and (refs & (tainted_strs | uncontained_paths)):
-                uncontained_paths.add(lhs)
-            elif refs & tainted_strs:
-                tainted_strs.add(lhs)
-    return frozenset(tainted_strs), frozenset(uncontained_paths)
-
-
-def _body_checks_containment(ctx: CallableContext) -> bool:
-    return any(
-        isinstance(n, ast.Call)
-        and isinstance(n.func, ast.Attribute)
-        and n.func.attr == "is_relative_to"
-        for n in ctx.local_nodes
-    )
-
-
-def _check_callable_path_method_sink(
-    unit: SourceUnit,
-    ctx: CallableContext,
-    call: ast.Call,
-    tainted_strs: frozenset[str],
-    uncontained_paths: frozenset[str],
-) -> RawDiscrepancy | None:
-    if not isinstance(call.func, ast.Attribute) or call.func.attr not in _PATH_METHOD_SINKS:
-        return None
-    recv = call.func.value
-    if isinstance(recv, ast.Attribute) and recv.attr == "resolved_path":
-        return None
-    is_tainted_recv = (isinstance(recv, ast.Name) and recv.id in uncontained_paths) or (
-        _is_path_wrap_expr(recv) and bool(_names_in_expr(recv) & (tainted_strs | uncontained_paths))
-    )
-    if not is_tainted_recv:
-        return None
-    return _node_hit(
-        "JBC-SEC-005",
-        unit,
-        call,
-        (
-            f"Filesystem sink '.{call.func.attr}()' invoked on uncontained Path derived from "
-            "untrusted parameter."
-        ),
-        "Confine relative path via ContainedPath.from_parts(root, rel) before I/O.",
-        symbol=ctx.qualname,
-    )
-
-
-def _check_callable_taint_aliases(unit: SourceUnit, ctx: CallableContext) -> list[RawDiscrepancy]:
-    if ctx.qualname == "ContainedPath.from_parts" or _body_checks_containment(ctx):
-        return []
-    tainted_strs, uncontained_paths = _collect_callable_path_taint(ctx)
-    if not tainted_strs and not uncontained_paths:
-        return []
-    out: list[RawDiscrepancy] = []
-    for node in ctx.local_nodes:
-        if not isinstance(node, ast.Call):
-            continue
-        method_hit = _check_callable_path_method_sink(
-            unit, ctx, node, tainted_strs, uncontained_paths
-        )
-        if method_hit is not None:
-            out.append(method_hit)
-    return out
-
-
-def _inspect_sec_005_raw_call(unit: SourceUnit, node: ast.Call) -> list[RawDiscrepancy]:
-    if not node.args:
-        return []
-    callee = _dotted_expr(node.func)
-    if callee not in _RAW_PATH_SINKS and callee not in _RAW_URL_SINKS:
-        return []
-    first_arg = node.args[0]
-    is_raw_expr = isinstance(first_arg, ast.Name | ast.Constant | ast.JoinedStr | ast.BinOp)
-    out: list[RawDiscrepancy] = []
-    if callee in _RAW_PATH_SINKS and (
-        is_raw_expr or (not _has_resolved_path_attr(first_arg) and bool(_names_in_expr(first_arg)))
-    ):
-        out.append(
-            _node_hit(
-                "JBC-SEC-005",
-                unit,
-                node,
-                f"Filesystem sink '{callee}()' invoked with uncontained raw path.",
-                "Anchor path via ContainedPath.from_parts() before sink access.",
-            )
-        )
-    if callee in _RAW_URL_SINKS and is_raw_expr:
-        out.append(
-            _node_hit(
-                "JBC-SEC-005",
-                unit,
-                node,
-                f"Network sink '{callee}()' invoked with unvalidated raw URL.",
-                "Validate scheme/host via HttpUrl/AnyHttpUrl before request.",
-            )
-        )
-    return out
-
-
-@jezz_callable
-def check_sec_005(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
-    """Inspect ``unit`` for JBC-SEC-005 (taint separation & canonicalized path/URL sinks)."""
-    if unit.is_test_file:
-        return []
-    discrepancies: list[RawDiscrepancy] = []
-    for node in unit.calls:
-        discrepancies.extend(_inspect_sec_005_raw_call(unit, node))
-    for ctx in unit.callables:
-        discrepancies.extend(_check_callable_taint_aliases(unit, ctx))
-    return discrepancies
-
-
-def _docstring_constant_ids(nodes: Sequence[ast.AST]) -> set[int]:
-    doc_ids: set[int] = set()
-    for node in nodes:
-        if (
-            isinstance(
-                node,
-                ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef,
-            )
-            and node.body
-        ):
-            first_stmt = node.body[0]
-            if (
-                isinstance(first_stmt, ast.Expr)
-                and isinstance(first_stmt.value, ast.Constant)
-                and isinstance(first_stmt.value.value, str)
-            ):
-                doc_ids.add(id(first_stmt.value))
-    return doc_ids
-
-
-def _extract_static_arg_prefix(expr: ast.expr) -> tuple[str | None, int | None]:
-    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
-        return expr.value, id(expr)
-    if isinstance(expr, ast.JoinedStr) and expr.values:
-        head = expr.values[0]
-        if isinstance(head, ast.Constant) and isinstance(head.value, str):
-            return head.value, id(head)
-    return None, None
-
-
-def _is_hardcoded_host_path_literal(val: str) -> bool:
-    return "\n" not in val and "://" not in val and _HARDCODED_FS_PATH_RE.search(val) is not None
-
-
-def _inspect_sec_006_call(
-    unit: SourceUnit,
-    call: ast.Call,
-) -> tuple[RawDiscrepancy | None, int | None]:
-    callee = _dotted_expr(call.func)
-    if not call.args or callee not in _UNANCHORED_PATH_CTORS:
-        return None, None
-    prefix, consumed_id = _extract_static_arg_prefix(call.args[0])
-    if prefix is None:
-        return None, None
-    if unit.is_test_file and not (
-        prefix.startswith(("/", "~")) or _HARDCODED_FS_PATH_RE.search(prefix) is not None
-    ):
-        return None, None
-    return (
-        _node_hit(
-            "JBC-SEC-006",
-            unit,
-            call,
-            (
-                f"Path constructor '{callee}()' invoked with hardcoded literal '{prefix[:64]}' "
-                "instead of a dynamic anchor."
-            ),
-            (
-                "Derive paths from Path(__file__).resolve(), importlib.resources, Path.home(), "
-                "Path.cwd(), tempfile, or ContainedPath.from_parts(anchor, rel)."
-            ),
-        ),
-        consumed_id,
-    )
-
-
-@jezz_callable
-def check_sec_006(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
-    """Inspect ``unit`` for JBC-SEC-006 (dynamic path anchoring & hardcoded path prohibition)."""
-    skip_ids = _docstring_constant_ids(unit.all_nodes)
-    discrepancies: list[RawDiscrepancy] = []
-    for call_node in unit.calls:
-        finding, consumed_id = _inspect_sec_006_call(unit, call_node)
-        if consumed_id is not None:
-            skip_ids.add(consumed_id)
-        if finding is not None:
-            discrepancies.append(finding)
-    for node in unit.all_nodes:
-        if (
-            isinstance(node, ast.Constant)
-            and id(node) not in skip_ids
-            and isinstance(node.value, str)
-            and _is_hardcoded_host_path_literal(node.value)
-        ):
-            discrepancies.append(
-                _node_hit(
-                    "JBC-SEC-006",
-                    unit,
-                    node,
-                    f"Hardcoded host/OS filesystem path literal '{node.value[:64]}'.",
-                    (
-                        "Calculate paths dynamically from Path(__file__).resolve(), "
-                        "importlib.resources, tmp_path/tempfile, or ContainedPath.from_parts()."
-                    ),
-                )
-            )
     return discrepancies

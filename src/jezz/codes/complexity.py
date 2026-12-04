@@ -1,8 +1,10 @@
 """Deterministic Sonar-style Cognitive Complexity and callable structural metrics."""
 
 import ast
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Annotated, Final
 
 import icontract
@@ -10,8 +12,10 @@ from pydantic import BaseModel, Field
 
 from jezz.guards import (
     STRICT_FROZEN_CONFIG,
+    BoundedText,
     BudgetExceededError,
     IdentifierStr,
+    InstanceGuard,
     LineNumber,
     NonNegativeInt,
     RecursionBudget,
@@ -303,3 +307,498 @@ def compute_callable_metrics(
         parameter_count=_count_params_fast(node, is_method=is_method),
         statement_count=_count_local_statements(node.body),
     )
+
+
+@dataclass(frozen=True)
+class ContainerBindingSnapshot:
+    """Immutable snapshot of statically folded string, dict, and sequence bindings."""
+
+    str_vars: Mapping[str, str]
+    dict_vars: Mapping[str, Mapping[str, ast.expr]]
+    seq_vars: Mapping[str, tuple[ast.expr, ...]]
+
+
+@dataclass
+class _ContainerAccum:
+    str_vars: dict[str, str]
+    dict_vars: dict[str, dict[str, ast.expr]]
+    seq_lists: dict[str, list[ast.expr]]
+    ambiguous: set[str]
+
+
+def _is_scalar_utf8(val: str) -> bool:
+    if val.isascii():
+        return True
+    try:
+        val.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def _eval_join_call(
+    call: ast.Call,
+    str_vars: Mapping[str, str],
+    remaining_depth: int,
+) -> str | None:
+    if (
+        not isinstance(call.func, ast.Attribute)
+        or call.func.attr != "join"
+        or call.keywords
+        or len(call.args) != 1
+        or not isinstance(call.args[0], ast.List | ast.Tuple)
+    ):
+        return None
+    sep = _eval_const_str_bounded(call.func.value, str_vars, remaining_depth=remaining_depth - 1)
+    if sep is None:
+        return None
+    parts: list[str] = []
+    for elt in call.args[0].elts[:64]:
+        item = _eval_const_str_bounded(elt, str_vars, remaining_depth=remaining_depth - 1)
+        if item is None:
+            return None
+        parts.append(item)
+    return sep.join(parts)[:4096]
+
+
+def _eval_fstring(
+    node: ast.JoinedStr,
+    str_vars: Mapping[str, str],
+    remaining_depth: int,
+) -> str | None:
+    parts: list[str] = []
+    for val in node.values:
+        if isinstance(val, ast.Constant) and isinstance(val.value, str):
+            parts.append(val.value)
+        elif isinstance(val, ast.FormattedValue) and val.format_spec is None and val.conversion < 0:
+            sub = _eval_const_str_bounded(val.value, str_vars, remaining_depth=remaining_depth - 1)
+            if sub is None:
+                return None
+            parts.append(sub)
+        else:
+            return None
+    return "".join(parts)[:4096]
+
+
+def _eval_str_add(
+    node: ast.BinOp,
+    str_vars: Mapping[str, str],
+    remaining_depth: int,
+) -> str | None:
+    if not isinstance(node.op, ast.Add):
+        return None
+    lhs = _eval_const_str_bounded(node.left, str_vars, remaining_depth=remaining_depth - 1)
+    rhs = _eval_const_str_bounded(node.right, str_vars, remaining_depth=remaining_depth - 1)
+    return (lhs + rhs)[:4096] if (lhs is not None and rhs is not None) else None
+
+
+def _eval_const_str_bounded(
+    expr: ast.expr | None,
+    str_vars: Mapping[str, str],
+    *,
+    remaining_depth: int,
+) -> str | None:
+    if expr is None or remaining_depth <= 0:
+        return None
+    if isinstance(expr, ast.Constant):
+        return (
+            expr.value[:4096]
+            if isinstance(expr.value, str) and _is_scalar_utf8(expr.value)
+            else None
+        )
+    if isinstance(expr, ast.Name):
+        return str_vars.get(expr.id)
+    if isinstance(expr, ast.BinOp):
+        return _eval_str_add(expr, str_vars, remaining_depth)
+    if isinstance(expr, ast.JoinedStr):
+        return _eval_fstring(expr, str_vars, remaining_depth)
+    return _eval_join_call(expr, str_vars, remaining_depth) if isinstance(expr, ast.Call) else None
+
+
+@jezz_callable
+def eval_python_const_str(
+    expr: Annotated[ast.expr | None, InstanceGuard((ast.expr, type(None)))],
+    str_vars: Annotated[Mapping[IdentifierStr, BoundedText], InstanceGuard(Mapping)] = (
+        MappingProxyType({})
+    ),
+) -> BoundedText | None:
+    """Fold constant string literals, bound ``str_vars``, ``+`` concat, f-strings, and ``join``."""
+    return _eval_const_str_bounded(expr, str_vars, remaining_depth=16)
+
+
+def _extract_dict_literal(
+    rhs: ast.Dict,
+    dict_vars: Mapping[str, Mapping[str, ast.expr]],
+) -> dict[str, ast.expr] | None:
+    out: dict[str, ast.expr] = {}
+    for k_node, v_node in zip(rhs.keys, rhs.values, strict=True):
+        if k_node is None:
+            if not (isinstance(v_node, ast.Name) and v_node.id in dict_vars):
+                return None
+            out.update(dict_vars[v_node.id])
+            continue
+        if not (
+            isinstance(k_node, ast.Constant)
+            and isinstance(k_node.value, str)
+            and _is_scalar_utf8(k_node.value)
+        ):
+            return None
+        out[k_node.value] = v_node
+    return out
+
+
+@jezz_callable
+def extract_dict_expr_entries(
+    rhs: Annotated[ast.expr, InstanceGuard(ast.expr)],
+    dict_vars: Annotated[
+        Mapping[IdentifierStr, Mapping[str, ast.expr]],
+        InstanceGuard(Mapping),
+    ] = MappingProxyType({}),
+) -> dict[str, ast.expr] | None:
+    """Extract string-keyed AST entries from ``{...}`` or ``dict(...)`` expressions."""
+    if isinstance(rhs, ast.Dict):
+        return _extract_dict_literal(rhs, dict_vars)
+    if (
+        isinstance(rhs, ast.Call)
+        and isinstance(rhs.func, ast.Name)
+        and rhs.func.id == "dict"
+        and not rhs.args
+    ):
+        if any(kw.arg is None or not _is_scalar_utf8(kw.arg) for kw in rhs.keywords):
+            return None
+        return {kw.arg: kw.value for kw in rhs.keywords if kw.arg is not None}
+    return None
+
+
+def _resolve_dict_source(
+    expr: ast.expr,
+    dict_vars: Mapping[str, Mapping[str, ast.expr]],
+) -> dict[str, ast.expr] | None:
+    if isinstance(expr, ast.Name) and expr.id in dict_vars:
+        return dict(dict_vars[expr.id])
+    return extract_dict_expr_entries(expr, dict_vars)
+
+
+def _extract_list_or_tuple_elts(
+    rhs: ast.List | ast.Tuple,
+    seq_lists: Mapping[str, Sequence[ast.expr]],
+) -> list[ast.expr]:
+    out: list[ast.expr] = []
+    for elt in rhs.elts[:64]:
+        if isinstance(elt, ast.Starred):
+            if isinstance(elt.value, ast.Name) and elt.value.id in seq_lists:
+                out.extend(seq_lists[elt.value.id][:64])
+            else:
+                out.append(ast.Name(id="__dyn__", ctx=ast.Load()))
+        else:
+            out.append(elt)
+    return out[:64]
+
+
+def _extract_seq_ctor_call(
+    call: ast.Call,
+    seq_lists: Mapping[str, Sequence[ast.expr]],
+    remaining_depth: int,
+) -> list[ast.expr] | None:
+    if not (
+        isinstance(call.func, ast.Name) and call.func.id in {"list", "tuple"} and not call.keywords
+    ):
+        return None
+    if not call.args:
+        return []
+    if len(call.args) == 1:
+        return _extract_seq_expr_elts(call.args[0], seq_lists, remaining_depth=remaining_depth - 1)
+    return None
+
+
+def _extract_seq_expr_elts(
+    rhs: ast.expr,
+    seq_lists: Mapping[str, Sequence[ast.expr]],
+    *,
+    remaining_depth: int = 8,
+) -> list[ast.expr] | None:
+    if remaining_depth <= 0:
+        return None
+    if isinstance(rhs, ast.List | ast.Tuple):
+        return _extract_list_or_tuple_elts(rhs, seq_lists)
+    if isinstance(rhs, ast.Name):
+        return list(seq_lists[rhs.id][:64]) if rhs.id in seq_lists else None
+    if isinstance(rhs, ast.Call):
+        return _extract_seq_ctor_call(rhs, seq_lists, remaining_depth)
+    if isinstance(rhs, ast.BinOp) and isinstance(rhs.op, ast.Add):
+        left = _extract_seq_expr_elts(rhs.left, seq_lists, remaining_depth=remaining_depth - 1)
+        right = _extract_seq_expr_elts(rhs.right, seq_lists, remaining_depth=remaining_depth - 1)
+        return [*left, *right][:64] if (left is not None and right is not None) else None
+    return None
+
+
+def _invalidate_binding(lhs: str, acc: _ContainerAccum) -> None:
+    acc.str_vars.pop(lhs, None)
+    acc.dict_vars.pop(lhs, None)
+    acc.seq_lists.pop(lhs, None)
+    acc.ambiguous.add(lhs)
+
+
+def _store_or_invalidate_str(lhs: str, val: str, acc: _ContainerAccum) -> None:
+    if not _is_scalar_utf8(val) or (lhs in acc.str_vars and acc.str_vars[lhs] != val):
+        _invalidate_binding(lhs, acc)
+        return
+    acc.str_vars[lhs] = val[:4096]
+
+
+def _extract_assign_rebinds(node: ast.AST) -> list[tuple[str, ast.expr]]:
+    if isinstance(node, ast.Assign) and len(node.targets) == 1:
+        tgt = node.targets[0]
+        if isinstance(tgt, ast.Name):
+            return [(tgt.id, node.value)]
+        if (
+            isinstance(tgt, ast.Tuple)
+            and isinstance(node.value, ast.Tuple)
+            and len(tgt.elts) == len(node.value.elts)
+        ):
+            return [
+                (lhs.id, rhs)
+                for lhs, rhs in zip(tgt.elts, node.value.elts, strict=True)
+                if isinstance(lhs, ast.Name)
+            ]
+    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value:
+        return [(node.target.id, node.value)]
+    return []
+
+
+def _record_container_init(lhs: str, rhs: ast.expr, acc: _ContainerAccum) -> None:
+    if lhs in acc.ambiguous or not (1 <= len(lhs) <= 256):
+        return
+    folded = _eval_const_str_bounded(rhs, acc.str_vars, remaining_depth=16)
+    if folded is not None:
+        _store_or_invalidate_str(lhs, folded, acc)
+        return
+    seq_elts = _extract_seq_expr_elts(rhs, acc.seq_lists)
+    if seq_elts is not None:
+        if lhs in acc.seq_lists:
+            _invalidate_binding(lhs, acc)
+            return
+        acc.seq_lists[lhs] = seq_elts
+        return
+    d_entries = extract_dict_expr_entries(rhs, acc.dict_vars)
+    if d_entries is not None:
+        if lhs in acc.dict_vars:
+            _invalidate_binding(lhs, acc)
+            return
+        acc.dict_vars[lhs] = d_entries
+        return
+    if lhs in acc.str_vars or lhs in acc.dict_vars or lhs in acc.seq_lists:
+        _invalidate_binding(lhs, acc)
+
+
+def _extract_subscript_write(node: ast.AST) -> tuple[ast.expr | None, ast.expr | None]:
+    if isinstance(node, ast.Assign) and len(node.targets) == 1:
+        return node.targets[0], node.value
+    if isinstance(node, ast.AnnAssign):
+        return node.target, node.value
+    if isinstance(node, ast.AugAssign):
+        return node.target, None
+    if isinstance(node, ast.Delete) and len(node.targets) == 1:
+        return node.targets[0], None
+    return None, None
+
+
+def _apply_subscript_mutation(node: ast.AST, acc: _ContainerAccum) -> None:
+    tgt, rhs = _extract_subscript_write(node)
+    if not (isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name)):
+        return
+    name = tgt.value.id
+    key = (
+        _eval_const_str_bounded(tgt.slice, acc.str_vars, remaining_depth=8)
+        if rhs is not None
+        else None
+    )
+    if name in acc.dict_vars and key is not None and rhs is not None:
+        cur = acc.dict_vars[name]
+        if key in cur and ast.dump(cur[key]) != ast.dump(rhs):
+            _invalidate_binding(name, acc)
+        else:
+            cur[key] = rhs
+        return
+    _invalidate_binding(name, acc)
+
+
+def _apply_aug_mutation(node: ast.AugAssign, acc: _ContainerAccum) -> None:
+    if not isinstance(node.target, ast.Name):
+        return
+    name = node.target.id
+    if isinstance(node.op, ast.Add) and name in acc.seq_lists:
+        elts = _extract_seq_expr_elts(node.value, acc.seq_lists)
+        extra = elts if elts is not None else [ast.Name(id="__dyn__", ctx=ast.Load())]
+        acc.seq_lists[name] = [*acc.seq_lists[name], *extra][:64]
+        return
+    if isinstance(node.op, ast.BitOr) and name in acc.dict_vars:
+        sub_d = _resolve_dict_source(node.value, acc.dict_vars)
+        if sub_d is not None:
+            acc.dict_vars[name].update(sub_d)
+            return
+    _invalidate_binding(name, acc)
+
+
+def _apply_seq_method(name: str, attr: str, call: ast.Call, acc: _ContainerAccum) -> None:
+    if attr == "append" and len(call.args) == 1 and not call.keywords:
+        acc.seq_lists[name] = [*acc.seq_lists[name], call.args[0]][:64]
+        return
+    if attr == "extend" and len(call.args) == 1 and not call.keywords:
+        elts = _extract_seq_expr_elts(call.args[0], acc.seq_lists)
+        extra = elts if elts is not None else [ast.Name(id="__dyn__", ctx=ast.Load())]
+        acc.seq_lists[name] = [*acc.seq_lists[name], *extra][:64]
+        return
+    if attr == "insert" and len(call.args) == 2 and not call.keywords:
+        acc.seq_lists[name] = [*acc.seq_lists[name], call.args[1]][:64]
+        return
+    if attr in {"clear", "pop", "remove", "reverse", "sort"}:
+        _invalidate_binding(name, acc)
+
+
+def _apply_dict_method(name: str, attr: str, call: ast.Call, acc: _ContainerAccum) -> None:
+    can_merge = (
+        attr == "update" and len(call.args) <= 1 and all(kw.arg is not None for kw in call.keywords)
+    )
+    merged = (
+        (_resolve_dict_source(call.args[0], acc.dict_vars) if call.args else {})
+        if can_merge
+        else None
+    )
+    if merged is not None:
+        acc.dict_vars[name].update(merged)
+        acc.dict_vars[name].update({kw.arg: kw.value for kw in call.keywords if kw.arg is not None})
+        return
+    if attr in {"update", "setdefault", "pop", "popitem", "clear"}:
+        _invalidate_binding(name, acc)
+
+
+def _apply_call_mutation(call: ast.Call, acc: _ContainerAccum) -> None:
+    if not (isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)):
+        return
+    name = call.func.value.id
+    if name in acc.seq_lists:
+        _apply_seq_method(name, call.func.attr, call, acc)
+    elif name in acc.dict_vars:
+        _apply_dict_method(name, call.func.attr, call, acc)
+
+
+def _collect_str_pass(nodes: Sequence[ast.AST], acc: _ContainerAccum) -> None:
+    pairs = [p for n in nodes for p in _extract_assign_rebinds(n)]
+    for _ in range(3):
+        for lhs, rhs in pairs:
+            if lhs in acc.ambiguous or not (1 <= len(lhs) <= 256):
+                continue
+            val = _eval_const_str_bounded(rhs, acc.str_vars, remaining_depth=16)
+            if val is not None:
+                _store_or_invalidate_str(lhs, val, acc)
+            elif lhs in acc.str_vars and not isinstance(rhs, ast.Name):
+                _invalidate_binding(lhs, acc)
+
+
+def _step_container_rebind(lhs: str, src_name: str, acc: _ContainerAccum) -> None:
+    if lhs in acc.ambiguous or not (1 <= len(lhs) <= 256):
+        return
+    if src_name in acc.str_vars and lhs not in acc.str_vars:
+        acc.str_vars[lhs] = acc.str_vars[src_name]
+        return
+    if src_name in acc.dict_vars and lhs not in acc.dict_vars:
+        acc.dict_vars[lhs] = dict(acc.dict_vars[src_name])
+        return
+    if src_name in acc.seq_lists and lhs not in acc.seq_lists:
+        acc.seq_lists[lhs] = list(acc.seq_lists[src_name])
+
+
+@jezz_callable
+def collect_python_container_bindings(
+    nodes: Annotated[Sequence[ast.AST], Field(max_length=2_000_000)],
+) -> ContainerBindingSnapshot:
+    """Fold constant string, mutated dict, and mutated sequence bindings across ``nodes``."""
+    acc = _ContainerAccum(str_vars={}, dict_vars={}, seq_lists={}, ambiguous=set())
+    _collect_str_pass(nodes, acc)
+    rebinds: list[tuple[str, str]] = []
+    for node in nodes:
+        for lhs, rhs in _extract_assign_rebinds(node):
+            if isinstance(rhs, ast.Name):
+                rebinds.append((lhs, rhs.id))
+            else:
+                _record_container_init(lhs, rhs, acc)
+        _apply_subscript_mutation(node, acc)
+        if isinstance(node, ast.AugAssign):
+            _apply_aug_mutation(node, acc)
+        if isinstance(node, ast.Call):
+            _apply_call_mutation(node, acc)
+    for _ in range(3):
+        for lhs, src_name in rebinds:
+            _step_container_rebind(lhs, src_name, acc)
+    return ContainerBindingSnapshot(
+        str_vars=MappingProxyType(acc.str_vars),
+        dict_vars=MappingProxyType({k: MappingProxyType(v) for k, v in acc.dict_vars.items()}),
+        seq_vars=MappingProxyType({k: tuple(v) for k, v in acc.seq_lists.items()}),
+    )
+
+
+TRACKED_BARE_BUILTINS: Final[frozenset[str]] = frozenset(
+    {
+        "__builtins__",
+        "__import__",
+        "breakpoint",
+        "eval",
+        "exec",
+        "getattr",
+        "globals",
+        "open",
+        "print",
+        "vars",
+    }
+)
+TRACKED_MODULE_ROOTS: Final[frozenset[str]] = frozenset(
+    {
+        "_pickle",
+        "asyncio",
+        "builtins",
+        "code",
+        "contextlib",
+        "functools",
+        "httpx",
+        "icontract",
+        "importlib",
+        "io",
+        "json",
+        "marshal",
+        "operator",
+        "os",
+        "pickle",
+        "pty",
+        "pydantic",
+        "re",
+        "requests",
+        "runpy",
+        "shelve",
+        "shutil",
+        "socket",
+        "subprocess",
+        "sys",
+        "tempfile",
+        "tenacity",
+        "urllib",
+        "yaml",
+    }
+)
+DANGEROUS_DYNAMIC_ATTR_MODULES: Final[frozenset[str]] = frozenset(
+    {
+        "os",
+        "subprocess",
+        "builtins",
+        "__builtins__",
+        "pickle",
+        "_pickle",
+        "marshal",
+        "runpy",
+        "shelve",
+        "pty",
+        "code",
+        "yaml",
+        "asyncio",
+    }
+)

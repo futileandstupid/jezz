@@ -484,8 +484,12 @@ ARTICLES_I_TO_III_CODES: Final[tuple[BuildingCode, ...]] = (
             "untrusted data boundaries."
         ),
         pass_criteria=(
-            "Zero calls to banned dynamic execution/deserialization primitives, zero shell=True "
-            "invocations, and zero interpolated/concatenated SQL execute queries."
+            "Zero statically resolvable calls (across direct/aliased/re-exported bindings, "
+            "wrapper/interpreter/$SHELL argv vectors, mutated **kwargs, functools.partial, "
+            "getattr/import_module/sys.modules, and workspace call_flow) to banned dynamic "
+            "execution/deserialization primitives, shell subprocesses, or unparameterized SQL "
+            "queries (opaque runtime higher-order callable indirection is outside static AST "
+            "scope)."
         ),
         severity=CodeSeverity.LIFE_SAFETY,
         variance_permitted=False,
