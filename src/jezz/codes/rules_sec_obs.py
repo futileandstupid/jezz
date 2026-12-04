@@ -24,6 +24,7 @@ from jezz.codes.ast_utils import (
 )
 from jezz.codes.complexity import (
     ContainerBindingSnapshot,
+    collect_local_shadowed_names,
     collect_python_call_assigns,
     collect_python_container_bindings,
     collect_python_mutated_names,
@@ -35,25 +36,15 @@ from jezz.codes.complexity import (
     subst_python_seq_elt,
 )
 from jezz.codes.dep_graph import (
-    collect_sql_vars as _collect_sql_vars,
-)
-from jezz.codes.dep_graph import (
-    extract_assign_pair as _extract_assign_pair,
-)
-from jezz.codes.dep_graph import (
-    is_dynamic_sql_query as _is_dynamic_sql_query,
-)
-from jezz.codes.dep_graph import (
+    bind_helper_call_params,
+    collect_sql_vars,
+    extract_assign_pair,
+    is_dynamic_sql_query,
     is_untyped_object_bag,
     model_is_strictly_closed,
 )
-from jezz.codes.dep_graph import (
-    unshadowed_top_nodes as _unshadowed_top_nodes,
-)
 from jezz.codes.polyglot_cst import (
-    CREDENTIAL_LITERAL_RE as _CREDENTIAL_LITERAL_RE,
-)
-from jezz.codes.polyglot_cst import (
+    CREDENTIAL_LITERAL_RE,
     extract_env_kv_prefix,
     has_shell_exec_vector,
     is_sensitive_identifier,
@@ -87,8 +78,13 @@ def _words(spec: str) -> frozenset[str]:
 _BANNED_EXEC_CALLS: Final[frozenset[str]] = _words(
     "eval exec compile code.InteractiveInterpreter code.InteractiveConsole code.interact "
     "code.compile_command codeop.compile_command codeop.Compile codeop.CommandCompiler "
-    "timeit.timeit timeit.repeat timeit.Timer pdb.run pdb.runeval pdb.runcall bdb.Bdb.run "
-    "bdb.Bdb.runeval bdb.Bdb.runcall doctest.script_from_examples doctest.testsource "
+    "timeit.timeit timeit.repeat timeit.Timer pdb.run pdb.runeval pdb.runcall bdb.run "
+    "bdb.runeval bdb.runcall bdb.Bdb.run bdb.Bdb.runeval bdb.Bdb.runcall cProfile.run "
+    "cProfile.runctx profile.run profile.runctx doctest.script_from_examples "
+    "doctest.testsource doctest.run_docstring_examples doctest.testmod doctest.testfile "
+    "importlib.machinery.SourceFileLoader importlib.machinery.ExtensionFileLoader "
+    "importlib.machinery.SourcelessFileLoader SourceFileLoader ExtensionFileLoader "
+    "SourcelessFileLoader imp.load_source imp.load_compiled imp.load_dynamic "
     "pickle.load pickle.loads pickle.Unpickler _pickle.load _pickle.loads _pickle.Unpickler "
     "dill.load dill.loads dill.Unpickler cloudpickle.load cloudpickle.loads jsonpickle.decode "
     "marshal.load marshal.loads shelve.open yaml.unsafe_load yaml.unsafe_load_all "
@@ -172,6 +168,7 @@ class _UnitSecState:
     unit: SourceUnit
     top_ctx: _Sec001Context
     call_ctx_map: Mapping[int, _Sec001Context]
+    fn_ctx_map: Mapping[int, _Sec001Context] = MappingProxyType({})
 
 
 def _collect_falsy_vars(
@@ -268,10 +265,10 @@ def _make_scope_ctx(
     pairs = [
         (lhs, rhs)
         for n in scope_nodes
-        if (rhs := (p := _extract_assign_pair(n))[1]) is not None and (lhs := p[0])
+        if (rhs := (p := extract_assign_pair(n))[1]) is not None and (lhs := p[0])
     ]
     return _Sec001Context(
-        sql_vars=_collect_sql_vars(pairs),
+        sql_vars=collect_sql_vars(pairs),
         falsy_vars=_collect_falsy_vars(pairs, scope_nodes),
         env_shell_vars=_collect_env_shell_vars(pairs, sym_aliases, snap.str_vars),
         sym_aliases=sym_aliases,
@@ -287,19 +284,34 @@ def _make_scope_ctx(
 def _build_unit_sec_state(unit: SourceUnit) -> _UnitSecState:
     top_nodes = iter_python_scope_nodes(unit.tree)
     top_snap = collect_python_container_bindings(top_nodes)
-    top_aliases = build_python_symbol_aliases(top_nodes)
-    top_ctx = _make_scope_ctx(top_nodes, top_snap, top_aliases, None)
+    top_ctx = _make_scope_ctx(top_nodes, top_snap, unit.bindings.sym_aliases, None)
     call_map: dict[int, _Sec001Context] = {}
+    fn_map: dict[int, _Sec001Context] = {}
+    snap_by_q: dict[str, ContainerBindingSnapshot] = {}
+    alias_by_q: dict[str, Mapping[str, str]] = {}
     for cctx in unit.callables:
+        pq = cctx.qualname.rsplit(".", 1)[0] if "." in cctx.qualname else ""
         fn_nodes = iter_python_scope_nodes(cctx.node)
-        fn_snap = merge_scoped_container_bindings(top_snap, cctx.node, fn_nodes)
-        merged_nodes = [*_unshadowed_top_nodes(top_nodes, fn_nodes), *fn_nodes]
-        fn_aliases = {**unit.bindings.sym_aliases, **build_python_symbol_aliases(merged_nodes)}
+        shadowed = collect_local_shadowed_names(cctx.node, fn_nodes)
+        fn_snap = merge_scoped_container_bindings(snap_by_q.get(pq, top_snap), cctx.node, fn_nodes)
+        base_al = {
+            k: v
+            for k, v in alias_by_q.get(pq, unit.bindings.sym_aliases).items()
+            if k not in shadowed
+        }
+        fn_aliases = build_python_symbol_aliases(fn_nodes, base_al)
+        snap_by_q[cctx.qualname], alias_by_q[cctx.qualname] = fn_snap, fn_aliases
         fn_ctx = _make_scope_ctx(fn_nodes, fn_snap, fn_aliases, cctx)
+        fn_map[id(cctx.node)] = fn_ctx
         for sub in fn_nodes:
             if isinstance(sub, ast.Call):
                 call_map[id(sub)] = fn_ctx
-    return _UnitSecState(unit=unit, top_ctx=top_ctx, call_ctx_map=MappingProxyType(call_map))
+    return _UnitSecState(
+        unit=unit,
+        top_ctx=top_ctx,
+        call_ctx_map=MappingProxyType(call_map),
+        fn_ctx_map=MappingProxyType(fn_map),
+    )
 
 
 def _resolve_py_str_elt(node: ast.expr, ctx: _Sec001Context) -> str | None:
@@ -359,6 +371,39 @@ def _find_local_callable(call: ast.Call, unit: SourceUnit) -> CallableContext | 
     return None
 
 
+def _freeze_seq_in_ctx(seq: Sequence[ast.expr], ctx: _Sec001Context) -> tuple[ast.expr, ...]:
+    return tuple(
+        ast.Constant(value=s) if (s := _resolve_py_str_elt(e, ctx)) is not None else _DYN_ELT
+        for e in seq
+    )
+
+
+def _freeze_arg_expr(
+    expr: ast.expr, ctx: _Sec001Context, ust: _UnitSecState, *, remaining_depth: int
+) -> ast.expr:
+    if remaining_depth <= 0:
+        return _DYN_ELT
+    if (s := _resolve_py_str_elt(expr, ctx)) is not None:
+        return ast.Constant(value=s)
+    if isinstance(expr, ast.List | ast.Tuple) or (
+        isinstance(expr, ast.Name) and expr.id in ctx.seq_vars
+    ):
+        cands = _resolve_py_seq_cands(expr, ctx, ust, remaining_depth=remaining_depth - 1)
+        if len(cands) == 1:
+            return ast.Tuple(elts=list(_freeze_seq_in_ctx(cands[0], ctx)), ctx=ast.Load())
+    return _DYN_ELT
+
+
+def _select_ret_elt(ret: ast.expr, tuple_idx: int | None) -> ast.expr:
+    if tuple_idx is None:
+        return ret
+    return (
+        ret.elts[tuple_idx]
+        if isinstance(ret, ast.Tuple) and tuple_idx < len(ret.elts)
+        else _DYN_ELT
+    )
+
+
 def _resolve_helper_return_cands(
     call: ast.Call,
     tuple_idx: int | None,
@@ -372,34 +417,27 @@ def _resolve_helper_return_cands(
         return ((_DYN_ELT,),)
     fn_nodes = iter_python_scope_nodes(target.node)
     returns = [n.value for n in fn_nodes if isinstance(n, ast.Return) and n.value is not None]
-    if not returns:
-        return ((_DYN_ELT,),)
     params = non_self_param_names(target.node, is_method=target.enclosing_class is not None)
-    arg_map = {params[i]: call.args[i] for i in range(min(len(params), len(call.args)))}
-    callee_ctx = next(
-        (
-            ust.call_ctx_map[id(n)]
-            for n in fn_nodes
-            if isinstance(n, ast.Call) and id(n) in ust.call_ctx_map
-        ),
-        caller_ctx,
-    )
+    bound_res = bind_helper_call_params(target.node, params, call)
+    if not returns or bound_res is None:
+        return ((_DYN_ELT,),)
+    callee_ctx = ust.fn_ctx_map.get(id(target.node), ust.top_ctx)
+    arg_map = {p: _DYN_ELT for p in bound_res[1]} | {
+        p: _freeze_arg_expr(
+            ex, caller_ctx if in_c else callee_ctx, ust, remaining_depth=remaining_depth - 1
+        )
+        for p, (ex, in_c) in bound_res[0].items()
+    }
     out: list[tuple[ast.expr, ...]] = []
     for ret in returns[:8]:
-        elt = (
-            ret
-            if tuple_idx is None
-            else (
-                ret.elts[tuple_idx]
-                if isinstance(ret, ast.Tuple) and tuple_idx < len(ret.elts)
-                else _DYN_ELT
-            )
+        cands = _resolve_py_seq_cands(
+            _select_ret_elt(ret, tuple_idx),
+            callee_ctx,
+            ust,
+            remaining_depth=remaining_depth - 1,
+            param_subst=arg_map,
         )
-        out.extend(
-            _resolve_py_seq_cands(
-                elt, callee_ctx, ust, remaining_depth=remaining_depth - 1, param_subst=arg_map
-            )
-        )
+        out.extend(_freeze_seq_in_ctx(seq, callee_ctx) for seq in cands)
     return tuple(out[:16]) if out else ((_DYN_ELT,),)
 
 
@@ -651,7 +689,11 @@ def _is_banned_exec_callee(
         )
     if callee.startswith(("__dynamic_getattr__.", "__banned_dyn_mod__.")):
         return True
-    return isinstance(cite_node.func, ast.Attribute) and cite_node.func.attr == "subprocess_shell"
+    if not isinstance(cite_node.func, ast.Attribute):
+        return False
+    return cite_node.func.attr == "subprocess_shell" or (
+        cite_node.func.attr == "load_module" and not isinstance(cite_node.func.value, ast.Call)
+    )
 
 
 def _inspect_sec_001_call(
@@ -664,33 +706,21 @@ def _inspect_sec_001_call(
     unit = ust.unit
     callee = _normalize_sec_001_callee(raw_callee)
     if _is_banned_exec_callee(callee, eff_call, cite_node, ctx, is_test=unit.is_test_file):
-        label = raw_callee or ".subprocess_shell"
-        return _node_hit(
-            "JBC-SEC-001",
-            unit,
-            cite_node,
-            f"Prohibited dynamic execution or deserialization sink '{label}()'.",
-            "Use safe typed parsers (tomllib/Pydantic) or arg-list subprocesses.",
-        )
+        lbl = raw_callee or ".subprocess_shell"
+        msg = f"Prohibited dynamic execution or deserialization sink '{lbl}()'."
+        rem = "Use safe typed parsers (tomllib/Pydantic) or arg-list subprocesses."
+        return _node_hit("JBC-SEC-001", unit, cite_node, msg, rem)
     if callee in {"yaml.load", "yaml.load_all"} and not _has_safe_yaml_loader(eff_call, ctx):
-        return _node_hit(
-            "JBC-SEC-001",
-            unit,
-            cite_node,
-            f"{callee}() invoked without SafeLoader/CSafeLoader.",
-            "Use yaml.safe_load() / yaml.safe_load_all() or pass Loader=yaml.SafeLoader.",
-        )
+        msg = f"{callee}() invoked without SafeLoader/CSafeLoader."
+        rem = "Use yaml.safe_load() / yaml.safe_load_all() or pass Loader=yaml.SafeLoader."
+        return _node_hit("JBC-SEC-001", unit, cite_node, msg, rem)
     if (callee in _SUBPROCESS_CALLS and _is_subprocess_shell_hazard(eff_call, ctx, ust)) or (
         not unit.is_test_file and _is_os_or_async_shell_hazard(eff_call, callee, ctx, ust)
     ):
-        label = raw_callee or _dotted_expr(cite_node.func)
-        return _node_hit(
-            "JBC-SEC-001",
-            unit,
-            cite_node,
-            f"'{label}()' invoked with shell=True or unresolved/unsafe executable argv.",
-            "Pass a statically resolved non-shell executable and safe argument vector.",
-        )
+        lbl = raw_callee or _dotted_expr(cite_node.func)
+        msg = f"'{lbl}()' invoked with shell=True or unresolved/unsafe executable argv."
+        rem = "Pass a statically resolved non-shell executable and safe argument vector."
+        return _node_hit("JBC-SEC-001", unit, cite_node, msg, rem)
     sql_arg = (
         eff_call.args[0]
         if eff_call.args
@@ -708,17 +738,13 @@ def _inspect_sec_001_call(
         and cite_node.func.attr in _SQL_SINK_METHODS
         and sql_arg is not None
         and (
-            _is_dynamic_sql_query(sql_arg)
+            is_dynamic_sql_query(sql_arg)
             or (isinstance(sql_arg, ast.Name) and sql_arg.id in ctx.sql_vars)
         )
     ):
-        return _node_hit(
-            "JBC-SEC-001",
-            unit,
-            cite_node,
-            f"SQL sink '.{cite_node.func.attr}()' receives a dynamically interpolated query.",
-            "Use parameterized query placeholders and bound parameter tuples/dicts.",
-        )
+        msg = f"SQL sink '.{cite_node.func.attr}()' receives a dynamically interpolated query."
+        rem = "Use parameterized query placeholders and bound parameter tuples/dicts."
+        return _node_hit("JBC-SEC-001", unit, cite_node, msg, rem)
     return None
 
 
@@ -727,30 +753,29 @@ def _uninvoked_partial_ids(unit: SourceUnit) -> set[int]:
     if not b.partial_calls:
         return set()
     invoked_ids = {id(c.func) for c in unit.calls if isinstance(c.func, ast.Call)}
-    invoked_vars = {
-        c.func.id
+    bound_specs = {
+        id(b.partial_vars[c.func.id])
         for c in unit.calls
         if isinstance(c.func, ast.Name) and c.func.id in b.partial_vars
     }
-    bound_invoked_specs = {id(b.partial_vars[v]) for v in invoked_vars}
     return {
         cid
         for cid, spec in b.partial_calls.items()
-        if cid not in invoked_ids and id(spec) not in bound_invoked_specs
+        if cid not in invoked_ids and id(spec) not in bound_specs
     }
 
 
 def _synth_partial_call(node: ast.Call, spec: PartialSpec) -> ast.Call:
     fn = node.args[0] if node.args else node.func
-    synth = ast.Call(func=fn, args=list(spec.args), keywords=list(spec.keywords))
-    return ast.copy_location(synth, node)
+    return ast.copy_location(
+        ast.Call(func=fn, args=list(spec.args), keywords=list(spec.keywords)), node
+    )
 
 
 @jezz_callable
 def check_sec_001(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
     """Inspect ``unit`` for JBC-SEC-001 (injection immunity & eval/deserialization ban)."""
-    ust = _build_unit_sec_state(unit)
-    b = unit.bindings
+    ust, b = _build_unit_sec_state(unit), unit.bindings
     uninvoked_partials = _uninvoked_partial_ids(unit)
     discrepancies: list[RawDiscrepancy] = []
     for node in unit.calls:
@@ -766,9 +791,11 @@ def check_sec_001(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
             if p_hit is not None:
                 discrepancies.append(p_hit)
                 continue
-        eff_call = effective_call_view(node, b)
-        finding = _inspect_sec_001_call(ust, node, eff_call, raw_callee, ctx)
-        if finding is not None:
+        if (
+            finding := _inspect_sec_001_call(
+                ust, node, effective_call_view(node, b), raw_callee, ctx
+            )
+        ) is not None:
             discrepancies.append(finding)
     return discrepancies
 
@@ -783,22 +810,12 @@ def _expr_references_sensitive_var(expr: ast.expr) -> str | None:
 
 
 def _extract_assigned_str(node: ast.AST) -> tuple[str, str]:
-    if (
-        isinstance(node, ast.Assign)
-        and len(node.targets) == 1
-        and isinstance(node.targets[0], ast.Name)
-        and isinstance(node.value, ast.Constant)
-        and isinstance(node.value.value, str)
-    ):
-        return node.targets[0].id, node.value.value
-    if (
-        isinstance(node, ast.AnnAssign)
-        and isinstance(node.target, ast.Name)
-        and isinstance(node.value, ast.Constant)
-        and isinstance(node.value.value, str)
-    ):
-        return node.target.id, node.value.value
-    return "", ""
+    lhs, rhs = extract_assign_pair(node)
+    return (
+        (lhs, rhs.value)
+        if (lhs and isinstance(rhs, ast.Constant) and isinstance(rhs.value, str))
+        else ("", "")
+    )
 
 
 def _check_hardcoded_credentials(unit: SourceUnit) -> list[RawDiscrepancy]:
@@ -810,7 +827,7 @@ def _check_hardcoded_credentials(unit: SourceUnit) -> list[RawDiscrepancy]:
         if (
             isinstance(node, ast.Constant)
             and isinstance(node.value, str)
-            and _CREDENTIAL_LITERAL_RE.search(node.value)
+            and CREDENTIAL_LITERAL_RE.search(node.value)
         ):
             out.append(
                 _node_hit(

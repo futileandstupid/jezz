@@ -376,46 +376,79 @@ def _bind_unique_cls_key(
         by_key[key] = target
 
 
-def _apply_unit_cls_alias_stmt(
-    unit: SourceUnit,
-    stmt: ast.stmt,
+def _extract_import_cls_specs(
+    unit: SourceUnit, stmt: ast.ImportFrom
+) -> list[tuple[str, tuple[str, ...]]]:
+    out: list[tuple[str, tuple[str, ...]]] = []
+    for it in stmt.names:
+        if it.name != "*":
+            nm = it.asname or it.name
+            res = unit.bindings.sym_aliases.get(nm, "")
+            out.append((nm, (res,) if res else ()))
+    return out
+
+
+def _extract_stmt_cls_alias_specs(
+    unit: SourceUnit, stmt: ast.stmt
+) -> list[tuple[str, tuple[str, ...]]]:
+    if isinstance(stmt, ast.ImportFrom):
+        return _extract_import_cls_specs(unit, stmt)
+    if isinstance(stmt, ast.Assign):
+        lhs_names, val = [t.id for t in stmt.targets if isinstance(t, ast.Name)], stmt.value
+    elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+        lhs_names, val = [stmt.target.id], stmt.value
+    else:
+        return []
+    if not lhs_names or val is None:
+        return []
+    cands: tuple[str, ...] = ()
+    if isinstance(val, ast.Name | ast.Attribute):
+        r_res = resolve_aliased_dotted_name(val, unit.bindings.sym_aliases)
+        r_raw = dotted_expr_name(val)
+        cands = (f"{unit.file_path}::{r_raw}", r_res, f"{unit.module_name}.{r_raw}")
+    return [(nm, cands) for nm in lhs_names]
+
+
+def _record_cls_alias_entry(
+    lk: str,
+    cands: tuple[str, ...],
     by_key: dict[str, _ClsRecord],
     seen_keys: set[str],
+    ambig: set[str],
+    entries: list[tuple[str, tuple[str, ...]]],
 ) -> None:
-    lhs_names: list[str] = []
-    val: ast.expr | None = None
-    if isinstance(stmt, ast.Assign):
-        lhs_names = [t.id for t in stmt.targets if isinstance(t, ast.Name)]
-        val = stmt.value
-    elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value:
-        lhs_names = [stmt.target.id]
-        val = stmt.value
-    if not lhs_names or val is None:
-        return
-    target: _ClsRecord | None = None
-    if isinstance(val, ast.Name | ast.Attribute):
-        rhs_res = resolve_aliased_dotted_name(val, unit.bindings.sym_aliases)
-        rhs_raw = dotted_expr_name(val)
-        target = (
-            by_key.get(f"{unit.file_path}::{rhs_raw}")
-            or by_key.get(rhs_res)
-            or by_key.get(f"{unit.module_name}.{rhs_raw}")
-        )
-    for nm in lhs_names:
-        _bind_unique_cls_key(by_key, seen_keys, f"{unit.file_path}::{nm}", target)
-        if unit.module_name:
-            _bind_unique_cls_key(by_key, seen_keys, f"{unit.module_name}.{nm}", target)
+    if lk in seen_keys:
+        by_key.pop(lk, None)
+        ambig.add(lk)
+    else:
+        seen_keys.add(lk)
+        entries.append((lk, cands))
+
+
+def _collect_cls_alias_entries(
+    py_units: Sequence[SourceUnit], by_key: dict[str, _ClsRecord], seen_keys: set[str]
+) -> tuple[list[tuple[str, tuple[str, ...]]], set[str]]:
+    entries: list[tuple[str, tuple[str, ...]]] = []
+    ambig: set[str] = set()
+    for unit in py_units:
+        for stmt in unit.tree.body:
+            for nm, cands in _extract_stmt_cls_alias_specs(unit, stmt):
+                fk = f"{unit.file_path}::{nm}"
+                _record_cls_alias_entry(fk, cands, by_key, seen_keys, ambig, entries)
+                if unit.module_name:
+                    mk = f"{unit.module_name}.{nm}"
+                    _record_cls_alias_entry(mk, cands, by_key, seen_keys, ambig, entries)
+    return entries, ambig
 
 
 def _register_module_cls_aliases(
-    py_units: Sequence[SourceUnit],
-    by_key: dict[str, _ClsRecord],
-    seen_keys: set[str],
+    py_units: Sequence[SourceUnit], by_key: dict[str, _ClsRecord], seen_keys: set[str]
 ) -> None:
-    for unit in py_units:
-        if not unit.is_test_file:
-            for stmt in unit.tree.body:
-                _apply_unit_cls_alias_stmt(unit, stmt, by_key, seen_keys)
+    entries, ambig = _collect_cls_alias_entries(py_units, by_key, seen_keys)
+    for _ in range(3):
+        for lk, cands in entries:
+            if lk not in ambig and (tgt := next((by_key[c] for c in cands if c in by_key), None)):
+                by_key[lk] = tgt
 
 
 def _index_unit_classes(
@@ -429,8 +462,7 @@ def _index_unit_classes(
     top_set = {id(s) for s in unit.tree.body if isinstance(s, ast.ClassDef)}
     for idx, cls_n in enumerate(unit.classes):
         is_top = id(cls_n) in top_set
-        suffix = cls_n.name if is_top else f"__nested_{idx}_{cls_n.name}"
-        key = f"{unit.file_path}::{suffix}"
+        key = f"{unit.file_path}::{cls_n.name if is_top else f'__nested_{idx}_{cls_n.name}'}"
         methods = {
             c.node.name: c
             for c in unit.callables
@@ -441,22 +473,20 @@ def _index_unit_classes(
         _bind_unique_cls_key(by_key, seen_keys, key, rec)
         if is_top and unit.module_name:
             _bind_unique_cls_key(by_key, seen_keys, f"{unit.module_name}.{cls_n.name}", rec)
-        elif not is_top:
+        if not is_top:
             nested_ids.add(id(cls_n))
 
 
 def _build_py_workspace_registry(py_units: Sequence[SourceUnit]) -> _PyWorkspaceRegistry:
-    mod_ctxs = {u.file_path: build_py_module_smt_context(u) for u in py_units if not u.is_test_file}
+    non_test = [u for u in py_units if not u.is_test_file]
+    mod_ctxs = {u.file_path: build_py_module_smt_context(u) for u in non_test}
     by_key: dict[str, _ClsRecord] = {}
     seen_keys: set[str] = set()
     all_recs: list[_ClsRecord] = []
     nested_ids: set[int] = set()
-    for unit in py_units:
-        if not unit.is_test_file:
-            _index_unit_classes(
-                unit, mod_ctxs[unit.file_path], by_key, seen_keys, all_recs, nested_ids
-            )
-    _register_module_cls_aliases(py_units, by_key, seen_keys)
+    for unit in non_test:
+        _index_unit_classes(unit, mod_ctxs[unit.file_path], by_key, seen_keys, all_recs, nested_ids)
+    _register_module_cls_aliases(non_test, by_key, seen_keys)
     by_cls_id = {
         id(rec.cls_node): (
             _ResolvedHierarchy(h.lineage, h.is_dbc, True)
@@ -530,9 +560,13 @@ def _has_lineage_or_ext_mutator(
         return True
     related_cls = {r.cls_node for r in hier.lineage}
     for sub_h in reg.by_cls_id.values():
-        if any(a.cls_node is rec.cls_node for a in sub_h.lineage):
+        if sub_h.has_unresolved_base or any(a.cls_node is rec.cls_node for a in sub_h.lineage):
             related_cls.update(r.cls_node for r in sub_h.lineage)
-    return any(class_has_self_mutator(c, allowed_fields) for c in related_cls)
+    return any(
+        bool(ext.cls_self_mutated_attrs.get(id(c), frozenset()) & allowed_fields)
+        or class_has_self_mutator(c, allowed_fields)
+        for c in related_cls
+    )
 
 
 def _extract_invariant_cls_ob(
@@ -544,49 +578,27 @@ def _extract_invariant_cls_ob(
     init_owner = next((r for r in reversed(hier.lineage) if "__init__" in r.methods), None)
     init_ctx = init_owner.methods["__init__"] if init_owner is not None else None
     assigns = extract_init_self_assigns(init_ctx.node) if init_ctx is not None else None
-    if (
-        init_owner is None
-        or init_ctx is None
-        or assigns is None
-        or init_ctx.node.args.vararg
-        or init_ctx.node.args.kwarg
+    if not (init_owner and init_ctx and assigns is not None) or (
+        init_ctx.node.args.vararg or init_ctx.node.args.kwarg
     ):
-        return _opaque_py_cls_ob(
-            rec.unit, rec.cls_node, "Class invariant requires decidable __init__."
-        )
+        return _opaque_py_cls_ob(rec.unit, rec.cls_node, "Class invariant needs decidable __init__")
     params = collect_py_callable_params(init_ctx, init_owner.mod_ctx)
     if params.unmodeled:
-        return _opaque_py_cls_ob(
-            rec.unit, rec.cls_node, f"Constructor arg '{params.unmodeled}' unmodeled."
-        )
+        msg = f"Constructor arg '{params.unmodeled}' unmodeled."
+        return _opaque_py_cls_ob(rec.unit, rec.cls_node, msg)
+    c_map, s_al = init_owner.mod_ctx.constants, init_owner.unit.bindings.sym_aliases
     fields: dict[str, SmtExpr] = {}
     for attr, rhs in assigns:
-        low = lower_py_expr_with_fields(
-            rhs,
-            params.var_sorts,
-            {},
-            init_owner.mod_ctx.constants,
-            init_owner.unit.bindings.sym_aliases,
-        )
+        low = lower_py_expr_with_fields(rhs, params.var_sorts, {}, c_map, s_al)
         if low is None:
-            return _opaque_py_cls_ob(
-                rec.unit, rec.cls_node, f"Constructor field 'self.{attr}' opaque."
-            )
+            return _opaque_py_cls_ob(rec.unit, rec.cls_node, f"Field 'self.{attr}' opaque.")
         fields[attr] = low
     posts, inv_opaque = _lower_py_cls_invariants(owned_specs, fields, {})
     if not posts:
-        return _opaque_py_cls_ob(
-            rec.unit, rec.cls_node, "Class invariant predicate outside SMT fragment."
-        )
+        return _opaque_py_cls_ob(rec.unit, rec.cls_node, "Invariant outside SMT fragment.")
     g_pres = extract_leading_raise_preconditions(
         init_ctx.node.body,
-        lambda n: lower_py_expr_with_fields(
-            n,
-            params.var_sorts,
-            {},
-            init_owner.mod_ctx.constants,
-            init_owner.unit.bindings.sym_aliases,
-        ),
+        lambda n: lower_py_expr_with_fields(n, params.var_sorts, {}, c_map, s_al),
     )
     allowed_fields = frozenset(fields)
     opaque = inv_opaque or _has_lineage_or_ext_mutator(rec, hier, allowed_fields, reg)
@@ -658,16 +670,12 @@ def _collect_single_method_specs(
             op_post = True
             continue
         is_req = kind == "require"
+        s_al = owner_unit.bindings.sym_aliases
         expr = (
             lower_py_contract_lambda(
-                lam.body,
-                frame,
-                owner_mod_ctx,
-                owner_unit.bindings.sym_aliases,
-                helpers,
-                is_post=not is_req,
+                lam.body, frame, owner_mod_ctx, s_al, helpers, is_post=not is_req
             )
-            if lam is not None
+            if lam
             else None
         )
         if is_req:

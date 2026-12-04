@@ -20,10 +20,15 @@ from jezz.codes.ast_utils import (
     is_protocol_class,
     is_pydantic_model_class,
     iter_local_scope_nodes,
+    resolve_aliased_dotted_name,
 )
 from jezz.codes.complexity import (
+    ContainerBindingSnapshot,
+    collect_python_container_bindings,
     compute_callable_metrics,
     eval_python_const_str,
+    iter_python_scope_nodes,
+    merge_scoped_container_bindings,
     strip_leading_docstring,
 )
 from jezz.guards import (
@@ -425,7 +430,12 @@ def extract_init_self_assigns(
 ) -> tuple[tuple[IdentifierStr, ast.expr], ...] | None:
     """Extract straight-line ``self.<attr> = <rhs>`` assignments after leading raise guards."""
     pos_args = [*fn_node.args.posonlyargs, *fn_node.args.args]
-    if not pos_args or pos_args[0].arg != "self" or _has_reflective_mut_call(fn_node):
+    if (
+        not pos_args
+        or pos_args[0].arg != "self"
+        or _has_reflective_mut_call(fn_node)
+        or any(isinstance(sub, ast.NamedExpr) for sub in ast.walk(fn_node))
+    ):
         return None
     recv_id = pos_args[0].arg
     pairs: list[tuple[str, ast.expr]] = []
@@ -702,6 +712,7 @@ def _record_unit_attr_writes(
     unit: SourceUnit,
     unscoped: set[str],
     cls_mut: dict[int, set[str]],
+    cls_method_mut: dict[tuple[int, str], set[str]],
 ) -> None:
     node_to_cctx = {
         id(n): cctx
@@ -721,55 +732,228 @@ def _record_unit_attr_writes(
             and n.value.id == "self"
             and cctx.enclosing_class is not None
         ):
+            cls_method_mut.setdefault((id(cctx.enclosing_class), cctx.node.name), set()).add(n.attr)
             if cctx.node.name != "__init__":
                 cls_mut.setdefault(id(cctx.enclosing_class), set()).add(n.attr)
             continue
         unscoped.add(n.attr)
 
 
-def _record_reflective_call(unit: SourceUnit, call: ast.Call, unscoped: set[str]) -> bool:
+def _reflective_name_arg_index(callee: str, tail: str, argc: int) -> int:
+    if callee in {"setattr", "builtins.setattr"}:
+        return 1 if argc == 3 else -1
+    if callee in {"delattr", "builtins.delattr"}:
+        return 1 if argc == 2 else -1
+    if tail == "__setattr__":
+        return 1 if argc == 3 else (0 if argc == 2 else -1)
+    return 1 if argc == 2 else (0 if argc == 1 else -1)
+
+
+def _check_getattr_dunder_call(
+    callee: str, tail: str, call: ast.Call, str_vars: Mapping[str, str], has_star: bool
+) -> bool | None:
+    if callee not in {"getattr", "builtins.getattr"} and tail not in {
+        "__getattribute__",
+        "__getattr__",
+    }:
+        return None
+    idx = 1 if (callee in {"getattr", "builtins.getattr"} or len(call.args) >= 2) else 0
+    if has_star or len(call.args) <= idx:
+        return True
+    g_str = eval_python_const_str(call.args[idx], str_vars)
+    return g_str is None or g_str in {"__dict__", "__class__", "__setattr__", "__delattr__"}
+
+
+def _record_reflective_call(
+    unit: SourceUnit,
+    call: ast.Call,
+    str_vars: Mapping[str, str],
+    unscoped: set[str],
+    handled_fn_ids: set[int],
+) -> bool:
     callee = unit.bindings.call_callees.get(id(call), "") or dotted_expr_name(call.func)
     tail = callee.rsplit(".", maxsplit=1)[-1]
     if callee in {"vars", "builtins.vars"}:
+        handled_fn_ids.add(id(call.func))
         return True
+    has_star = bool(call.keywords) or any(isinstance(a, ast.Starred) for a in call.args)
+    if (ga_hit := _check_getattr_dunder_call(callee, tail, call, str_vars, has_star)) is not None:
+        return ga_hit
     if callee not in {
         "setattr",
         "builtins.setattr",
         "delattr",
         "builtins.delattr",
-    } and tail not in {"__setattr__", "__delattr__"}:
+    } and tail not in {
+        "__setattr__",
+        "__delattr__",
+    }:
         return False
-    has_star = any(isinstance(a, ast.Starred) for a in call.args[:2]) or any(
-        kw.arg is None for kw in call.keywords
-    )
-    attr_str = (
-        eval_python_const_str(call.args[1], unit.bindings.str_vars)
-        if (len(call.args) >= 2 and not has_star)
-        else None
-    )
+    handled_fn_ids.add(id(call.func))
+    n_idx = -1 if has_star else _reflective_name_arg_index(callee, tail, len(call.args))
+    attr_str = eval_python_const_str(call.args[n_idx], str_vars) if n_idx >= 0 else None
     if attr_str is None:
         return True
     unscoped.add(attr_str)
     return False
 
 
-def _has_unescaped_reflective_refs(unit: SourceUnit) -> bool:
-    call_fn_ids = {id(c.func) for c in unit.calls}
+def _has_unescaped_reflective_refs(unit: SourceUnit, handled_fn_ids: AbstractSet[int]) -> bool:
+    refl_attrs = {
+        "__dict__",
+        "__class__",
+        "__setattr__",
+        "__delattr__",
+        "setattr",
+        "delattr",
+        "vars",
+    }
     for n in unit.all_nodes:
         if (
             isinstance(n, ast.Attribute)
-            and n.attr in {"__dict__", "__class__", "__setattr__", "__delattr__"}
-            and (n.attr in {"__dict__", "__class__"} or id(n) not in call_fn_ids)
+            and n.attr in refl_attrs
+            and (n.attr in {"__dict__", "__class__"} or id(n) not in handled_fn_ids)
         ):
             return True
         if (
             isinstance(n, ast.Name)
             and isinstance(n.ctx, ast.Load)
             and n.id in {"setattr", "delattr", "vars"}
-            and id(n) not in call_fn_ids
+            and id(n) not in handled_fn_ids
         ):
             return True
     return False
+
+
+def _build_call_str_vars(unit: SourceUnit) -> Mapping[int, Mapping[str, str]]:
+    top_snap = collect_python_container_bindings(iter_python_scope_nodes(unit.tree))
+    snap_by_q: dict[str, ContainerBindingSnapshot] = {}
+    out: dict[int, Mapping[str, str]] = {}
+    for cctx in unit.callables:
+        pq = cctx.qualname.rsplit(".", 1)[0] if "." in cctx.qualname else ""
+        fn_nodes = iter_python_scope_nodes(cctx.node)
+        fn_snap = merge_scoped_container_bindings(snap_by_q.get(pq, top_snap), cctx.node, fn_nodes)
+        snap_by_q[cctx.qualname] = fn_snap
+        for sub in fn_nodes:
+            if isinstance(sub, ast.Call):
+                out[id(sub)] = fn_snap.str_vars
+    return out
+
+
+def _node_non_runtime_exprs(node: ast.AST) -> Sequence[ast.expr | None]:
+    if isinstance(node, ast.ClassDef):
+        return [*node.bases, *node.decorator_list, *(kw.value for kw in node.keywords)]
+    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+        fn_a = node.args
+        all_a = [*fn_a.posonlyargs, *fn_a.args, *fn_a.kwonlyargs]
+        return [
+            *(a.annotation for a in all_a),
+            fn_a.vararg.annotation if fn_a.vararg else None,
+            fn_a.kwarg.annotation if fn_a.kwarg else None,
+            node.returns,
+            *node.decorator_list,
+        ]
+    return [node.annotation] if isinstance(node, ast.AnnAssign) else ()
+
+
+def _collect_non_runtime_cls_ref_ids(unit: SourceUnit) -> set[int]:
+    skip: set[int] = {id(c.func) for c in unit.calls}
+    for c in unit.calls:
+        if dotted_expr_name(c.func) in {"isinstance", "issubclass"} and len(c.args) >= 2:
+            skip.update(id(s) for s in ast.walk(c.args[1]))
+    for node in unit.all_nodes:
+        for ex in _node_non_runtime_exprs(node):
+            if ex is not None:
+                skip.update(id(s) for s in ast.walk(ex))
+    return skip
+
+
+def _index_cls_body_escapes(
+    py_units: Sequence[SourceUnit],
+    cls_method_mut: Mapping[tuple[int, str], set[str]],
+    unscoped: set[str],
+) -> dict[str, list[ast.ClassDef]]:
+    cls_by_name: dict[str, list[ast.ClassDef]] = {}
+    for u in py_units:
+        for cls in u.classes:
+            cls_by_name.setdefault(cls.name, []).append(cls)
+            if u.module_name:
+                cls_by_name.setdefault(f"{u.module_name}.{cls.name}", []).append(cls)
+            m_names = {
+                s.name for s in cls.body if isinstance(s, ast.FunctionDef | ast.AsyncFunctionDef)
+            }
+            body_nodes = [
+                sub
+                for st in cls.body
+                if not isinstance(st, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)
+                for sub in ast.walk(st)
+            ]
+            for sub in body_nodes:
+                if (
+                    isinstance(sub, ast.Name)
+                    and isinstance(sub.ctx, ast.Load)
+                    and sub.id in m_names
+                ):
+                    unscoped.update(cls_method_mut.get((id(cls), sub.id), ()))
+    return cls_by_name
+
+
+def _scan_attr_cls_escape(
+    n: ast.Attribute,
+    u: SourceUnit,
+    cls_by_name: Mapping[str, Sequence[ast.ClassDef]],
+    cls_method_mut: Mapping[tuple[int, str], set[str]],
+    method_muts: Mapping[str, set[str]],
+    unscoped: set[str],
+) -> None:
+    if isinstance(n.value, ast.Call) and dotted_expr_name(n.value.func) in {
+        "type",
+        "builtins.type",
+    }:
+        unscoped.update(method_muts.get(n.attr, ()))
+    raw = dotted_expr_name(n.value)
+    r_key = resolve_aliased_dotted_name(n.value, u.bindings.sym_aliases) or raw
+    for cls in [*cls_by_name.get(r_key, ()), *cls_by_name.get(raw, ())]:
+        unscoped.update(cls_method_mut.get((id(cls), n.attr), ()))
+
+
+def _scan_unit_unbound_cls_escapes(
+    u: SourceUnit,
+    cls_by_name: Mapping[str, Sequence[ast.ClassDef]],
+    cls_method_mut: Mapping[tuple[int, str], set[str]],
+    method_muts: Mapping[str, set[str]],
+    cls_all: Mapping[int, set[str]],
+    unscoped: set[str],
+) -> None:
+    skip_ids = _collect_non_runtime_cls_ref_ids(u)
+    attr_val_ids: set[int] = set()
+    for n in u.all_nodes:
+        if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load):
+            attr_val_ids.add(id(n.value))
+            _scan_attr_cls_escape(n, u, cls_by_name, cls_method_mut, method_muts, unscoped)
+    blocked = skip_ids | attr_val_ids
+    for n in u.all_nodes:
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and id(n) not in blocked:
+            r_key = u.bindings.sym_aliases.get(n.id, n.id)
+            for cls in [*cls_by_name.get(r_key, ()), *cls_by_name.get(n.id, ())]:
+                unscoped.update(cls_all.get(id(cls), ()))
+
+
+def _collect_unbound_cls_muts(
+    py_units: Sequence[SourceUnit],
+    cls_method_mut: Mapping[tuple[int, str], set[str]],
+    unscoped: set[str],
+) -> None:
+    method_muts: dict[str, set[str]] = {}
+    cls_all: dict[int, set[str]] = {}
+    for (cid, m_nm), attrs in cls_method_mut.items():
+        method_muts.setdefault(m_nm, set()).update(attrs)
+        cls_all.setdefault(cid, set()).update(attrs)
+    cls_by_name = _index_cls_body_escapes(py_units, cls_method_mut, unscoped)
+    for u in py_units:
+        _scan_unit_unbound_cls_escapes(
+            u, cls_by_name, cls_method_mut, method_muts, cls_all, unscoped
+        )
 
 
 @jezz_callable
@@ -779,14 +963,18 @@ def collect_external_attr_mutations(
     """Scan non-test ``units`` for external attribute writes and reflective field mutations."""
     unscoped: set[str] = set()
     cls_mut: dict[int, set[str]] = {}
+    cls_method_mut: dict[tuple[int, str], set[str]] = {}
     wildcard = False
-    for unit in units:
-        if unit.is_test_file:
-            continue
-        _record_unit_attr_writes(unit, unscoped, cls_mut)
+    non_test = [u for u in units if not u.is_test_file]
+    for unit in non_test:
+        _record_unit_attr_writes(unit, unscoped, cls_mut, cls_method_mut)
+        call_sv = _build_call_str_vars(unit)
+        handled_fns: set[int] = set()
         for call in unit.calls:
-            wildcard = _record_reflective_call(unit, call, unscoped) or wildcard
-        wildcard = wildcard or _has_unescaped_reflective_refs(unit)
+            sv = call_sv.get(id(call), unit.bindings.str_vars)
+            wildcard = _record_reflective_call(unit, call, sv, unscoped, handled_fns) or wildcard
+        wildcard = wildcard or _has_unescaped_reflective_refs(unit, handled_fns)
+    _collect_unbound_cls_muts(non_test, cls_method_mut, unscoped)
     return ExternalAttrMutations(
         unscoped_attrs=frozenset(unscoped),
         cls_self_mutated_attrs=MappingProxyType({k: frozenset(v) for k, v in cls_mut.items()}),

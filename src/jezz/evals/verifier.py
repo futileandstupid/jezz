@@ -495,7 +495,9 @@ class UvWorkspaceVerifier:
             else ()
         )
         self_rc = (
-            self._run_cmd(resolved_ws, ("node", "--test", *test_files))[0] if test_files else 1
+            self._run_cmd(resolved_ws, ("node", "--test", "--", *test_files))[0]
+            if test_files
+            else 1
         )
         oracle_dir = ContainedPath.from_parts(resolved_ws, "_heldout_oracle")
         oracle_file = _write_ws_file(
@@ -503,7 +505,7 @@ class UvWorkspaceVerifier:
         )
         try:
             oracle_rc, oracle_out = self._run_cmd(
-                resolved_ws, ("node", "--test", oracle_file.relative_posix), seed=task.seed
+                resolved_ws, ("node", "--test", "--", oracle_file.relative_posix), seed=task.seed
             )
         finally:
             if oracle_dir.resolved_path.exists():

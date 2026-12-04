@@ -280,7 +280,9 @@ def _run_ts_dynamic_suite(
         tool_name="node-test",
         fallback_checks=len(active_tests),
     )
-    return _run_subprocess_gate(pkg_root, ("node", "--test", *active_tests), spec, timeout_sec)
+    return _run_subprocess_gate(
+        pkg_root, ("node", "--test", "--", *active_tests), spec, timeout_sec
+    )
 
 
 def _run_ts_package_gates(

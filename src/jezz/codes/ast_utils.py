@@ -12,23 +12,20 @@ from typing import Annotated, Final
 from pydantic import BaseModel, BeforeValidator, Field
 
 from jezz.codes.complexity import (
-    DANGEROUS_DYNAMIC_ATTR_MODULES as _DANGEROUS_DYNAMIC_ATTR_MODULES,
-)
-from jezz.codes.complexity import (
-    TRACKED_BARE_BUILTINS as _TRACKED_BARE_BUILTINS,
-)
-from jezz.codes.complexity import (
-    TRACKED_MODULE_ROOTS as _TRACKED_MODULE_ROOTS,
-)
-from jezz.codes.complexity import (
+    DANGEROUS_DYNAMIC_ATTR_MODULES,
+    TRACKED_BARE_BUILTINS,
+    TRACKED_MODULE_ROOTS,
+    ContainerBindingSnapshot,
+    collect_local_shadowed_names,
     collect_python_container_bindings,
     eval_python_const_str,
     extract_dict_expr_entries,
+    iter_python_scope_nodes,
+    merge_scoped_container_bindings,
 )
 from jezz.guards import (
     STRICT_FROZEN_CONFIG,
     BoundedText,
-    BudgetExceededError,
     ColumnOffset,
     IdentifierStr,
     InstanceGuard,
@@ -199,9 +196,7 @@ def _resolve_alias_str(raw: str, aliases: Mapping[str, str]) -> str:
         return ""
     head, dot, tail = raw.partition(".")
     mapped = aliases.get(head)
-    if mapped is None:
-        return raw
-    return f"{mapped}.{tail}" if dot else mapped
+    return raw if mapped is None else (f"{mapped}.{tail}" if dot else mapped)
 
 
 def _extract_const_str_arg(
@@ -212,18 +207,19 @@ def _extract_const_str_arg(
 ) -> str | None:
     if len(call.args) > pos_index:
         return eval_python_const_str(call.args[pos_index], str_vars)
-    if kw_name is None:
-        return None
-    for kw in call.keywords:
-        if kw.arg == kw_name:
-            return eval_python_const_str(kw.value, str_vars)
-    return None
+    return next(
+        (
+            eval_python_const_str(kw.value, str_vars)
+            for kw in call.keywords
+            if kw_name and kw.arg == kw_name
+        ),
+        None,
+    )
 
 
 def _has_relative_import_pkg(call: ast.Call) -> bool:
     if len(call.args) >= 2:
-        pkg = call.args[1]
-        return not (isinstance(pkg, ast.Constant) and pkg.value in (None, ""))
+        return not (isinstance(call.args[1], ast.Constant) and call.args[1].value in (None, ""))
     return any(
         kw.arg == "package"
         and not (isinstance(kw.value, ast.Constant) and kw.value.value in (None, ""))
@@ -245,7 +241,7 @@ def _resolve_dict_lookup_target(
         if base_mod in {"builtins", "__builtins__", "globals"}:
             return _strip_builtins_prefix(_resolve_alias_str(clean, aliases))
         return f"{base_mod}.{clean}" if base_mod else clean
-    if base_mod in _DANGEROUS_DYNAMIC_ATTR_MODULES:
+    if base_mod in DANGEROUS_DYNAMIC_ATTR_MODULES:
         return f"__dynamic_getattr__.{base_mod}"
     return ""
 
@@ -323,11 +319,11 @@ def _resolve_dynamic_call_expr(
     *,
     remaining_depth: int,
 ) -> str:
-    fn_canon = _resolve_expr_canonical(
-        call.func, aliases, str_vars, remaining_depth=remaining_depth - 1
-    )
-    ns_hit = _resolve_ns_dict_call(call, fn_canon, aliases, str_vars, remaining_depth)
-    if ns_hit is not None:
+    d_next = remaining_depth - 1
+    fn_canon = _resolve_expr_canonical(call.func, aliases, str_vars, remaining_depth=d_next)
+    if (
+        ns_hit := _resolve_ns_dict_call(call, fn_canon, aliases, str_vars, remaining_depth)
+    ) is not None:
         return ns_hit
     if fn_canon in {
         "importlib.import_module",
@@ -345,9 +341,7 @@ def _resolve_dynamic_call_expr(
         mod_name = _extract_const_str_arg(call, 0, None, str_vars)
         return mod_name.strip() if mod_name else "__dynamic_sys_module__"
     if fn_canon in {"functools.partial", "partial"} and call.args:
-        return _resolve_expr_canonical(
-            call.args[0], aliases, str_vars, remaining_depth=remaining_depth - 1
-        )
+        return _resolve_expr_canonical(call.args[0], aliases, str_vars, remaining_depth=d_next)
     return fn_canon
 
 
@@ -471,7 +465,7 @@ def _is_trackable_resolved_symbol(resolved: str) -> bool:
     if not _is_utf8_scalar_str(resolved):
         return False
     head = resolved.partition(".")[0]
-    return "." in resolved or resolved in _TRACKED_BARE_BUILTINS or head in _TRACKED_MODULE_ROOTS
+    return "." in resolved or resolved in TRACKED_BARE_BUILTINS or head in TRACKED_MODULE_ROOTS
 
 
 def _propagate_rebinds(
@@ -492,8 +486,9 @@ def _build_symbol_aliases_raw(
     nodes: Sequence[ast.AST],
     pkg_parts: Sequence[str] = (),
     str_vars: Mapping[str, str] = MappingProxyType({}),
+    base_aliases: Mapping[str, str] = MappingProxyType({}),
 ) -> Mapping[str, str]:
-    aliases: dict[str, str] = {}
+    aliases: dict[str, str] = dict(base_aliases)
     rebinds: list[tuple[str, ast.expr]] = []
     for node in nodes:
         _record_import_aliases(node, aliases, pkg_parts)
@@ -507,10 +502,11 @@ def _build_symbol_aliases_raw(
 @jezz_callable
 def build_python_symbol_aliases(
     nodes: Annotated[Sequence[ast.AST], Field(max_length=2_000_000)],
+    base_aliases: Annotated[Mapping[str, str], InstanceGuard(Mapping)] = MappingProxyType({}),
 ) -> Mapping[IdentifierStr, BoundedText]:
     """Resolve module imports, dynamic imports, getattr, and local rebinds to canonical names."""
     snap = collect_python_container_bindings(nodes)
-    return _build_symbol_aliases_raw(nodes, (), snap.str_vars)
+    return _build_symbol_aliases_raw(nodes, (), snap.str_vars, base_aliases)
 
 
 @jezz_callable
@@ -693,18 +689,7 @@ def is_abstract_or_overload(ctx: CallableContext) -> bool:
 
 
 def _collect_local_scope_nodes(root: ast.AST) -> tuple[ast.AST, ...]:
-    nodes: list[ast.AST] = []
-    stack: list[ast.AST] = list(ast.iter_child_nodes(root))
-    for _ in range(_MAX_SCOPE_WALK):
-        if not stack:
-            return tuple(nodes)
-        current = stack.pop()
-        nodes.append(current)
-        if not isinstance(current, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
-            stack.extend(ast.iter_child_nodes(current))
-    if stack:
-        raise BudgetExceededError(f"Scope walk exceeded {_MAX_SCOPE_WALK} steps.")
-    return tuple(nodes)
+    return tuple(iter_local_scope_nodes(root))
 
 
 @jezz_generator
@@ -784,14 +769,9 @@ class _UnitCollector(ast.NodeVisitor):
     def _record_callable(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         qual = ".".join((*self._cursor.scope_names, node.name))
         enclosing = self._cursor.class_stack[-1] if self._cursor.class_stack else None
+        in_tc = self._cursor.type_checking_depth > 0
         self.callables.append(
-            CallableContext(
-                node=node,
-                qualname=qual,
-                enclosing_class=enclosing,
-                in_type_checking=self._cursor.type_checking_depth > 0,
-                local_nodes=_collect_local_scope_nodes(node),
-            )
+            CallableContext(node, qual, enclosing, in_tc, _collect_local_scope_nodes(node))
         )
         self._cursor.scope_names.append(node.name)
         self._visit_function_body(node.body)
@@ -865,24 +845,22 @@ def _extract_partial_spec(
 
 
 def _collect_partial_specs(
-    ordered_nodes: Sequence[ast.AST],
-    sym_aliases: Mapping[str, str],
-    str_vars: Mapping[str, str],
+    ordered_nodes: Sequence[ast.AST], sym_aliases: Mapping[str, str], str_vars: Mapping[str, str]
 ) -> tuple[dict[str, PartialSpec], dict[int, PartialSpec]]:
     p_vars: dict[str, PartialSpec] = {}
     p_calls: dict[int, PartialSpec] = {}
     rebinds: list[tuple[str, ast.expr]] = []
     for node in ordered_nodes:
         rebinds.extend(_extract_symbol_rebinds(node))
-        if isinstance(node, ast.Call):
-            spec = _extract_partial_spec(node, p_calls, p_vars, sym_aliases, str_vars)
-            if spec is not None:
-                p_calls[id(node)] = spec
+        if isinstance(node, ast.Call) and (
+            spec := _extract_partial_spec(node, p_calls, p_vars, sym_aliases, str_vars)
+        ):
+            p_calls[id(node)] = spec
     for _ in range(3):
         for lhs, rhs in rebinds:
             if id(rhs) in p_calls:
                 p_vars[lhs] = p_calls[id(rhs)]
-            elif isinstance(rhs, ast.Name) and rhs.id in p_vars:
+            if id(rhs) not in p_calls and isinstance(rhs, ast.Name) and rhs.id in p_vars:
                 p_vars[lhs] = p_vars[rhs.id]
     return p_vars, p_calls
 
@@ -894,8 +872,7 @@ def _resolve_dict_var_callee(
     dict_vars: Mapping[str, Mapping[str, ast.expr]],
 ) -> str:
     if isinstance(func, ast.Subscript) and isinstance(func.value, ast.Name):
-        d_map = dict_vars.get(func.value.id)
-        k = eval_python_const_str(func.slice, str_vars)
+        d_map, k = dict_vars.get(func.value.id), eval_python_const_str(func.slice, str_vars)
         if d_map is not None and k is not None and k in d_map:
             return _resolve_expr_canonical(d_map[k], sym_aliases, str_vars, remaining_depth=16)
     if (
@@ -905,8 +882,7 @@ def _resolve_dict_var_callee(
         and isinstance(func.func.value, ast.Name)
         and func.args
     ):
-        d_map = dict_vars.get(func.func.value.id)
-        k = eval_python_const_str(func.args[0], str_vars)
+        d_map, k = dict_vars.get(func.func.value.id), eval_python_const_str(func.args[0], str_vars)
         if d_map is not None and k is not None and k in d_map:
             return _resolve_expr_canonical(d_map[k], sym_aliases, str_vars, remaining_depth=16)
     return ""
@@ -918,8 +894,7 @@ def resolve_call_callee(
     sym_aliases: Annotated[Mapping[str, str], InstanceGuard(Mapping)],
     str_vars: Annotated[Mapping[str, str], InstanceGuard(Mapping)],
     dict_vars: Annotated[
-        Mapping[str, Mapping[str, ast.expr]],
-        InstanceGuard(Mapping),
+        Mapping[str, Mapping[str, ast.expr]], InstanceGuard(Mapping)
     ] = MappingProxyType({}),
 ) -> BoundedText:
     """Resolve ``call`` callee via dict-var dispatch, ``attrgetter``, and symbol aliases."""
@@ -935,28 +910,58 @@ def resolve_call_callee(
     return resolved if _is_utf8_scalar_str(resolved) else ""
 
 
+def _record_scope_callees(
+    scope_nodes: Sequence[ast.AST],
+    sym_aliases: Mapping[str, str],
+    snap: ContainerBindingSnapshot,
+    call_callees: dict[int, str],
+    p_vars: dict[str, PartialSpec],
+    p_calls: dict[int, PartialSpec],
+) -> None:
+    sub_pv, sub_pc = _collect_partial_specs(scope_nodes, sym_aliases, snap.str_vars)
+    p_vars.update(sub_pv)
+    p_calls.update(sub_pc)
+    for node in scope_nodes:
+        if isinstance(node, ast.Call) and (
+            res := resolve_call_callee(node, sym_aliases, snap.str_vars, snap.dict_vars)
+        ):
+            call_callees[id(node)] = res
+
+
 def _build_unit_bindings(
+    tree: ast.Module,
+    callables: Sequence[CallableContext],
     ordered_nodes: Sequence[ast.AST],
-    calls: Sequence[ast.Call],
     mod_name: str,
     file_path: str,
 ) -> PythonUnitBindings:
     is_init = file_path.replace("\\", "/").endswith("/__init__.py") or file_path == "__init__.py"
     mod_parts = mod_name.split(".") if mod_name else []
     pkg_parts = mod_parts if is_init else mod_parts[:-1]
-    snap = collect_python_container_bindings(ordered_nodes)
-    sym_aliases = _build_symbol_aliases_raw(ordered_nodes, pkg_parts, snap.str_vars)
-    p_vars, p_calls = _collect_partial_specs(ordered_nodes, sym_aliases, snap.str_vars)
-    call_callees = {
-        id(call): resolved
-        for call in calls
-        if (resolved := resolve_call_callee(call, sym_aliases, snap.str_vars, snap.dict_vars))
-    }
+    top_nodes = iter_python_scope_nodes(tree)
+    top_snap = collect_python_container_bindings(top_nodes)
+    all_snap = collect_python_container_bindings(ordered_nodes)
+    sym_aliases = _build_symbol_aliases_raw(top_nodes, pkg_parts, top_snap.str_vars)
+    call_callees: dict[int, str] = {}
+    p_vars: dict[str, PartialSpec] = {}
+    p_calls: dict[int, PartialSpec] = {}
+    _record_scope_callees(top_nodes, sym_aliases, top_snap, call_callees, p_vars, p_calls)
+    snap_by_q: dict[str, ContainerBindingSnapshot] = {}
+    alias_by_q: dict[str, Mapping[str, str]] = {}
+    for cctx in callables:
+        pq = cctx.qualname.rsplit(".", 1)[0] if "." in cctx.qualname else ""
+        fn_nodes = iter_python_scope_nodes(cctx.node)
+        shadowed = collect_local_shadowed_names(cctx.node, fn_nodes)
+        fn_snap = merge_scoped_container_bindings(snap_by_q.get(pq, top_snap), cctx.node, fn_nodes)
+        base_al = {k: v for k, v in alias_by_q.get(pq, sym_aliases).items() if k not in shadowed}
+        fn_al = _build_symbol_aliases_raw(fn_nodes, pkg_parts, fn_snap.str_vars, base_al)
+        snap_by_q[cctx.qualname], alias_by_q[cctx.qualname] = fn_snap, fn_al
+        _record_scope_callees(fn_nodes, fn_al, fn_snap, call_callees, p_vars, p_calls)
     return PythonUnitBindings(
         sym_aliases=sym_aliases,
-        str_vars=snap.str_vars,
-        dict_vars=snap.dict_vars,
-        seq_vars=snap.seq_vars,
+        str_vars=top_snap.str_vars,
+        dict_vars=all_snap.dict_vars,
+        seq_vars=top_snap.seq_vars,
         call_callees=MappingProxyType(call_callees),
         partial_vars=MappingProxyType(p_vars),
         partial_calls=MappingProxyType(p_calls),
@@ -978,6 +983,7 @@ def parse_source_unit(
     ordered_nodes = _iter_preorder_ast(tree)
     calls = tuple(n for n in ordered_nodes if isinstance(n, ast.Call))
     eff_mod = module_name or infer_module_name(file_path)
+    callables = tuple(collector.callables)
     return SourceUnit(
         file_path=file_path,
         module_name=eff_mod,
@@ -985,9 +991,9 @@ def parse_source_unit(
         tree=tree,
         comments=_extract_comment_tokens_fast(source),
         is_test_file=infer_is_test_file(file_path) if is_test_file is None else is_test_file,
-        callables=tuple(collector.callables),
+        callables=callables,
         classes=tuple(collector.classes),
         all_nodes=ordered_nodes,
         calls=calls,
-        bindings=_build_unit_bindings(ordered_nodes, calls, eff_mod, file_path),
+        bindings=_build_unit_bindings(tree, callables, ordered_nodes, eff_mod, file_path),
     )

@@ -222,7 +222,7 @@ _EXPLICIT_SHELL_EXEC_FLAGS: Final[frozenset[str]] = frozenset(
 _PY_SAFE_BOOL_FLAGS: Final[frozenset[str]] = _words("-P -I -S -E -B -b -s -u -v -q -O -OO -d")
 _PY_BANNED_MOD_HEADS: Final[frozenset[str]] = _words(
     "code codeop pdb bdb timeit runpy cProfile profile trace doctest idlelib pip "
-    "ensurepip webbrowser http"
+    "ensurepip webbrowser http asyncio venv site sysconfig tarfile zipfile compileall"
 )
 _NODE_BANNED_FLAGS: Final[frozenset[str]] = _words(
     "-e --eval -p --print -pe -ep -r --require --import --loader --experimental-loader "
@@ -314,21 +314,64 @@ def _is_safe_env_assignment(opt: str) -> bool:
     return False
 
 
+def _step_bundled_env_short(
+    opt: str, tokens: Sequence[BoundedText | None], pos: int
+) -> tuple[int, tuple[str, ...]] | None:
+    if "S" not in opt[1:]:
+        return (-1, ()) if any(ch in opt[1:] for ch in "uCa") else None
+    s_idx = opt.index("S", 1)
+    if any(ch in opt[1:s_idx] for ch in "uCa"):
+        return -1, ()
+    if s_idx == len(opt) - 1:
+        nxt = tokens[pos + 1] if pos + 1 < len(tokens) else None
+        return (-1, ()) if nxt is None else (2, tuple(nxt.split()[:32]))
+    return 1, tuple(opt[s_idx + 1 :].split()[:32])
+
+
 def _step_env_option(
-    opt: str,
-    tokens: Sequence[BoundedText | None],
-    pos: int,
+    opt: str, tokens: Sequence[BoundedText | None], pos: int
 ) -> tuple[int, tuple[str, ...]] | None:
     if opt.startswith("__env_kv__=") or ("=" in opt and not opt.startswith(("/", "-"))):
         return (1 if _is_safe_env_assignment(opt) else -1), ()
     if opt in {"-S", "--split-string"}:
         nxt = tokens[pos + 1] if pos + 1 < len(tokens) else None
         return (-1, ()) if nxt is None else (2, tuple(nxt.split()[:32]))
-    if opt.startswith("-S") and len(opt) > 2:
-        return 1, tuple(opt[2:].split()[:32])
     if opt.startswith("--split-string="):
         return 1, tuple(opt.removeprefix("--split-string=").split()[:32])
+    if opt.startswith("-") and not opt.startswith("--") and len(opt) > 2:
+        return _step_bundled_env_short(opt, tokens, pos)
     return None
+
+
+def _is_banned_wrapper_shell_flag(stem: str, opt: str) -> bool:
+    is_short = opt.startswith("-") and not opt.startswith("--")
+    if stem == "sudo":
+        return opt in {"-s", "--shell", "-i", "--login"} or (
+            is_short and any(ch in opt[1:] for ch in "si")
+        )
+    if stem == "doas":
+        return opt == "-s" or (is_short and "s" in opt[1:])
+    return False
+
+
+def _step_wrapper_flag_tail(
+    stem: str,
+    opt: str,
+    val_flags: frozenset[str],
+    tokens: Sequence[BoundedText | None],
+    pos: int,
+) -> tuple[int, bool, tuple[str, ...]]:
+    if stem == "taskset" and (
+        opt.startswith("--cpu-list=") or (opt.startswith("-c") and len(opt) > 2)
+    ):
+        return 1, True, ()
+    if opt.startswith("--") and "=" in opt:
+        return (1 if opt.split("=", maxsplit=1)[0] in val_flags else -1), False, ()
+    if opt not in val_flags:
+        return 1, False, ()
+    if pos + 1 >= len(tokens) or tokens[pos + 1] is None:
+        return -1, False, ()
+    return 2, (stem == "taskset" and opt in {"-c", "--cpu-list"}), ()
 
 
 def _step_wrapper_option(
@@ -338,19 +381,13 @@ def _step_wrapper_option(
     pos: int,
 ) -> tuple[int, bool, tuple[str, ...]]:
     opt = tokens[pos]
-    if opt is None:
+    if opt is None or _is_banned_wrapper_shell_flag(stem, opt):
         return -1, False, ()
-    if stem == "env":
-        env_step = _step_env_option(opt, tokens, pos)
-        if env_step is not None:
-            return env_step[0], False, env_step[1]
+    if stem == "env" and (env_step := _step_env_option(opt, tokens, pos)) is not None:
+        return env_step[0], False, env_step[1]
     if not opt.startswith("-"):
         return 0, False, ()
-    if opt not in val_flags:
-        return 1, False, ()
-    if pos + 1 >= len(tokens) or tokens[pos + 1] is None:
-        return -1, False, ()
-    return 2, (stem == "taskset" and opt in {"-c", "--cpu-list"}), ()
+    return _step_wrapper_flag_tail(stem, opt, val_flags, tokens, pos)
 
 
 def _finalize_wrapper_pos(
@@ -384,7 +421,7 @@ def _scan_wrapper_flags(
         if advance <= 0:
             return (-1 if advance < 0 else pos), used_cpu, split_extra
         used_cpu = used_cpu or is_cpu
-        split_extra = extra or split_extra
+        split_extra = (*split_extra, *extra)[:64]
         pos += advance
     if pos < len(tokens) and tokens[pos] == "--":
         pos += 1
@@ -469,16 +506,18 @@ def _is_unsafe_python_exec(rest: Sequence[BoundedText | None]) -> bool:
 
 
 def _is_bad_node_flag(s: str) -> bool:
-    return s in _NODE_BANNED_FLAGS or s.startswith(
-        ("--eval=", "--print=", "--require=", "--import=", "--loader=")
-    )
+    if s in _NODE_BANNED_FLAGS or s.startswith(
+        ("--eval=", "--print=", "--require=", "--import=", "--loader=", "--experimental-loader=")
+    ):
+        return True
+    return s.startswith("-") and not s.startswith("--") and any(ch in s[1:] for ch in "epri")
 
 
 def _is_unsafe_node_test_tail(tail: Sequence[BoundedText | None]) -> bool:
     for tok in tail:
         if tok == "--":
             return False
-        if tok is not None and tok.strip().startswith("-") and _is_bad_node_flag(tok.strip()):
+        if tok is None or (tok.strip().startswith("-") and _is_bad_node_flag(tok.strip())):
             return True
     return False
 
@@ -566,14 +605,20 @@ def _is_unsafe_uv_or_poetry(rest: Sequence[BoundedText | None], max_depth: int) 
     return True if target_pos < 0 else _check_shell_tokens(rest[target_pos:], max_depth - 1)
 
 
-def _is_unsafe_npx(rest: Sequence[BoundedText | None]) -> bool:
-    if not rest or any(t is None for t in rest):
+def _is_unsafe_npx(rest: Sequence[BoundedText | None], max_depth: int) -> bool:
+    if not rest:
         return True
-    strs = [t.strip() for t in rest if t is not None]
-    if any(f in {"-c", "--call"} or f.startswith("--call=") for f in strs):
-        return True
-    target = next((f for f in strs if not f.startswith("-")), "")
-    return not target or _canonical_exec_stem(target) in _BANNED_EXEC_STEMS
+    for idx, tok in enumerate(rest):
+        if tok is None:
+            return True
+        s = tok.strip()
+        if s in {"-c", "--call", "--shell-auto-fallback"} or s.startswith("--call="):
+            return True
+        if s == "--":
+            return idx + 1 >= len(rest) or _check_shell_tokens(rest[idx + 1 :], max_depth - 1)
+        if not s.startswith("-"):
+            return _check_shell_tokens(rest[idx:], max_depth - 1)
+    return True
 
 
 def _is_unsafe_npm_sub(
@@ -586,9 +631,9 @@ def _is_unsafe_npm_sub(
     )
 
 
-def _is_unsafe_pkg_manager(stem: str, rest: Sequence[BoundedText | None]) -> bool:
+def _is_unsafe_pkg_manager(stem: str, rest: Sequence[BoundedText | None], max_depth: int) -> bool:
     if stem in {"npx", "bunx", "pipx"}:
-        return _is_unsafe_npx(rest)
+        return _is_unsafe_npx(rest, max_depth)
     if not rest or rest[0] is None:
         return True
     sub = rest[0].strip()
@@ -618,16 +663,22 @@ def _dispatch_runtime_or_pkg(
     if stem in {"uv", "poetry"}:
         return _is_unsafe_uv_or_poetry(rest, max_depth)
     if stem in {"npx", "bunx", "pipx", "npm", "pnpm", "yarn", "cargo", "go"}:
-        return _is_unsafe_pkg_manager(stem, rest)
+        return _is_unsafe_pkg_manager(stem, rest, max_depth)
     return None
 
 
-def _has_bad_git_post_flag(tail: Sequence[BoundedText | None]) -> bool:
+def _has_bad_git_post_flag(sub: str, tail: Sequence[BoundedText | None]) -> bool:
     bad_prefixes = ("--upload-pack", "--receive-pack", "--exec-path", "--exec=")
-    return any(
-        t is not None and (t.strip() in {"-c", "--exec-path"} or t.strip().startswith(bad_prefixes))
-        for t in tail
-    )
+    allow_u_pack = sub in {"clone", "fetch", "pull", "ls-remote", "archive"}
+    for t in tail:
+        if t is None:
+            continue
+        s = t.strip()
+        if s in {"-c", "--exec-path"} or s.startswith(bad_prefixes):
+            return True
+        if allow_u_pack and (s == "-u" or (s.startswith("-u") and not s.startswith("--"))):
+            return True
+    return False
 
 
 def _step_git_pre_flag(s: str, rest: Sequence[BoundedText | None], pos: int) -> int:
@@ -655,7 +706,7 @@ def _is_unsafe_git_exec(rest: Sequence[BoundedText | None]) -> bool:
             continue
         if s.startswith("-") or s not in _SAFE_GIT_SUBCOMMANDS:
             return True
-        return _has_bad_git_post_flag(rest[pos + 1 :])
+        return _has_bad_git_post_flag(s, rest[pos + 1 :])
     return True
 
 
@@ -676,16 +727,18 @@ def _is_unsafe_general_binary(stem: str, rest: Sequence[BoundedText | None]) -> 
         return _is_unsafe_git_exec(rest)
     if _has_embedded_exec_indicator(rest):
         return True
-    if all(t is not None for t in rest):
-        return any(
-            is_shell_exec_flag(t) or t.strip().lower() in {"-e", "--eval"}
-            for t in rest
-            if t is not None
-        )
-    if stem not in _PARAMETERIZED_SAFE_BINARIES:
+    if any(
+        t is not None and (is_shell_exec_flag(t) or t.strip().lower() in {"-e", "--eval"})
+        for t in rest
+    ):
         return True
-    if stem in _SUBCOMMAND_REQUIRED_BINS:
-        return not rest or rest[0] is None
+    if all(t is None for t in rest) and not rest:
+        return False
+    if any(t is None for t in rest):
+        if stem not in _PARAMETERIZED_SAFE_BINARIES:
+            return True
+        if stem in _SUBCOMMAND_REQUIRED_BINS:
+            return not rest or rest[0] is None
     return False
 
 
@@ -850,6 +903,38 @@ def unshadowed_top_nodes(
 
 
 @jezz_callable
+def bind_helper_call_params(
+    fn: Annotated[
+        ast.FunctionDef | ast.AsyncFunctionDef,
+        InstanceGuard((ast.FunctionDef, ast.AsyncFunctionDef)),
+    ],
+    params: Annotated[Sequence[str], Field(max_length=128)],
+    call: Annotated[ast.Call, InstanceGuard(ast.Call)],
+) -> tuple[dict[str, tuple[ast.expr, bool]], set[str]] | None:
+    """Bind helper call args/defaults into ``(expr, in_caller_scope)`` map and unbound set."""
+    if any(isinstance(a, ast.Starred) for a in call.args) or any(
+        kw.arg is None for kw in call.keywords
+    ):
+        return None
+    pos_all = [a.arg for a in [*fn.args.posonlyargs, *fn.args.args]]
+    all_p = [*params, *(a.arg for a in fn.args.kwonlyargs)]
+    bound: dict[str, tuple[ast.expr, bool]] = {}
+    d_off = len(pos_all) - len(fn.args.defaults)
+    for p_nm, d_ex in zip(pos_all[d_off:], fn.args.defaults, strict=True):
+        if p_nm in all_p:
+            bound[p_nm] = (d_ex, False)
+    for kw_a, kw_d in zip(fn.args.kwonlyargs, fn.args.kw_defaults, strict=True):
+        if kw_d is not None:
+            bound[kw_a.arg] = (kw_d, False)
+    for i in range(min(len(params), len(call.args))):
+        bound[params[i]] = (call.args[i], True)
+    for kw in call.keywords:
+        if kw.arg in all_p:
+            bound[kw.arg] = (kw.value, True)
+    return bound, set(all_p) - set(bound)
+
+
+@jezz_callable
 def has_shell_exec_vector(
     tokens: Annotated[Sequence[BoundedText | None], Field(max_length=512)],
 ) -> bool:
@@ -862,6 +947,7 @@ __all__ = [
     "SHELL_ENV_KEYS",
     "SHELL_WRAPPER_BASENAMES",
     "ModuleRefStr",
+    "bind_helper_call_params",
     "collect_sql_vars",
     "exec_token_basename",
     "extract_assign_pair",

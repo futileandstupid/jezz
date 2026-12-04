@@ -331,8 +331,8 @@ def _build_python_gate_cmd(
 ) -> tuple[str, ...]:
     if tool_name == "pytest":
         if has_venv:
-            return ("uv", "run", "--no-sync", "pytest", "--", *extra_args)
-        return (sys.executable, "-m", "pytest", "--", *extra_args)
+            return ("uv", "run", "--no-sync", "pytest", *extra_args)
+        return (sys.executable, "-m", "pytest", *extra_args)
     if has_venv:
         return ("uv", "run", "--no-sync", "mypy", *extra_args)
     return (sys.executable, "-m", "mypy", *extra_args)
@@ -429,7 +429,7 @@ class UvSubprocessGateRunner:
             )
         )
         scoped_tests = tuple(p for p in scoped_py if infer_is_test_file(p))
-        pytest_extra = scoped_tests if (self._ratchet_to_scope and scoped_tests) else ()
+        pytest_extra = ("--", *scoped_tests) if (self._ratchet_to_scope and scoped_tests) else ()
         mypy_extra = (
             ("--follow-imports=silent", "--", *scoped_py)
             if (self._ratchet_to_scope and scoped_py)

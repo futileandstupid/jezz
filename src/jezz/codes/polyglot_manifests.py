@@ -26,6 +26,7 @@ from jezz.guards import (
     IdentifierStr,
     InstanceGuard,
     LoopBudget,
+    NonNegativeInt,
     jezz_callable,
     read_bounded_text,
 )
@@ -160,6 +161,8 @@ _TS_TRACKED_MOD_SPECS: Final[Mapping[str, str]] = MappingProxyType(
         "node:util": "util",
         "vm": "vm",
         "node:vm": "vm",
+        "worker_threads": "worker_threads",
+        "node:worker_threads": "worker_threads",
     }
 )
 
@@ -176,7 +179,8 @@ TS_BANNED_EXEC_SINKS: Final[frozenset[str]] = _words(
     "runInNewContext runInThisContext compileFunction"
 )
 TS_BANNED_NEW_CTORS: Final[frozenset[str]] = _words(
-    "Function AsyncFunction GeneratorFunction AsyncGeneratorFunction vm.Script Script"
+    "Function AsyncFunction GeneratorFunction AsyncGeneratorFunction "
+    "vm.Script Script Worker worker_threads.Worker"
 )
 TS_SHELL_OPT_SINKS: Final[frozenset[str]] = _words(
     "child_process.spawn child_process.spawnSync child_process.execFile "
@@ -286,25 +290,19 @@ def _parse_single_package_json(pkg_target: ContainedPath) -> tuple[set[str], set
 def _discover_npm_workspace_manifests(
     resolved_root: Path,
 ) -> tuple[set[str], set[str], set[str]]:
-    run_roots: set[str] = set()
-    dev_roots: set[str] = set()
-    ws_roots: set[str] = set()
+    run_roots, dev_roots, ws_roots = set[str](), set[str](), set[str]()
     for group_dir in ("packages", "apps"):
         contained_group = ContainedPath.from_parts(resolved_root, group_dir)
         if not contained_group.resolved_path.is_dir():
             continue
         for child in sorted(contained_group.resolved_path.iterdir())[:128]:
-            if not child.is_dir():
-                continue
-            pkg_file = ContainedPath.from_parts(
-                resolved_root, f"{group_dir}/{child.name}/package.json"
-            )
-            if not pkg_file.resolved_path.is_file():
-                continue
-            m_run, m_dev, m_ws = _parse_single_package_json(pkg_file)
-            run_roots |= m_run
-            dev_roots |= m_dev
-            ws_roots |= m_ws
+            rel_pkg = f"{group_dir}/{child.name}/package.json"
+            pkg_file = ContainedPath.from_parts(resolved_root, rel_pkg)
+            if child.is_dir() and pkg_file.resolved_path.is_file():
+                m_run, m_dev, m_ws = _parse_single_package_json(pkg_file)
+                run_roots |= m_run
+                dev_roots |= m_dev
+                ws_roots |= m_ws
     return run_roots, dev_roots, ws_roots
 
 
@@ -576,17 +574,14 @@ def _extract_ts_require_spec(call_node: ts.Node) -> str | None:
 def extract_ts_index_prop(
     idx_node: GuardedTsNode | None,
     str_consts: Annotated[Mapping[BoundedText, BoundedText], Field(max_length=10_000)],
+    *,
+    remaining_depth: NonNegativeInt = 16,
 ) -> BoundedText:
     """Resolve a static string or constant-identifier property key from a TS subscript."""
-    if idx_node is None:
+    if idx_node is None or remaining_depth <= 0:
         return ""
-    if idx_node.type in {"string", "template_string"} and "${" not in node_text(idx_node):
-        return unquote_cst_string(node_text(idx_node)).strip()[:256]
-    return (
-        str_consts.get(node_text(idx_node).strip(), "")[:256]
-        if idx_node.type == "identifier"
-        else ""
-    )
+    folded = _resolve_ts_str_raw(idx_node, {}, str_consts, remaining_depth=remaining_depth - 1)
+    return folded.strip()[:256] if folded is not None and folded != "$shell" else ""
 
 
 def _canonical_ts_prop_access(
@@ -605,8 +600,20 @@ def _canonical_ts_prop_access(
         prop_n = node.child_by_field_name("property")
         prop = node_text(prop_n).strip() if prop_n is not None else ""
         return _resolve_ts_alias_str(f"{obj}.{prop}" if obj else prop, aliases)
-    prop = extract_ts_index_prop(node.child_by_field_name("index"), str_consts)
-    return _resolve_ts_alias_str(f"{obj}.{prop}", aliases) if (obj and prop) else ""
+    prop = extract_ts_index_prop(
+        node.child_by_field_name("index"), str_consts, remaining_depth=remaining_depth - 1
+    )
+    if obj and prop:
+        return _resolve_ts_alias_str(f"{obj}.{prop}", aliases)
+    raw_obj = node.child_by_field_name("object")
+    raw_head = node_text(raw_obj).strip() if raw_obj is not None else ""
+    if (
+        raw_head in _TS_GLOBAL_ROOTS
+        or obj in _TS_GLOBAL_ROOTS
+        or obj.startswith(("child_process", "Bun", "Deno", "vm", "process"))
+    ):
+        return "eval"
+    return ""
 
 
 def _canonical_ts_call_expr(
@@ -842,7 +849,7 @@ def _is_ts_trackable_alias(resolved: str) -> bool:
         or resolved in TS_BANNED_NEW_CTORS
         or resolved in TS_SHELL_OPT_SINKS
         or resolved in TS_RAW_FS_SINKS
-        or resolved.startswith(("child_process", "fs", "path", "util", "vm"))
+        or resolved.startswith(("child_process", "fs", "path", "util", "vm", "worker_threads"))
     )
 
 
@@ -906,16 +913,11 @@ def _step_ts_env_node(
     aliases: dict[str, str],
     str_consts: dict[str, str],
     rebinds: list[tuple[str, ts.Node, str]],
-    val_counts: dict[str, int],
 ) -> None:
     if node.type == "import_statement":
         _record_ts_tracked_import(node, aliases)
         return
     if node.type == "variable_declarator":
-        n_n = node.child_by_field_name("name")
-        if n_n is not None and n_n.type == "identifier" and node.child_by_field_name("value"):
-            k = node_text(n_n).strip()
-            val_counts[k] = val_counts.get(k, 0) + 1
         _record_ts_decl_pass1(node, str_consts, rebinds)
         return
     if node.type != "assignment_expression":
@@ -924,13 +926,55 @@ def _step_ts_env_node(
     if left is None or right is None:
         return
     if left.type == "identifier":
-        k = node_text(left).strip()
-        val_counts[k] = val_counts.get(k, 0) + 1
-        rebinds.append((k, right, ""))
-    elif left.type == "object_pattern":
+        rebinds.append((node_text(left).strip(), right, ""))
+        return
+    if left.type == "object_pattern":
         rebinds.extend(
             e for c in left.named_children if (e := _pair_from_ts_pattern_child(c, right))
         )
+
+
+def _record_ts_pat_counts(pat_root: ts.Node, counts: dict[str, int]) -> None:
+    for sub in iter_cst_nodes(pat_root):
+        if sub.type in {"identifier", "shorthand_property_identifier_pattern"}:
+            k = node_text(sub).strip()
+            counts[k] = counts.get(k, 0) + 1
+
+
+def _collect_ts_param_and_ambig_vars(
+    cst_nodes: Sequence[ts.Node],
+) -> tuple[frozenset[str], frozenset[str]]:
+    params: set[str] = set()
+    counts: dict[str, int] = {}
+    for node in cst_nodes:
+        if node.type in {"formal_parameters", "catch_clause"}:
+            params.update(
+                node_text(sub).strip() for sub in iter_cst_nodes(node) if sub.type == "identifier"
+            )
+        if node.type == "arrow_function" and (p := node.child_by_field_name("parameter")):
+            params.add(node_text(p).strip())
+        if (
+            node.type == "variable_declarator"
+            and node.child_by_field_name("value") is not None
+            and (n_n := node.child_by_field_name("name"))
+        ):
+            _record_ts_pat_counts(n_n, counts)
+        if (
+            node.type == "assignment_expression"
+            and (lf := node.child_by_field_name("left"))
+            and lf.type in {"identifier", "array_pattern", "object_pattern"}
+        ):
+            _record_ts_pat_counts(lf, counts)
+    p_set = frozenset(params)
+    return p_set, frozenset(p_set | {k for k, cnt in counts.items() if cnt > 1})
+
+
+@jezz_callable
+def collect_ts_ambiguous_vars(
+    cst_nodes: Annotated[Sequence[GuardedTsNode], Field(max_length=500_000)],
+) -> frozenset[str]:
+    """Return TypeScript identifiers bound as formal parameters or assigned more than once."""
+    return _collect_ts_param_and_ambig_vars(cst_nodes)[1]
 
 
 @jezz_callable
@@ -941,12 +985,15 @@ def collect_ts_alias_and_str_env(
     aliases: dict[str, str] = {}
     str_consts: dict[str, str] = {}
     rebinds: list[tuple[str, ts.Node, str]] = []
-    val_counts: dict[str, int] = {}
     cst_nodes = tuple(iter_cst_nodes(root))
+    params, ambig = _collect_ts_param_and_ambig_vars(cst_nodes)
     for node in cst_nodes:
-        _step_ts_env_node(node, aliases, str_consts, rebinds, val_counts)
+        _step_ts_env_node(node, aliases, str_consts, rebinds)
+    for k in ambig:
+        str_consts.pop(k, None)
     _propagate_ts_rebinds(rebinds, aliases, str_consts)
-    for k, cnt in val_counts.items():
-        if cnt > 1:
-            str_consts.pop(k, None)
+    for k in ambig:
+        str_consts.pop(k, None)
+    for k in params:
+        aliases.pop(k, None)
     return MappingProxyType(aliases), MappingProxyType(str_consts), cst_nodes

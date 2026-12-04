@@ -30,6 +30,7 @@ from jezz.codes.polyglot_manifests import (
     canonical_ts_expr,
     canonical_ts_from_maps,
     collect_ts_alias_and_str_env,
+    collect_ts_ambiguous_vars,
     extract_ts_index_prop,
     resolve_ts_str_token,
 )
@@ -200,17 +201,35 @@ def _apply_ts_assign_mut(
     is_truthy = node_text(right).strip() not in {"false", "undefined", "0", '""', "''", "null"}
     if prop == "shell" and is_truthy:
         shell_opts.add(obj_id)
-    elif left.type == "subscript_expression" and obj_id in arr_lists:
-        arr_lists[obj_id] = [
-            *arr_lists[obj_id],
-            resolve_ts_str_token(right, aliases, str_consts),
-        ][:64]
+        return
+    if left.type == "subscript_expression":
+        arr_lists.pop(obj_id, None)
 
 
 def _arg_has_ts_shell_opt(arg: ts.Node, shell_opts: set[str]) -> bool:
     if TS_SHELL_TRUE_RE.search(node_text(arg)) is not None:
         return True
     return arg.type == "identifier" and node_text(arg).strip() in shell_opts
+
+
+def _apply_ts_arr_method(
+    obj_id: str,
+    prop: str,
+    named: Sequence[ts.Node],
+    aliases: Mapping[str, str],
+    str_consts: Mapping[str, str],
+    arr_lists: dict[str, list[str | None]],
+) -> None:
+    if obj_id not in arr_lists:
+        return
+    if prop in {"push", "unshift"}:
+        added = _expand_ts_array_items(named, aliases, str_consts, arr_lists, 4)
+        arr_lists[obj_id] = (
+            [*arr_lists[obj_id], *added] if prop == "push" else [*added, *arr_lists[obj_id]]
+        )[:64]
+        return
+    if prop in {"splice", "reverse", "sort", "copyWithin", "fill", "pop", "shift"}:
+        arr_lists.pop(obj_id, None)
 
 
 def _apply_ts_call_mut(
@@ -237,11 +256,7 @@ def _apply_ts_call_mut(
     prop_n = fn.child_by_field_name("property")
     obj_id = node_text(obj_n).strip() if (obj_n and obj_n.type == "identifier") else ""
     prop = node_text(prop_n).strip() if prop_n is not None else ""
-    if obj_id in arr_lists and prop in {"push", "unshift"}:
-        added = _expand_ts_array_items(named, aliases, str_consts, arr_lists, 4)
-        arr_lists[obj_id] = (
-            [*arr_lists[obj_id], *added] if prop == "push" else [*added, *arr_lists[obj_id]]
-        )[:64]
+    _apply_ts_arr_method(obj_id, prop, named, aliases, str_consts, arr_lists)
 
 
 @dataclass
@@ -432,6 +447,8 @@ def _collect_ts_exec_env(root: GuardedTsNode) -> TsExecEnv:
     )
     for node in cst_nodes:
         _step_ts_pass2_node(node, aliases, str_consts, st)
+    for k in collect_ts_ambiguous_vars(cst_nodes):
+        st.arr_lists.pop(k, None)
     return TsExecEnv(
         aliases=aliases,
         str_consts=str_consts,
@@ -892,9 +909,9 @@ def _is_deno_cmd_shell(node: ts.Node, env: TsExecEnv) -> bool:
     named = args_n.named_children
     prog = resolve_ts_str_token(named[0], env.aliases, env.str_consts)
     arg_toks = (
-        _extract_deno_args_prop(named[1], env)
-        if (len(named) >= 2 and named[1].type == "object")
-        else ()
+        ()
+        if len(named) < 2
+        else (_extract_deno_args_prop(named[1], env) if named[1].type == "object" else (None,))
     )
     return has_shell_exec_vector([prog, *arg_toks])
 

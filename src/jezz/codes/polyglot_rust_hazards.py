@@ -80,7 +80,7 @@ def _rs_callee_name(call_node: ts.Node) -> str:
         if val is not None and fld is not None:
             lhs = re.sub(r"\s+", "", node_text(val))
             return f"{lhs}.{node_text(fld).strip()}"[:256]
-    return re.sub(r"\s+", "", node_text(fn))[:256]
+    return re.sub(r"[\s<>()]+", "", node_text(fn))[:256]
 
 
 def _resolve_rs_alias_str(raw: str, aliases: Mapping[str, str]) -> str:
@@ -265,7 +265,7 @@ def _apply_rs_vec_mut_call(
 ) -> None:
     fn = call_node.child_by_field_name("function")
     args = call_node.child_by_field_name("arguments")
-    if fn is None or fn.type != "field_expression" or args is None or not args.named_children:
+    if fn is None or fn.type != "field_expression" or args is None:
         return
     recv = fn.child_by_field_name("value")
     fld = fn.child_by_field_name("field")
@@ -274,7 +274,7 @@ def _apply_rs_vec_mut_call(
     if ident not in vec_lists:
         return
     named = args.named_children
-    if method == "push":
+    if method == "push" and named:
         vec_lists[ident] = [*vec_lists[ident], _resolve_rs_str_node(named[0], aliases, str_consts)][
             :64
         ]
@@ -284,9 +284,12 @@ def _apply_rs_vec_mut_call(
             vec_lists[ident], named[0], _resolve_rs_str_node(named[1], aliases, str_consts)
         )
         return
-    if method in {"extend", "extend_from_slice"}:
+    if method in {"extend", "extend_from_slice"} and named:
         sub = _eval_rs_seq_expr(named[0], aliases, str_consts, vec_lists)
         vec_lists[ident] = [*vec_lists[ident], *(sub if sub is not None else [None])][:64]
+        return
+    if method not in {"len", "is_empty", "as_slice", "as_mut_slice", "iter", "capacity"}:
+        vec_lists.pop(ident, None)
 
 
 def _extract_rs_let_lhs_val(node: ts.Node) -> tuple[str, ts.Node] | None:
@@ -368,28 +371,52 @@ def _step_rs_pass2_node(
         _apply_rs_vec_mut_call(node, aliases, str_consts, vec_lists)
 
 
+def _step_rs_ambig_node(node: ts.Node, ambig: set[str], counts: dict[str, int]) -> None:
+    if node.type in {"parameter", "closure_parameters"}:
+        pat = node.child_by_field_name("pattern") if node.type == "parameter" else node
+        ambig.update(_identifiers_in_rs_node(pat))
+        return
+    if node.type in {"let_declaration", "const_item", "static_item", "for_expression"}:
+        fld = "name" if node.type in {"const_item", "static_item"} else "pattern"
+        for k in _identifiers_in_rs_node(node.child_by_field_name(fld)):
+            counts[k] = counts.get(k, 0) + 1
+        return
+    if node.type == "assignment_expression" and (lf := node.child_by_field_name("left")):
+        if lf.type == "identifier":
+            k = node_text(lf).strip()
+            counts[k] = counts.get(k, 0) + 1
+        else:
+            ambig.update(_identifiers_in_rs_node(lf))
+
+
+def _collect_rs_ambig_vars(cst_nodes: Sequence[ts.Node]) -> set[str]:
+    ambig: set[str] = set()
+    counts: dict[str, int] = {}
+    for node in cst_nodes:
+        _step_rs_ambig_node(node, ambig, counts)
+    ambig.update(k for k, cnt in counts.items() if cnt > 1)
+    return ambig
+
+
 def _collect_rs_exec_env(root: ts.Node) -> _RsExecEnv:
     aliases: dict[str, str] = {}
     str_consts: dict[str, str] = {}
     rebinds: list[tuple[str, str]] = []
     val_nodes: list[tuple[str, ts.Node]] = []
     cst_nodes = tuple(iter_cst_nodes(root))
-    reassigned = {
-        node_text(left).strip()
-        for node in cst_nodes
-        if node.type == "assignment_expression"
-        and (left := node.child_by_field_name("left")) is not None
-        and left.type == "identifier"
-    }
+    reassigned = _collect_rs_ambig_vars(cst_nodes)
     for node in cst_nodes:
         _step_rs_pass1_node(node, aliases, rebinds, val_nodes)
+    for k in reassigned:
+        str_consts.pop(k, None)
     _propagate_rs_rebinds(rebinds, val_nodes, aliases, str_consts)
     for k in reassigned:
         str_consts.pop(k, None)
-
     vec_lists: dict[str, list[str | None]] = {}
     for node in cst_nodes:
         _step_rs_pass2_node(node, aliases, str_consts, vec_lists)
+    for k in reassigned:
+        vec_lists.pop(k, None)
     return _RsExecEnv(
         aliases=MappingProxyType(aliases),
         str_consts=MappingProxyType(str_consts),
@@ -404,14 +431,9 @@ def _identifiers_in_rs_node(node: ts.Node | None) -> set[str]:
 
 
 def _check_rs_unsafe_node(file_path: str, node: ts.Node, _in_test: bool) -> list[RawDiscrepancy]:
-    return [
-        RawDiscrepancy(
-            code_id="JBC-SEC-001",
-            location=node_span(file_path, node),
-            message="Unwaived 'unsafe' block bypasses Rust borrow/memory safety guarantees.",
-            remediation="Eliminate unsafe block or register a narrow safety-justified variance.",
-        )
-    ]
+    msg = "Unwaived 'unsafe' block bypasses Rust borrow/memory safety guarantees."
+    rem = "Eliminate unsafe block or register a narrow safety-justified variance."
+    return [_rs_disc("JBC-SEC-001", node_span(file_path, node), msg, rem)]
 
 
 def _check_rs_loop_node(file_path: str, node: ts.Node, _in_test: bool) -> list[RawDiscrepancy]:
@@ -419,14 +441,9 @@ def _check_rs_loop_node(file_path: str, node: ts.Node, _in_test: bool) -> list[R
     if body is not None and ".tick(" in node_text(body):
         return []
     label = node.type.replace("_expression", "")
-    return [
-        RawDiscrepancy(
-            code_id="JBC-FLT-004",
-            location=node_span(file_path, node),
-            message=f"Rust '{label}' omits a '.tick()' step budget.",
-            remediation="Use a bounded iterator range or tick an explicit step budget.",
-        )
-    ]
+    msg = f"Rust '{label}' omits a '.tick()' step budget."
+    rem = "Use a bounded iterator range or tick an explicit step budget."
+    return [_rs_disc("JBC-FLT-004", node_span(file_path, node), msg, rem)]
 
 
 def _check_rs_let_node(file_path: str, node: ts.Node, in_test: bool) -> list[RawDiscrepancy]:
@@ -440,54 +457,34 @@ def _check_rs_let_node(file_path: str, node: ts.Node, in_test: bool) -> list[Raw
         and val is not None
         and val.type == "call_expression"
     ):
-        out.append(
-            RawDiscrepancy(
-                code_id="JBC-FLT-001",
-                location=node_span(file_path, node),
-                message="Wildcard 'let _ = call()' silently discards Result/error outcome.",
-                remediation="Propagate error via '?' or match explicitly on Ok/Err.",
-            )
-        )
+        msg = "Wildcard 'let _ = call()' silently discards Result/error outcome."
+        rem = "Propagate error via '?' or match explicitly on Ok/Err."
+        out.append(_rs_disc("JBC-FLT-001", node_span(file_path, node), msg, rem))
     if pat is not None and val is not None and val.type in {"string_literal", "raw_string_literal"}:
         ident = node_text(pat).replace("mut ", "").strip()
         lit = unquote_cst_string(node_text(val))
         if ident and lit and is_sensitive_identifier(ident) and lit.lower() != ident.lower():
-            out.append(
-                RawDiscrepancy(
-                    code_id="JBC-SEC-002",
-                    location=node_span(file_path, node, ident),
-                    message=f"Sensitive identifier '{ident}' assigned a hardcoded literal.",
-                    remediation="Load secret at runtime rather than embedding string literals.",
-                )
-            )
+            msg = f"Sensitive identifier '{ident}' assigned a hardcoded literal."
+            rem = "Load secret at runtime rather than embedding string literals."
+            out.append(_rs_disc("JBC-SEC-002", node_span(file_path, node, ident), msg, rem))
     return out
 
 
 def _check_rs_static_node(file_path: str, node: ts.Node, _in_test: bool) -> list[RawDiscrepancy]:
     if not any(c.type == "mutable_specifier" for c in node.children):
         return []
-    return [
-        RawDiscrepancy(
-            code_id="JBC-OBS-002",
-            location=node_span(file_path, node),
-            message="'static mut' introduces unsynchronized global mutable state.",
-            remediation="Thread explicit owned/borrowed state rather than static mut.",
-        )
-    ]
+    msg = "'static mut' introduces unsynchronized global mutable state."
+    rem = "Thread explicit owned/borrowed state rather than static mut."
+    return [_rs_disc("JBC-OBS-002", node_span(file_path, node), msg, rem)]
 
 
 def _check_rs_attr_node(file_path: str, node: ts.Node, _in_test: bool) -> list[RawDiscrepancy]:
     txt = node_text(node).strip()
     if re.search(_RS_SUPPRESSION_RE, txt) is None:
         return []
-    return [
-        RawDiscrepancy(
-            code_id="JBC-VRF-004",
-            location=node_span(file_path, node),
-            message=f"Compiler/Clippy lint suppression '{txt[:120]}' requires variance.",
-            remediation="Resolve underlying lint diagnostic or attach a signed CodeVariance.",
-        )
-    ]
+    msg = f"Compiler/Clippy lint suppression '{txt[:120]}' requires variance."
+    rem = "Resolve underlying lint diagnostic or attach a signed CodeVariance."
+    return [_rs_disc("JBC-VRF-004", node_span(file_path, node), msg, rem)]
 
 
 def _check_rs_test_macro_tautology(span: SourceSpan, full: str) -> list[RawDiscrepancy]:
@@ -700,6 +697,19 @@ def _extract_rs_split_cmd_binding(chain_top: ts.Node) -> tuple[str, int]:
     return "", 0
 
 
+def _expand_rs_cmd_ids(ident: str, body_nodes: Sequence[ts.Node]) -> set[str]:
+    cmd_ids = {ident}
+    for _ in range(3):
+        for sub in body_nodes:
+            if (
+                sub.type == "let_declaration"
+                and (lp := _extract_rs_let_lhs_val(sub))
+                and re.sub(r"[\s&]+", "", node_text(lp[1]).replace("mut ", "")) in cmd_ids
+            ):
+                cmd_ids.add(lp[0])
+    return cmd_ids
+
+
 def _collect_rs_split_cmd_tokens(
     chain_top: ts.Node,
     call: ts.Node,
@@ -710,8 +720,10 @@ def _collect_rs_split_cmd_tokens(
     body = _enclosing_rs_fn_body(call)
     if not ident or not ident.isidentifier() or body is None:
         return
-    for sub in iter_local_cst_nodes(body, RS_SCOPE_BOUNDARIES):
-        if _is_rs_receiver_after(sub, ident, after_byte):
+    body_nodes = tuple(iter_cst_nodes(body))
+    cmd_ids = _expand_rs_cmd_ids(ident, body_nodes)
+    for sub in body_nodes:
+        if any(_is_rs_receiver_after(sub, cid, after_byte) for cid in cmd_ids):
             _append_rs_chain_arg_tokens(sub, env, tokens)
 
 
@@ -776,49 +788,31 @@ def _rs_cmd_waits_without_timeout(call: ts.Node) -> bool:
     )
 
 
+def _rs_disc(code_id: str, span: SourceSpan, message: str, remediation: str) -> RawDiscrepancy:
+    return RawDiscrepancy(code_id=code_id, location=span, message=message, remediation=remediation)
+
+
 def _check_rs_call_injection(
-    span: SourceSpan,
-    call: ts.Node,
-    callee: str,
-    args_txt: str,
-    env: _RsExecEnv,
+    span: SourceSpan, call: ts.Node, callee: str, args_txt: str, env: _RsExecEnv
 ) -> list[RawDiscrepancy]:
     out: list[RawDiscrepancy] = []
     if callee.lstrip(":") in _RS_BANNED_FFI_CALLS:
-        out.append(
-            RawDiscrepancy(
-                code_id="JBC-SEC-001",
-                location=span,
-                message=f"Prohibited FFI or unsafe bit cast '{callee}()' violates JBC-SEC-001.",
-                remediation="Use safe TryFrom/From conversions or statically verified Rust APIs.",
-            )
-        )
+        msg = f"Prohibited FFI or unsafe bit cast '{callee}()' violates JBC-SEC-001."
+        rem = "Use safe TryFrom/From conversions or statically verified Rust APIs."
+        out.append(_rs_disc("JBC-SEC-001", span, msg, rem))
     if callee.endswith((".execute", ".query")) and _rs_arg_is_formatted_sql_alias(call, args_txt):
-        out.append(
-            RawDiscrepancy(
-                code_id="JBC-SEC-001",
-                location=span,
-                message="SQL sink receives dynamically formatted query via 'format!(...)'.",
-                remediation="Use parameterized SQL placeholders and bound parameters.",
-            )
-        )
+        msg = "SQL sink receives dynamically formatted query via 'format!(...)'."
+        rem = "Use parameterized SQL placeholders and bound parameters."
+        out.append(_rs_disc("JBC-SEC-001", span, msg, rem))
     if callee.lstrip(":") in _RS_COMMAND_CTORS and _is_rs_command_shell_hazard(call, env):
-        out.append(
-            RawDiscrepancy(
-                code_id="JBC-SEC-001",
-                location=span,
-                message='Shell call \'Command::new("sh").arg("-c")\' enables injection.',
-                remediation="Invoke target binary directly with explicit argument vectors.",
-            )
-        )
+        msg = 'Shell call \'Command::new("sh").arg("-c")\' enables injection.'
+        rem = "Invoke target binary directly with explicit argument vectors."
+        out.append(_rs_disc("JBC-SEC-001", span, msg, rem))
     return out
 
 
 def _check_rs_call_resources(
-    span: SourceSpan,
-    call: ts.Node,
-    callee: str,
-    in_test: bool,
+    span: SourceSpan, call: ts.Node, callee: str, in_test: bool
 ) -> list[RawDiscrepancy]:
     out: list[RawDiscrepancy] = []
     tail = callee.rsplit(".", maxsplit=1)[-1].rsplit("::", maxsplit=1)[-1]
@@ -827,30 +821,32 @@ def _check_rs_call_resources(
         and callee.lstrip(":") in _RS_COMMAND_CTORS
         and _rs_cmd_waits_without_timeout(call)
     ):
+        msg = f"Blocking subprocess '{callee}()' waits without a bounded timeout."
         out.append(
-            RawDiscrepancy(
-                code_id="JBC-FLT-003",
-                location=span,
-                message=f"Blocking subprocess '{callee}()' waits without a bounded timeout.",
-                remediation="Use wait_timeout(...) or tokio::time::timeout(...) around execution.",
+            _rs_disc(
+                "JBC-FLT-003",
+                span,
+                msg,
+                "Use wait_timeout(...) or tokio::time::timeout(...) around execution.",
             )
         )
     if callee in {"reqwest::get", "TcpStream::connect", "std::net::TcpStream::connect"}:
+        msg = f"Blocking/network call '{callee}()' omits an explicit timeout."
         out.append(
-            RawDiscrepancy(
-                code_id="JBC-FLT-003",
-                location=span,
-                message=f"Blocking/network call '{callee}()' omits an explicit timeout.",
-                remediation="Use Client::builder().timeout(...) or connect_timeout(...).",
+            _rs_disc(
+                "JBC-FLT-003",
+                span,
+                msg,
+                "Use Client::builder().timeout(...) or connect_timeout(...).",
             )
         )
     if callee in {"std::mem::forget", "mem::forget"}:
         out.append(
-            RawDiscrepancy(
-                code_id="JBC-FLT-003",
-                location=span,
-                message="'mem::forget()' intentionally leaks RAII Drop cleanup.",
-                remediation="Allow deterministic Drop execution at scope exit.",
+            _rs_disc(
+                "JBC-FLT-003",
+                span,
+                "'mem::forget()' intentionally leaks RAII Drop cleanup.",
+                "Allow deterministic Drop execution at scope exit.",
             )
         )
     if (
@@ -858,12 +854,13 @@ def _check_rs_call_resources(
         and call.parent is not None
         and call.parent.type == "expression_statement"
     ):
+        msg = f"Detached '{callee}()' drops JoinHandle without supervision."
         out.append(
-            RawDiscrepancy(
-                code_id="JBC-FLT-005",
-                location=span,
-                message=f"Detached '{callee}()' drops JoinHandle without supervision.",
-                remediation="Track tasks inside a tokio::task::JoinSet or thread::scope.",
+            _rs_disc(
+                "JBC-FLT-005",
+                span,
+                msg,
+                "Track tasks inside a tokio::task::JoinSet or thread::scope.",
             )
         )
     is_slurp = callee in _RS_UNBOUNDED_FS_CALLS or tail in {"read_to_end", "read_to_string"}

@@ -116,6 +116,22 @@
         "jezz.agents.specialist_board.JBC_STATUTORY_BRIEF",
         "jezz.evals.tasks.build_agent_testing_matrix"
       ]
+    },
+    {
+      "mandate_id": "MND-R5-RT-CODES-AND-SMT",
+      "title": "Close Round-5 red-team JBC-SEC-001 polyglot container/scope/wrapper and Z3 invariant bypasses",
+      "artifact_digest": "6932a8a7747ec7ed36ff49e2f04616ac3b24d28fd8a9e9471601bcb1e50fd624",
+      "invariants": [
+        "INV-0509 (tests.test_fifth_review_redteam.test_rt_01_python_sec001_rebind_aliasing_scope_and_helpers): Python JBC-SEC-001 invalidates multi-bound, chained-assign, unpacked, subscript-mutated, aliased, and lambda-shadowed containers/strings, scopes sym_aliases lexically without sibling-function poisoning, chains nested closures, and resolves helper defaults/kwargs in callee scope.",
+        "INV-0510 (tests.test_fifth_review_redteam.test_rt_02_polyglot_sec001_wrappers_and_ts_go_rust_containers): Polyglot JBC-SEC-001 kernel and TS/Go/Rust scanners block npx/bunx/pipx language runtimes, multi-S and bundled -iS env flags, sudo/doas shell flags, taskset --cpu-list=, node --test dynamic flags and attached -e/-p/-r, git clone -u, and cross-scope parameter/rebind/index-write/Cmd.Path/<Command>::new/&mut split-chain bypasses.",
+        "INV-0511 (tests.test_fifth_review_redteam.test_rt_03_smt_invariant_walrus_unbound_reexport_and_reflection): Z3 @icontract.invariant proofs fail closed (UNPROVED_OPAQUE) on walrus mutations in leading __init__ guards, unbound class-method escapes, cross-module ImportFrom subclass re-exports, unresolved-base mutators, bound 2-arg __setattr__, getattr('__dict__'), builtins.setattr attribute escapes, and parameter-shadowed setattr keys."
+      ],
+      "contract_symbols": [
+        "jezz.codes.rules_sec_obs.check_sec_001",
+        "jezz.codes.dep_graph.has_shell_exec_vector",
+        "jezz.codes.cohesion.collect_external_attr_mutations",
+        "jezz.codes.smt.prove_workspace_contracts"
+      ]
     }
   ],
   "architectural_notes": [],

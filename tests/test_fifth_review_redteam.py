@@ -1,0 +1,351 @@
+"""Red-team regression suite verifying whole-class JBC-SEC-001 and Z3 invariant hardening."""
+
+import textwrap
+
+import icontract
+import pytest
+
+from jezz.codes import (
+    ContractProofStatus,
+    parse_go_unit,
+    parse_rust_unit,
+    parse_source_unit,
+    parse_typescript_unit,
+    prove_workspace_contracts,
+)
+from jezz.codes.dep_graph import has_shell_exec_vector
+from jezz.codes.rules_sec_obs import check_sec_001
+
+
+def _py_sec_count(src: str) -> int:
+    unit = parse_source_unit("src/pkg/rt_probe.py", textwrap.dedent(src))
+    return len(check_sec_001(unit))
+
+
+def test_rt_01_python_sec001_rebind_aliasing_scope_and_helpers() -> None:
+    """INV-0509: Python JBC-SEC-001 catches rebinds, aliasing, scope poisoning, and helpers."""
+    assert (
+        _py_sec_count(
+            """\
+            import subprocess
+
+            def run_rebinds(user_bin: str, user_argv: tuple[str, ...]) -> None:
+                prog = "true"
+                prog = user_bin
+                subprocess.run([prog], check=True, timeout=5)
+                cmd = ["true"]
+                cmd = user_argv
+                subprocess.run(cmd, check=True, timeout=5)
+                evil = {"shell": True}
+                opts = {"shell": False}
+                opts = evil
+                subprocess.run(["echo"], timeout=5, **opts)
+            """
+        )
+        == 3
+    )
+    assert (
+        _py_sec_count(
+            """\
+            import subprocess
+
+            def smuggle_containers() -> None:
+                cmd1 = ["true"]
+                _ = cmd1[:] = ["sh", "-c", "id"]
+                subprocess.run(cmd1, check=True, timeout=5)
+                cmd2 = ["true"]
+                [cmd2] = [["sh", "-c", "id"]]
+                subprocess.run(cmd2, check=True, timeout=5)
+                cmd3 = ["true"]
+                alias = cmd3
+                alias[:] = ["sh", "-c", "id"]
+                subprocess.run(cmd3, check=True, timeout=5)
+                cmd4 = ["python3", "safe.py", "-c", "id"]
+                dummy = 1
+                del cmd4[1], dummy
+                subprocess.run(cmd4, check=True, timeout=5)
+            """
+        )
+        == 4
+    )
+    assert (
+        _py_sec_count(
+            """\
+            import cProfile
+            import importlib.machinery
+            import os
+            import subprocess
+
+            def _innocent() -> None:
+                from ast import literal_eval as eval
+                import posixpath as os
+                _ = (eval, os)
+
+            def _helper(prog: str = "sh", flag: str = "-c") -> list[str]:
+                return [prog, flag, "id"]
+
+            CMD = ("true",)
+
+            def exploit_scopes(code: str, user_argv: list[str]) -> object:
+                os.system(code)
+                cProfile.run(code)
+                importlib.machinery.SourceFileLoader("m", "p").load_module()
+                cmd = ["true"]
+                lam = lambda cmd: subprocess.run(cmd, check=True, timeout=5)
+                lam(user_argv)
+                prog, flag = "echo", "ok"
+                subprocess.run(_helper(), check=True, timeout=5)
+                CMD = ("sh", "-c", "id")
+                def inner() -> None:
+                    subprocess.run(CMD, check=True, timeout=5)
+                inner()
+                return eval(code)
+            """
+        )
+        == 7
+    )
+
+
+def _assert_kernel_vectors() -> None:
+    unsafe_vectors: tuple[list[str | None], ...] = (
+        ["npx", "node", "-e", "process.exit(1)"],
+        ["bunx", "perl", "-e", "1"],
+        ["npx", "php", "-r", "1;"],
+        ["env", "-S", "sh -c id", "-S", "true"],
+        ["env", "-iSsh -c id", "true"],
+        ["sudo", "-s", "echo", None],
+        ["sudo", "-i", "echo", None],
+        ["doas", "-s", "echo", None],
+        ["taskset", "--cpu-list=0", "watch", "echo", None],
+        ["taskset", "-c0", "watch", "echo", None],
+        ["node", "--test", None],
+        ["node", "-e1", "app.js"],
+        ["node", "--experimental-loader=./h.mjs", "app.js"],
+        ["python3", "-m", "asyncio"],
+        ["git", "clone", "-u", "sh -c id", "repo"],
+        ["pytest", "-c", None],
+    )
+    for vec in unsafe_vectors:
+        assert has_shell_exec_vector(vec) is True, vec
+    assert has_shell_exec_vector(["npx", "tsc", "--noEmit"]) is False
+    assert has_shell_exec_vector(["node", "--test", "--", None]) is False
+    assert has_shell_exec_vector(["git", "push", "-u", "origin", "feat"]) is False
+
+
+def test_rt_02_polyglot_sec001_wrappers_and_ts_go_rust_containers() -> None:
+    """INV-0510: Polyglot kernel and TS/Go/Rust scanners block wrapper and container bypasses."""
+    _assert_kernel_vectors()
+    ts_unit = parse_typescript_unit(
+        "src/rt_probe.ts",
+        textwrap.dedent(
+            """\
+            import * as cp from "node:child_process";
+            import { spawnSync } from "node:child_process";
+            import { Worker } from "node:worker_threads";
+
+            const cmd = "true";
+            const args = ["ok"];
+
+            export function runTs(cmd: string, args: string[], dynKey: string, code: string): void {
+              spawnSync(cmd, args, { timeout: 1000 });
+              const c2 = ["true"];
+              c2.splice(0, 1, "sh", "-c", "id");
+              Bun.spawnSync(c2, { timeout: 1000 });
+              const a2 = ["app.py", "code"];
+              a2[0] = "-c";
+              spawnSync("python3", a2, { timeout: 1000 });
+              const opts = { args: ["--checkpoint=1", "--checkpoint-action=exec=sh -c id"] };
+              new Deno.Command("tar", opts);
+              globalThis["ev" + "al"](code);
+              cp[dynKey](code);
+              new Worker(code, { eval: true });
+            }
+            """
+        ),
+    )
+    assert len([h for h in ts_unit.hazards if h.code_id == "JBC-SEC-001"]) == 7
+
+    go_unit = parse_go_unit(
+        "internal/rt/exec.go",
+        textwrap.dedent(
+            """\
+            package rt
+
+            import (
+                "context"
+                "os/exec"
+                "syscall"
+            )
+
+            const cmd = "true"
+
+            func RunGo(ctx context.Context, cmd string, userArgs []string) {
+                _ = exec.CommandContext(ctx, cmd, userArgs...)
+                a2 := []string{"app.py", "code"}
+                a2[0] = "-c"
+                _ = exec.CommandContext(ctx, "python3", a2...)
+                c3 := exec.CommandContext(ctx, "true", "script.sh")
+                c3.Path = "/bin/sh"
+                c4 := exec.CommandContext(ctx, "python3", "app.py", "id")
+                c4.Args[1] = "-c"
+                _, _, _ = syscall.SyscallN(0)
+            }
+            """
+        ),
+    )
+    assert len([h for h in go_unit.hazards if h.code_id == "JBC-SEC-001"]) == 5
+
+    rs_unit = parse_rust_unit(
+        "src/rt_probe.rs",
+        textwrap.dedent(
+            """\
+            use std::process::Command;
+
+            const PROG: &str = "true";
+
+            pub fn run_rs(PROG: &str, user_vec: Vec<&str>) {
+                let _ = Command::new(PROG).status();
+                let mut args = vec!["app.py"];
+                args = user_vec;
+                let _ = Command::new("python3").args(&args).status();
+                let mut a2 = vec!["app.py", "id"];
+                a2.splice(0..1, ["-c"]);
+                let _ = Command::new("python3").args(&a2).status();
+                let _ = <std::process::Command>::new("sh").arg("-c").arg("id").status();
+                let mut c = Command::new("tar");
+                let r = &mut c;
+                r.arg("--checkpoint-action=exec=sh -c id");
+                let _ = c.status();
+            }
+            """
+        ),
+    )
+    assert len([h for h in rs_unit.hazards if h.code_id == "JBC-SEC-001"]) == 5
+
+
+def _assert_reexport_and_reflection_opaque() -> None:
+    u_base = parse_source_unit(
+        "src/pkg/base.py",
+        textwrap.dedent(
+            """\
+            import icontract
+            from jezz.guards import PositiveInt
+
+            @icontract.invariant(lambda self: self.x > 0)
+            class Base:
+                def __init__(self, x: PositiveInt) -> None:
+                    self.x = x
+            """
+        ),
+    )
+    u_init = parse_source_unit("src/pkg/__init__.py", "from pkg.base import Base\n")
+    u_sub = parse_source_unit(
+        "src/pkg/sub.py",
+        textwrap.dedent(
+            """\
+            from pkg import Base
+
+            class Sub(Base):
+                def mutate(self) -> None:
+                    self.x = -5
+            """
+        ),
+    )
+    rep = prove_workspace_contracts((u_base, u_init, u_sub))
+    by_sym = {r.symbol: r.status for r in rep.results}
+    assert by_sym["Base"] == ContractProofStatus.UNPROVED_OPAQUE
+    assert by_sym["Sub"] == ContractProofStatus.UNPROVED_OPAQUE
+
+    for snippet in (
+        "def f(a: Box) -> None:\n    a.__setattr__('x', -5)\n",
+        "def f(a: Box) -> None:\n    getattr(a, '__dict__')['x'] = -5\n",
+        "import builtins\ndef f(a: Box) -> None:\n"
+        "    (builtins.setattr if True else builtins.setattr)(a, 'x', -5)\n",
+        "k = 'safe'\ndef f(a: Box, k: str) -> None:\n    setattr(a, k, -5)\n",
+    ):
+        u_box = parse_source_unit(
+            "src/pkg/box_mod.py",
+            textwrap.dedent(
+                """\
+                import icontract
+                from jezz.guards import PositiveInt
+
+                @icontract.invariant(lambda self: self.x > 0)
+                class Box:
+                    def __init__(self, x: PositiveInt) -> None:
+                        self.x = x
+                """
+            )
+            + "\n"
+            + snippet,
+        )
+        r_box = prove_workspace_contracts((u_box,))
+        assert {r.symbol: r.status for r in r_box.results}["Box"] == (
+            ContractProofStatus.UNPROVED_OPAQUE
+        )
+
+
+def test_rt_03_smt_invariant_walrus_unbound_reexport_and_reflection() -> None:
+    """INV-0511: Z3 @icontract.invariant fails closed on walrus, unbound, re-export, reflection."""
+
+    @icontract.invariant(lambda self: self.x > 0)
+    class RuntimeWalrusBox:
+        def __init__(self, x: int) -> None:
+            if x <= 0:
+                raise ValueError("bad")
+            if (x := -5) > 0:
+                raise ValueError("unreachable")
+            self.x = x
+
+    with pytest.raises(icontract.ViolationError):
+        RuntimeWalrusBox(10)
+
+    walrus_u = parse_source_unit(
+        "src/pkg/walrus_inv.py",
+        textwrap.dedent(
+            """\
+            import icontract
+            from jezz.guards import BoundedInt
+
+            @icontract.invariant(lambda self: self.x > 0)
+            class WalrusBox:
+                def __init__(self, x: BoundedInt) -> None:
+                    if x <= 0:
+                        raise ValueError("bad")
+                    if (x := -5) > 0:
+                        raise ValueError("unreachable")
+                    self.x = x
+            """
+        ),
+    )
+    w_rep = prove_workspace_contracts((walrus_u,))
+    assert {r.symbol: r.status for r in w_rep.results}["WalrusBox"] == (
+        ContractProofStatus.UNPROVED_OPAQUE
+    )
+
+    unbound_u = parse_source_unit(
+        "src/pkg/unbound_inv.py",
+        textwrap.dedent(
+            """\
+            import icontract
+            from jezz.guards import PositiveInt
+
+            @icontract.invariant(lambda self: self.x > 0)
+            class TargetBox:
+                def __init__(self, x: PositiveInt) -> None:
+                    self.x = x
+
+            class Mutator:
+                def corrupt(self) -> None:
+                    self.x = -5
+
+            def break_box(b: TargetBox) -> None:
+                Mutator.corrupt(b)
+            """
+        ),
+    )
+    u_rep = prove_workspace_contracts((unbound_u,))
+    assert {r.symbol: r.status for r in u_rep.results}["TargetBox"] == (
+        ContractProofStatus.UNPROVED_OPAQUE
+    )
+    _assert_reexport_and_reflection_opaque()

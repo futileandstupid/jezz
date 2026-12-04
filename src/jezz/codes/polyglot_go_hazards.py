@@ -391,19 +391,57 @@ def _record_go_cmd_or_ctx_rhs(
         acc.raw_cmds.add(lhs)
 
 
+def _record_go_lhs_ambig(lf: ts.Node, ambig: set[str], counts: dict[str, int]) -> None:
+    for ch in lf.named_children:
+        if ch.type == "identifier":
+            k = node_text(ch).strip()
+            counts[k] = counts.get(k, 0) + 1
+        if ch.type == "index_expression" and (op := ch.child_by_field_name("operand")):
+            ambig.add(node_text(op).strip())
+
+
+def _step_go_ambig_node(node: ts.Node, ambig: set[str], counts: dict[str, int]) -> None:
+    if node.type in {"parameter_declaration", "variadic_parameter_declaration"}:
+        ambig.update(node_text(c).strip() for c in node.children_by_field_name("name"))
+        return
+    if node.type in {"const_spec", "var_spec"}:
+        for c in node.children_by_field_name("name"):
+            k = node_text(c).strip()
+            counts[k] = counts.get(k, 0) + 1
+        return
+    if node.type in {"short_var_declaration", "assignment_statement", "range_clause"}:
+        if (lf := node.child_by_field_name("left")) is not None:
+            _record_go_lhs_ambig(lf, ambig, counts)
+        return
+    if (
+        node.type == "call_expression"
+        and _go_callee_name(node) in {"copy", "slices.Insert", "slices.Replace", "slices.Delete"}
+        and (ca := node.child_by_field_name("arguments"))
+        and ca.named_children
+    ):
+        ambig.add(node_text(ca.named_children[0]).strip())
+
+
+def _collect_go_ambig_vars(cst_nodes: Sequence[ts.Node]) -> set[str]:
+    ambig: set[str] = set()
+    counts: dict[str, int] = {}
+    for node in cst_nodes:
+        _step_go_ambig_node(node, ambig, counts)
+    ambig.update(k for k, cnt in counts.items() if cnt > 1)
+    return ambig
+
+
 def _collect_go_exec_env(root: ts.Node) -> _GoExecEnv:
     aliases: dict[str, str] = {}
     str_consts: dict[str, str] = {}
     expr_assigns: list[tuple[str, ts.Node]] = []
     rebinds: list[tuple[str, str]] = []
     cst_nodes = tuple(iter_cst_nodes(root))
-    reassigned = {
-        pair[0]
-        for node in cst_nodes
-        if node.type == "assignment_statement" and (pair := _extract_go_assign_lhs_rhs(node))
-    }
+    reassigned = _collect_go_ambig_vars(cst_nodes)
     for node in cst_nodes:
         _step_go_pass1_node(node, aliases, str_consts, expr_assigns, rebinds)
+    for k in reassigned:
+        str_consts.pop(k, None)
     _propagate_go_rebinds(rebinds, expr_assigns, aliases, str_consts)
     for k in reassigned:
         str_consts.pop(k, None)
@@ -411,6 +449,8 @@ def _collect_go_exec_env(root: ts.Node) -> _GoExecEnv:
     acc = _GoCmdAcc(cmd_paths={}, unbounded_ctxs=set(), raw_cmds=set())
     for node in cst_nodes:
         _step_go_pass2_node(node, aliases, str_consts, slice_lists)
+    for k in reassigned:
+        slice_lists.pop(k, None)
     for lhs, rhs in expr_assigns:
         _record_go_cmd_or_ctx_rhs(lhs, rhs, aliases, str_consts, acc)
     return _GoExecEnv(
@@ -484,14 +524,9 @@ def _check_go_for_node(file_path: str, node: ts.Node, _is_test: bool) -> list[Ra
     body = node.child_by_field_name("body")
     if body is not None and (".Tick(" in node_text(body) or ".tick(" in node_text(body)):
         return []
-    return [
-        _go_disc(
-            "JBC-FLT-004",
-            node_span(file_path, node),
-            "Condition/infinite 'for' loop omits a deterministic '.Tick()' step budget.",
-            "Use 'for range' / bounded index clause or tick a LoopBudget.",
-        )
-    ]
+    msg = "Condition/infinite 'for' loop omits a deterministic '.Tick()' step budget."
+    rem = "Use 'for range' / bounded index clause or tick a LoopBudget."
+    return [_go_disc("JBC-FLT-004", node_span(file_path, node), msg, rem)]
 
 
 def _check_go_goroutine_node(file_path: str, node: ts.Node, _is_test: bool) -> list[RawDiscrepancy]:
@@ -499,14 +534,9 @@ def _check_go_goroutine_node(file_path: str, node: ts.Node, _is_test: bool) -> l
     body_txt = node_text(enclosing_body) if enclosing_body is not None else ""
     if "WaitGroup" in body_txt or ".Add(" in body_txt or "errgroup" in body_txt:
         return []
-    return [
-        _go_disc(
-            "JBC-FLT-005",
-            node_span(file_path, node),
-            "Unstructured 'go' spawn lacks WaitGroup or errgroup lifecycle supervision.",
-            "Coordinate workers with errgroup.WithContext or sync.WaitGroup.",
-        )
-    ]
+    msg = "Unstructured 'go' spawn lacks WaitGroup or errgroup lifecycle supervision."
+    rem = "Coordinate workers with errgroup.WithContext or sync.WaitGroup."
+    return [_go_disc("JBC-FLT-005", node_span(file_path, node), msg, rem)]
 
 
 def _check_go_top_var_node(file_path: str, node: ts.Node, is_test: bool) -> list[RawDiscrepancy]:
@@ -520,14 +550,9 @@ def _check_go_top_var_node(file_path: str, node: ts.Node, is_test: bool) -> list
         v_name = node_text(n_node).strip() if n_node is not None else ""
         if v_name == "_" or v_name.startswith("Err") or "errors.New" in node_text(spec):
             continue
-        out.append(
-            _go_disc(
-                "JBC-OBS-002",
-                node_span(file_path, spec, v_name),
-                f"Package-level mutable 'var {v_name}' introduces global state.",
-                "Use 'const' or pass explicit dependency structs.",
-            )
-        )
+        msg = f"Package-level mutable 'var {v_name}' introduces global state."
+        rem = "Use 'const' or pass explicit dependency structs."
+        out.append(_go_disc("JBC-OBS-002", node_span(file_path, spec, v_name), msg, rem))
     return out
 
 
@@ -536,14 +561,9 @@ def _check_go_unsafe_ptr_node(
 ) -> list[RawDiscrepancy]:
     if node_text(node).strip() != "unsafe.Pointer":
         return []
-    return [
-        _go_disc(
-            "JBC-SEC-001",
-            node_span(file_path, node),
-            "'unsafe.Pointer' bypasses Go type and memory safety.",
-            "Eliminate unsafe pointer cast or attach a narrow CodeVariance.",
-        )
-    ]
+    msg = "'unsafe.Pointer' bypasses Go type and memory safety."
+    rem = "Eliminate unsafe pointer cast or attach a narrow CodeVariance."
+    return [_go_disc("JBC-SEC-001", node_span(file_path, node), msg, rem)]
 
 
 def _is_inside_go_err_if(node: ts.Node) -> bool:
@@ -715,13 +735,9 @@ def _collect_go_command_tokens(args: Sequence[ts.Node], env: _GoExecEnv) -> list
 
 
 def _is_go_exec_shell_hazard(call: ts.Node, callee: str, env: _GoExecEnv) -> bool:
-    if callee in {
-        "plugin.Open",
-        "syscall.Syscall",
-        "syscall.Syscall6",
-        "syscall.RawSyscall",
-        "syscall.RawSyscall6",
-    }:
+    if callee == "plugin.Open" or callee.startswith(
+        ("syscall.Syscall", "syscall.RawSyscall", "unix.Syscall", "unix.RawSyscall")
+    ):
         return True
     args_node = call.child_by_field_name("arguments")
     if args_node is None:
@@ -742,11 +758,7 @@ def _is_go_exec_shell_hazard(call: ts.Node, callee: str, env: _GoExecEnv) -> boo
 
 
 def _check_go_injection_call(
-    span: SourceSpan,
-    call: ts.Node,
-    callee: str,
-    args_txt: str,
-    env: _GoExecEnv,
+    span: SourceSpan, call: ts.Node, callee: str, args_txt: str, env: _GoExecEnv
 ) -> list[RawDiscrepancy]:
     out: list[RawDiscrepancy] = []
     if _is_go_exec_shell_hazard(call, callee, env):
@@ -770,27 +782,16 @@ def _check_go_wire_json_call(
     out: list[RawDiscrepancy] = []
     if callee == "json.NewDecoder":
         fn_body = _enclosing_go_func_body(call)
-        body_txt = node_text(fn_body) if fn_body is not None else ""
-        if "DisallowUnknownFields(" not in body_txt:
-            out.append(
-                _go_disc(
-                    "JBC-SEC-003",
-                    span,
-                    "'json.NewDecoder' used without '.DisallowUnknownFields()'.",
-                    "Call 'dec.DisallowUnknownFields()' before 'dec.Decode(&dst)'.",
-                )
-            )
+        if "DisallowUnknownFields(" not in (node_text(fn_body) if fn_body is not None else ""):
+            msg = "'json.NewDecoder' used without '.DisallowUnknownFields()'."
+            rem = "Call 'dec.DisallowUnknownFields()' before 'dec.Decode(&dst)'."
+            out.append(_go_disc("JBC-SEC-003", span, msg, rem))
     if callee == "json.Unmarshal" and (
         "map[string]" in args_txt or "any" in args_txt or "interface{}" in args_txt
     ):
-        out.append(
-            _go_disc(
-                "JBC-SEC-004",
-                span,
-                "'json.Unmarshal' decodes into untyped map/any target.",
-                "Decode JSON via a strict typed struct with DisallowUnknownFields.",
-            )
-        )
+        msg = "'json.Unmarshal' decodes into untyped map/any target."
+        rem = "Decode JSON via a strict typed struct with DisallowUnknownFields."
+        out.append(_go_disc("JBC-SEC-004", span, msg, rem))
     return out
 
 
@@ -807,65 +808,43 @@ def _check_go_fs_and_path_call(
         "binary_expression",
     }
     if callee in GO_RAW_FS_CALLS and first_arg.type in raw_types:
-        out.append(
-            _go_disc(
-                "JBC-SEC-005",
-                span,
-                f"Filesystem sink '{callee}()' invoked with uncontained raw path.",
-                "Use os.OpenRoot / canonical root containment before file access.",
-            )
-        )
+        msg = f"Filesystem sink '{callee}()' invoked with uncontained raw path."
+        rem = "Use os.OpenRoot / canonical root containment before file access."
+        out.append(_go_disc("JBC-SEC-005", span, msg, rem))
     if callee in {"filepath.Abs", "path.Join", "filepath.Join"} and first_arg.type in {
         "interpreted_string_literal",
         "raw_string_literal",
     }:
         lit = unquote_cst_string(node_text(first_arg))
         if lit.startswith(("/", "~")):
-            out.append(
-                _go_disc(
-                    "JBC-SEC-006",
-                    span,
-                    f"Path helper '{callee}()' anchored on hardcoded literal '{lit[:48]}'.",
-                    "Anchor paths from os.Getwd(), os.UserConfigDir(), or root.",
-                )
-            )
+            msg = f"Path helper '{callee}()' anchored on hardcoded literal '{lit[:48]}'."
+            rem = "Anchor paths from os.Getwd(), os.UserConfigDir(), or root."
+            out.append(_go_disc("JBC-SEC-006", span, msg, rem))
     return out
 
 
 def _check_go_obs_and_vrf_call(
-    span: SourceSpan,
-    callee: str,
-    is_test: bool,
+    span: SourceSpan, callee: str, is_test: bool
 ) -> list[RawDiscrepancy]:
     out: list[RawDiscrepancy] = []
     if not is_test and callee in {"fmt.Print", "fmt.Println", "fmt.Printf", "println", "print"}:
         msg = f"Unstructured '{callee}()' output in production Go module."
-        out.append(
-            _go_disc(
-                "JBC-OBS-001",
-                span,
-                msg,
-                "Emit structured records via 'log/slog' or return typed values.",
-            )
-        )
-    prng_or_env = {"rand.Int", "rand.Intn", "rand.Float64", "os.Setenv", "os.Unsetenv"}
-    if not is_test and callee in prng_or_env:
+        rem = "Emit structured records via 'log/slog' or return typed values."
+        out.append(_go_disc("JBC-OBS-001", span, msg, rem))
+    if not is_test and callee in {
+        "rand.Int",
+        "rand.Intn",
+        "rand.Float64",
+        "os.Setenv",
+        "os.Unsetenv",
+    }:
         msg = f"Global PRNG or process-env mutation via '{callee}()'."
-        out.append(
-            _go_disc(
-                "JBC-OBS-003",
-                span,
-                msg,
-                "Inject seeded math/rand/v2 source or immutable config structs.",
-            )
-        )
+        rem = "Inject seeded math/rand/v2 source or immutable config structs."
+        out.append(_go_disc("JBC-OBS-003", span, msg, rem))
     if callee.endswith((".Skip", ".Skipf", ".SkipNow")):
         msg = f"Skipped Go test '{callee}()' bypasses dynamic verification."
-        out.append(
-            _go_disc(
-                "JBC-VRF-004", span, msg, "Remove t.Skip or register a time-bounded CodeVariance."
-            )
-        )
+        rem = "Remove t.Skip or register a time-bounded CodeVariance."
+        out.append(_go_disc("JBC-VRF-004", span, msg, rem))
     return out
 
 
@@ -892,12 +871,13 @@ def _check_go_cmd_composite_node(
             elif key == "Args":
                 args_toks = _resolve_go_slice_arg(val_node, env)
     if _has_go_path_argv_shell(path_tok, args_toks):
+        msg = "Struct literal 'exec.Cmd{...}' configures shell '-c' execution."
         return [
-            RawDiscrepancy(
-                code_id="JBC-SEC-001",
-                location=node_span(file_path, node),
-                message="Struct literal 'exec.Cmd{...}' configures shell '-c' execution.",
-                remediation="Execute target binary directly with discrete non-shell Args.",
+            _go_disc(
+                "JBC-SEC-001",
+                node_span(file_path, node),
+                msg,
+                "Execute target binary directly with discrete non-shell Args.",
             )
         ]
     return []
@@ -937,38 +917,53 @@ _GO_NODE_SCANNERS: Final[Mapping[str, _GoNodeScanner]] = MappingProxyType(
 )
 
 
-def _check_go_cmd_field_mut(
-    file_path: str,
-    node: ts.Node,
-    env: _GoExecEnv,
-) -> list[RawDiscrepancy]:
-    left = node.child_by_field_name("left")
-    right = node.child_by_field_name("right")
-    if left is None or right is None or not left.named_children or not right.named_children:
-        return []
-    lhs_txt = re.sub(r"\s+", "", node_text(left.named_children[0]))
+def _is_go_cmd_mut_shell(lhs_node: ts.Node, rhs_node: ts.Node, env: _GoExecEnv) -> tuple[str, bool]:
+    lhs_txt = re.sub(r"\s+", "", node_text(lhs_node))
+    if lhs_txt.endswith(".Path"):
+        p_tok = _resolve_go_str_arg(rhs_node, env.aliases, env.str_consts)
+        return lhs_txt, has_shell_exec_vector([p_tok, None])
+    if lhs_node.type == "index_expression" and (op := lhs_node.child_by_field_name("operand")):
+        op_txt = re.sub(r"\s+", "", node_text(op))
+        if op_txt.endswith(".Args"):
+            recv = op_txt.removesuffix(".Args")
+            r_tok = _resolve_go_str_arg(rhs_node, env.aliases, env.str_consts)
+            b_tok = env.cmd_paths.get(recv)
+            is_sh = (
+                _has_go_path_argv_shell(b_tok, [b_tok, r_tok, None])
+                if recv in env.cmd_paths
+                else has_shell_exec_vector([None, r_tok])
+            )
+            return lhs_txt, is_sh
     if not lhs_txt.endswith(".Args"):
-        return []
+        return lhs_txt, False
     recv = lhs_txt.removesuffix(".Args")
     if recv in env.cmd_paths and has_shell_exec_vector([env.cmd_paths[recv]]):
-        return []
-    argv_toks = _resolve_go_slice_arg(right.named_children[0], env)
-    bin_tok = env.cmd_paths.get(recv)
-    is_sh = (
-        _has_go_path_argv_shell(bin_tok, argv_toks)
+        return lhs_txt, False
+    argv_toks = _resolve_go_slice_arg(rhs_node, env)
+    b_tok = env.cmd_paths.get(recv)
+    return lhs_txt, (
+        _has_go_path_argv_shell(b_tok, argv_toks)
         if recv in env.cmd_paths
         else has_shell_exec_vector(argv_toks)
     )
-    if is_sh:
-        return [
-            RawDiscrepancy(
-                code_id="JBC-SEC-001",
-                location=node_span(file_path, node),
-                message=f"Field mutation '{lhs_txt}' configures shell '-c' execution.",
-                remediation="Assign discrete non-shell binary arguments to Cmd.Args.",
-            )
-        ]
-    return []
+
+
+def _check_go_cmd_field_mut(file_path: str, node: ts.Node, env: _GoExecEnv) -> list[RawDiscrepancy]:
+    left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+    if left is None or right is None or not left.named_children or not right.named_children:
+        return []
+    lhs_txt, is_sh = _is_go_cmd_mut_shell(left.named_children[0], right.named_children[0], env)
+    if not is_sh:
+        return []
+    msg = f"Field mutation '{lhs_txt}' configures shell '-c' execution."
+    return [
+        _go_disc(
+            "JBC-SEC-001",
+            node_span(file_path, node),
+            msg,
+            "Assign discrete non-shell binary arguments to Cmd.Args.",
+        )
+    ]
 
 
 @jezz_callable
