@@ -2,6 +2,7 @@
 
 import functools
 import inspect
+import re
 from collections.abc import Callable, Mapping
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
@@ -50,6 +51,49 @@ type NonNegativeInt = Annotated[int, Field(ge=0, le=1_000_000_000_000_000_000)]
 type PositiveInt = Annotated[int, Field(ge=1, le=1_000_000_000_000_000_000)]
 type BoundedInt = Annotated[int, Field(ge=-1_000_000_000_000_000, le=1_000_000_000_000_000)]
 type FiniteFloat = Annotated[float, Field(ge=-1e18, le=1e18, allow_inf_nan=False)]
+
+
+def _words(spec: str) -> frozenset[str]:
+    return frozenset(spec.split())
+
+
+TRACKED_BARE_BUILTINS: Final[frozenset[str]] = _words(
+    "__builtins__ __import__ breakpoint compile delattr eval exec getattr globals "
+    "map open print setattr vars"
+)
+TRACKED_MODULE_ROOTS: Final[frozenset[str]] = _words(
+    "_ctypes _pickle _tkinter asyncio atexit bdb builtins cProfile cffi cloudpickle code "
+    "codeop concurrent contextlib ctypes dill doctest functools httpx icontract importlib io "
+    "joblib json jsonpickle keras mako marshal multiprocessing numpy operator os pandas pdb "
+    "pickle pkgutil profile pty pydantic re requests ruamel runpy sched shelve shutil socket "
+    "subprocess sys tempfile tenacity tensorflow threading timeit tkinter torch trace urllib "
+    "yaml zipimport"
+)
+DANGEROUS_DYNAMIC_ATTR_MODULES: Final[frozenset[str]] = _words(
+    "os subprocess builtins __builtins__ pickle _pickle marshal runpy shelve pty code "
+    "codeop ctypes _ctypes cffi timeit bdb pdb cProfile profile trace tkinter _tkinter "
+    "dill cloudpickle jsonpickle joblib torch numpy pandas ruamel keras tensorflow mako "
+    "pkgutil zipimport threading multiprocessing concurrent sched atexit yaml asyncio "
+    "importlib importlib.util importlib.machinery importlib.import_module import_module "
+    "__import__ __dynamic_sys_module__"
+)
+FORBIDDEN_ALLOWLIST_EXEC_STEMS: Final[frozenset[str]] = _words(
+    "sh bash zsh dash ksh mksh pdksh ash csh tcsh fish yash nu nushell elvish xonsh "
+    "rc es osh oil busybox toybox cmd powershell pwsh $shell $comspec su runuser sg pkexec "
+    "dzdo pfexec env nohup nice time timeout stdbuf setsid caffeinate sudo doas chrt ionice "
+    "taskset xargs command exec awk gawk mawk nawk sed gsed ed ex vi vim nvim emacs expect "
+    "tclsh wish osascript m4 guile racket csi sbcl julia r rscript groovy scala jshell ghci "
+    "runghc erl escript elixir iex gdb lldb pdb watch parallel script screen tmux ssh scp "
+    "sftp socat nc ncat netcat telnet chroot nsenter unshare eval find node nodejs bun deno "
+    "npx bunx pipx uv poetry"
+)
+_INTERPRETER_STEM_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:python(?:\d+(?:\.\d+)*)?|pypy\d*|perl\d*|ruby\d*|lua(?:\d+(?:\.\d+)*)?|php(?:\d+(?:\.\d+)*)?)$"
+)
+_TEST_MEMBER_CONTAINERS: Final[frozenset[str]] = frozenset(
+    {"packages", "apps", "crates", "libs", "services"}
+)
+_PROD_LAYOUT_ROOTS: Final[frozenset[str]] = frozenset({"src", "cmd", "internal", "pkg", "lib"})
 
 
 def _coerce_json_list_to_tuple(value: object) -> object:
@@ -167,6 +211,62 @@ def is_supported_source_path(
     if not include_ambient_dts and lowered.endswith(".d.ts"):
         return False
     return detect_language_for_path(file_path) is not None
+
+
+def _is_ts_test_rel(nm: str, dir_parts: tuple[str, ...]) -> bool:
+    if nm.endswith((".test.ts", ".spec.ts", ".test.tsx", ".spec.tsx")):
+        return True
+    if dir_parts and dir_parts[0] in {"tests", "test", "__tests__"}:
+        return True
+    return "__tests__" in dir_parts
+
+
+def _is_py_or_default_test_rel(nm: str, dir_parts: tuple[str, ...]) -> bool:
+    if not dir_parts:
+        return nm.startswith("test_") or nm.endswith("_test.py") or nm == "conftest.py"
+    if dir_parts[0] in _PROD_LAYOUT_ROOTS:
+        return False
+    if dir_parts[0] in {"tests", "test", "__tests__", "benches"}:
+        return True
+    return bool({"tests", "__tests__"} & set(dir_parts))
+
+
+@jezz_callable
+def is_test_source_path(file_path: IdentifierStr) -> bool:
+    """Return True iff ``file_path`` resides in a canonical language verification suite."""
+    cleaned = file_path.replace("\\", "/").strip("/")
+    if not cleaned:
+        return False
+    low_parts = tuple(p.lower() for p in PurePosixPath(cleaned).parts if p and p != ".")
+    if not low_parts:
+        return False
+    rel = (
+        low_parts[2:]
+        if len(low_parts) >= 3 and low_parts[0] in _TEST_MEMBER_CONTAINERS
+        else low_parts
+    )
+    nm, dir_parts = rel[-1], rel[:-1]
+    lang = detect_language_for_path(nm)
+    if lang == SupportedLanguage.GO:
+        return nm.endswith("_test.go")
+    if lang == SupportedLanguage.RUST:
+        return bool(dir_parts) and dir_parts[0] in {"tests", "benches"}
+    if lang == SupportedLanguage.TYPESCRIPT:
+        return _is_ts_test_rel(nm, dir_parts)
+    return _is_py_or_default_test_rel(nm, dir_parts)
+
+
+@jezz_callable
+def is_forbidden_allowlist_stem(raw_stem: IdentifierStr) -> bool:
+    """Return True iff ``raw_stem`` names a shell, wrapper, or script/code interpreter."""
+    base = raw_stem.strip().replace("\\", "/").rsplit("/", maxsplit=1)[-1].lower()
+    for ext in (".exe", ".cmd", ".bat"):
+        if base.endswith(ext) and len(base) > len(ext):
+            base = base[: -len(ext)]
+            break
+    if not base or base in FORBIDDEN_ALLOWLIST_EXEC_STEMS:
+        return True
+    return _INTERPRETER_STEM_RE.fullmatch(base) is not None
 
 
 type _TypeOrTypeTuple = (

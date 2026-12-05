@@ -37,7 +37,13 @@ from jezz.codes.polyglot_rust_hazards import (
     RS_SCOPE_BOUNDARIES,
     scan_rust_cst_hazards,
 )
-from jezz.guards import IdentifierStr, LoopBudget, SourceCodeText, jezz_callable
+from jezz.guards import (
+    IdentifierStr,
+    LoopBudget,
+    SourceCodeText,
+    is_test_source_path,
+    jezz_callable,
+)
 
 _RS_LANGUAGE: Final[ts.Language] = ts.Language(tree_sitter_rust.language())
 
@@ -160,10 +166,7 @@ def _derive_rs_module_name(file_path: str) -> str:
 
 
 def _is_rs_test_path(file_path: str) -> bool:
-    parts = set(PurePosixPath(file_path.lower()).parts[:-1])
-    if parts & {"tests", "benches"}:
-        return True
-    return PurePosixPath(file_path.lower()).stem.endswith("_test")
+    return is_test_source_path(file_path)
 
 
 def _preceding_attributes(item: ts.Node) -> tuple[str, ...]:

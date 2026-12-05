@@ -39,6 +39,7 @@ from jezz.guards import (
     NonNegativeInt,
     PositiveInt,
     ShortText,
+    is_test_source_path,
     jezz_callable,
 )
 from jezz.methodology.mandate import DependencyScope, EngineeringMandate
@@ -170,13 +171,7 @@ class _ShearSignals:
 
 
 def _is_test_source_path(rel_path: str) -> bool:
-    posix = PurePosixPath(rel_path.strip("/"))
-    if any(seg in {"tests", "test", "__tests__"} for seg in posix.parts[:-1]):
-        return True
-    name = posix.name.lower()
-    if name.startswith("test_") or name.endswith(("_test.py", "_test.go", "_test.rs")):
-        return True
-    return ".test." in name or ".spec." in name
+    return is_test_source_path(rel_path)
 
 
 def _module_slot_for_path(file_path: str, existing_by_path: dict[str, InspectedUnit]) -> str:

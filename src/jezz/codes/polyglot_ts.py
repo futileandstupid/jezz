@@ -40,7 +40,7 @@ from jezz.codes.polyglot_ts_hazards import (
     TS_SCOPE_BOUNDARIES,
     scan_typescript_cst_hazards,
 )
-from jezz.guards import IdentifierStr, SourceCodeText, jezz_callable
+from jezz.guards import IdentifierStr, SourceCodeText, is_test_source_path, jezz_callable
 
 _TS_LANGUAGE: Final[ts.Language] = ts.Language(tree_sitter_typescript.language_typescript())
 _TSX_LANGUAGE: Final[ts.Language] = ts.Language(tree_sitter_typescript.language_tsx())
@@ -140,11 +140,7 @@ def _derive_ts_module_name(file_path: str) -> str:
 
 
 def _is_ts_test_path(file_path: str) -> bool:
-    low = file_path.lower()
-    if low.endswith((".test.ts", ".spec.ts", ".test.tsx", ".spec.tsx")):
-        return True
-    parts = set(PurePosixPath(low).parts[:-1])
-    return bool(parts & {"__tests__", "tests", "test"})
+    return is_test_source_path(file_path)
 
 
 def _step_rel_segment(stack: list[str], seg: str) -> None:
