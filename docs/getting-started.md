@@ -1,4 +1,4 @@
-# Getting Started with `jezz` (`v0.7.1`)
+# Getting Started with `jezz` (`v0.8.0`)
 
 `jezz` can be adopted incrementally across **Python (`.py`)**, **TypeScript (`.ts`/`.tsx`)**, **Rust (`.rs`)**, and **Go (`.go`)**—starting as a zero-config static/symbolic inspector in 30 seconds and scaling up to full 5-phase **Permit-and-Contract Engineering (`PCE`)**.
 
@@ -10,17 +10,17 @@ Run `jezz` directly against any repository via [`uvx`](https://docs.astral.sh/uv
 
 ```bash
 # 1. Inspect any Python, TypeScript, Rust, or Go codebase (add --final to run all 32 JBC v1.3 provisions including dynamic compiler/test gates)
-uvx --from git+https://github.com/futileandstupid/jezz@v0.7.1 jezz inspect .
-uvx --from git+https://github.com/futileandstupid/jezz@v0.7.1 jezz inspect . --final
+uvx --from git+https://github.com/futileandstupid/jezz@v0.8.0 jezz inspect .
+uvx --from git+https://github.com/futileandstupid/jezz@v0.8.0 jezz inspect . --final
 
 # 2. Differential Occupancy Ratchet: gate only files modified on your PR/branch
-uvx --from git+https://github.com/futileandstupid/jezz@v0.7.1 jezz inspect . --changed-since origin/main
+uvx --from git+https://github.com/futileandstupid/jezz@v0.8.0 jezz inspect . --changed-since origin/main
 
 # 3. Discharge @icontract / Pydantic / Zod / Rust / Go contracts via Z3 SMT (add --require-deductive on pure kernels/templates)
-uvx --from git+https://github.com/futileandstupid/jezz@v0.7.1 jezz prove .
+uvx --from git+https://github.com/futileandstupid/jezz@v0.8.0 jezz prove .
 
 # 4. Render interactive Sheet A-1 (Floor Plan) <-> Sheet E-1 (Wiring Schematic) CAD HTML
-uvx --from git+https://github.com/futileandstupid/jezz@v0.7.1 jezz blueprint . --write-html blueprint.html
+uvx --from git+https://github.com/futileandstupid/jezz@v0.8.0 jezz blueprint . --write-html blueprint.html
 ```
 
 ---
@@ -31,7 +31,7 @@ Bootstrap a clean 2-room (`domain` + `gateway`) project pre-wired with closed wi
 
 ```bash
 # Materialize Python, TypeScript, Rust, or Go starter locally
-uvx --from git+https://github.com/futileandstupid/jezz@v0.7.1 jezz init my-service --scaffold typescript
+uvx --from git+https://github.com/futileandstupid/jezz@v0.8.0 jezz init my-service --scaffold typescript
 cd my-service
 npm install && npm run typecheck && npm test
 ```
@@ -51,7 +51,7 @@ Or click **Use this template** on GitHub:
 
 ```yaml
 - name: Enforce Jezz JBC v1.3, Blueprint LVS, and Z3 Contract Proof Gate
-  uses: futileandstupid/jezz@v0.7.1
+  uses: futileandstupid/jezz@v0.8.0
   with:
     mode: ${{ github.event_name == 'pull_request' && 'both' || 'full' }}
     profile: "standard"             # standard | strict_internal
@@ -77,7 +77,7 @@ timeout_sec = 120.0
 Install the workspace-jailed `stdio` MCP server (`21` tools: `16` read-only statutory/Z3/CAD tools including `jbc_preview_source` and `jbc_prove_contracts` plus `5` `ActiveWorkPermit`, custom-code, and telemetry tools) along with `PreToolUse` (`jezz hook pre-tool`), `Stop` (`jezz hook stop`), and optional Git pre-commit lifecycle ratchets:
 
 ```bash
-uvx --from git+https://github.com/futileandstupid/jezz@v0.7.1 jezz init . --pre-commit
+uvx --from git+https://github.com/futileandstupid/jezz@v0.8.0 jezz init . --pre-commit
 ```
 
 ---

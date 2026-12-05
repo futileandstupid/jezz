@@ -441,6 +441,19 @@ def _classify_git(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
     return _classify_git_sub(tail[idx], list(tail[idx + 1 :]))
 
 
+_GH_REL_FLAGS: Final[frozenset[str]] = _words("--target --title -t --notes -n --notes-file -F")
+
+
+def _gh_rel_ok(action: str, rest: Sequence[str]) -> bool:
+    fvals = set(_extract_flag_vals(rest[1:], _GH_REL_FLAGS))
+    return action in {"list", "view"} or (
+        action == "create"
+        and bool(rest)
+        and rest[0].startswith("v")
+        and all(p in fvals for p in _non_flag_args(rest[1:]))
+    )
+
+
 def _classify_gh(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
     g, a, rest = (tail[0], tail[1], tail[2:]) if len(tail) >= 2 else ("", "", ())
     bad_m = _words("--admin -d --delete-branch --merge -m --rebase -r -F --body-file")
@@ -453,14 +466,13 @@ def _classify_gh(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
         is_sq
         or (g == "pr" and a in _words("list view status checks diff create"))
         or (g == "run" and a in _words("list view watch"))
+        or (g == "release" and _gh_rel_ok(a, rest))
         or (g, a) in {("repo", "view"), ("auth", "status")}
     )
-    return (False, (), False) if is_ro else (True, _non_flag_args(tail), True)
+    return _ro_unless(not is_ro, tail)
 
 
-def _classify_jezz_codes_or_learn(
-    sub: str, rest: Sequence[str]
-) -> tuple[bool, tuple[str, ...], bool]:
+def _classify_codes_learn(sub: str, rest: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
     action = rest[0] if rest else ""
     if sub == "codes":
         is_ro = action in {"list", "verify"} or (
@@ -485,7 +497,7 @@ def _classify_jezz(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
         outs = tuple(_extract_flag_vals(rest, frozenset({"--write-html", "--write-json"})))
         return (True, outs, False) if outs else (False, (), False)
     if sub in {"codes", "learn"}:
-        return _classify_jezz_codes_or_learn(sub, rest)
+        return _classify_codes_learn(sub, rest)
     if sub == "benchmark":
         if "--matrix-catalog" in rest:
             return False, (), False
@@ -505,14 +517,13 @@ _PYTEST_BAD_PREF: Final[tuple[str, ...]] = tuple(
 
 def _classify_pytest(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
     has_short = any(t.startswith(("-c", "-p", "-o")) and not t.startswith("--") for t in tail)
-    cov_reps = _extract_flag_vals(tail, frozenset({"--cov-report"}))
-    if (
+    cov = _extract_flag_vals(tail, frozenset({"--cov-report"}))
+    bad = (
         has_short
         or any(t.startswith(_PYTEST_BAD_PREF) for t in tail)
-        or any(not rep.startswith("term") for rep in cov_reps)
-    ):
-        return True, _non_flag_args(tail), True
-    return False, (), False
+        or any(not r.startswith("term") for r in cov)
+    )
+    return _ro_unless(bad, tail)
 
 
 def _classify_mypy(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
@@ -603,19 +614,16 @@ def _classify_scoped_file_op(verb: str, tail: Sequence[str]) -> tuple[bool, tupl
     return True, tuple(pos), True
 
 
-def _classify_grep(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
-    if any(t == "--pre" or t.startswith(("--pre=", "--pre-glob")) for t in tail):
-        return True, _non_flag_args(tail), True
-    return False, (), False
-
-
 def _ro_unless(bad: bool, tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
     return (True, _non_flag_args(tail), True) if bad else (False, (), False)
 
 
-_SEGMENT_DISPATCH: Final[
-    Mapping[str, Callable[[Sequence[str]], tuple[bool, tuple[str, ...], bool]]]
-] = MappingProxyType(
+def _grep_seg(t: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
+    return _ro_unless(any(x == "--pre" or x.startswith(("--pre=", "--pre-glob")) for x in t), t)
+
+
+type _SegFn = Callable[[Sequence[str]], tuple[bool, tuple[str, ...], bool]]
+_SEGMENT_DISPATCH: Final[Mapping[str, _SegFn]] = MappingProxyType(
     {
         "git": _classify_git,
         "gh": _classify_gh,
@@ -624,6 +632,10 @@ _SEGMENT_DISPATCH: Final[
         "mypy": _classify_mypy,
         "ruff": _classify_ruff,
         "npm": _classify_npm,
+        "rg": _grep_seg,
+        "grep": _grep_seg,
+        "egrep": _grep_seg,
+        "fgrep": _grep_seg,
         "sort": lambda t: _ro_unless(any(x.startswith(("-o", "--output")) for x in t), t),
         "find": lambda t: _ro_unless(any(x in _FIND_MUTATING_PRIMARIES for x in t), t),
     }
@@ -637,8 +649,6 @@ def _classify_single_segment(tokens: Sequence[str]) -> tuple[bool, tuple[str, ..
     verb, tail = PurePosixPath(rem[0]).name, rem[1:]
     if verb in _PURE_READONLY_BINS:
         return False, (), False
-    if verb in {"rg", "grep", "egrep", "fgrep"}:
-        return _classify_grep(tail)
     if (handler := _SEGMENT_DISPATCH.get(verb)) is not None:
         return handler(tail)
     if verb in {"tsc", "vitest", "cargo", "go"}:
@@ -653,10 +663,13 @@ def _is_standalone_permit_segment(
 ) -> bool:
     if len(segments) != 1 or redirects:
         return False
-    rem, blocked = _strip_env_and_uv_run(segments[0])
-    if blocked or len(rem) < 2 or PurePosixPath(rem[0]).name != "jezz" or rem[1] != "permit":
-        return False
-    return len(rem) >= 3 and rem[2] in _PERMIT_SUBCOMMANDS
+    rem, bad = _strip_env_and_uv_run(segments[0])
+    return (
+        not bad
+        and len(rem) >= 3
+        and (PurePosixPath(rem[0]).name, rem[1]) == ("jezz", "permit")
+        and rem[2] in _PERMIT_SUBCOMMANDS
+    )
 
 
 @jezz_callable
@@ -836,10 +849,6 @@ def _build_hooks_json(scope: PluginInstallScope) -> str:
     return json.dumps(payload, indent=2) + "\n"
 
 
-def _build_plugin_manifest_json() -> str:
-    return json.dumps({"name": "jezz", "repository": JEZZ_REPO_URL}, indent=2) + "\n"
-
-
 def _write_or_skip_contained(
     anchor_dir: Path, rel_path: str, content: str, *, overwrite: bool, executable: bool = False
 ) -> tuple[bool, str]:
@@ -884,12 +893,10 @@ def _resolve_plugin_target_dir(spec: PluginInstallSpec, resolved_repo: Path) -> 
     return ContainedPath.from_parts(base_global, "plugins/jezz").resolved_path
 
 
-def _install_plugin_bundle(
-    plugin_dir: Path, spec: PluginInstallSpec
-) -> tuple[list[str], list[str]]:
+def _install_bundle(plugin_dir: Path, spec: PluginInstallSpec) -> tuple[list[str], list[str]]:
     plugin_dir.mkdir(parents=True, exist_ok=True)
     files = (
-        ("plugin.json", _build_plugin_manifest_json()),
+        ("plugin.json", json.dumps({"name": "jezz", "repository": JEZZ_REPO_URL}, indent=2) + "\n"),
         ("mcp_config.json", _build_mcp_config_json(spec.scope)),
         ("hooks.json", _build_hooks_json(spec.scope)),
         ("rules/AGENTS.md", _RULES_AGENTS_MD),
@@ -921,10 +928,8 @@ def _maybe_bootstrap_pyproject(resolved_repo: Path, default_model: str) -> tuple
     return True, str(pyproject.resolved_path)
 
 
-def _maybe_install_pre_commit(
-    resolved_repo: Path, *, overwrite: bool
-) -> tuple[bool, str | None, str | None]:
-    if not ContainedPath.from_parts(resolved_repo, ".git").resolved_path.is_dir():
+def _install_pre_commit(repo: Path, *, overwrite: bool) -> tuple[bool, str | None, str | None]:
+    if not ContainedPath.from_parts(repo, ".git").resolved_path.is_dir():
         return False, None, None
     script = (
         "#!/bin/sh\n"
@@ -936,7 +941,7 @@ def _maybe_install_pre_commit(
         'exec "$JEZZ_BIN" inspect "$REPO_ROOT" --staged\n'
     )
     did_write, path_str = _write_or_skip_contained(
-        resolved_repo, ".git/hooks/pre-commit", script, overwrite=overwrite, executable=True
+        repo, ".git/hooks/pre-commit", script, overwrite=overwrite, executable=True
     )
     return (True, path_str, None) if did_write else (False, None, path_str)
 
@@ -946,8 +951,7 @@ def _ensure_target_workspace_dir(spec: PluginInstallSpec) -> Path:
     if spec.scaffold is not None:
         resolved_repo.mkdir(parents=True, exist_ok=True)
     if not resolved_repo.is_dir():
-        msg = f"Target workspace directory does not exist: '{spec.repo_root}'."
-        raise FileNotFoundError(msg)
+        raise FileNotFoundError(f"Target workspace directory does not exist: '{spec.repo_root}'.")
     return resolved_repo
 
 
@@ -967,7 +971,7 @@ def initialize_jezz_workspace(spec: PluginInstallSpec) -> WorkspaceInitReport:
         skipped.extend(s_s)
     plugin_dir = _resolve_plugin_target_dir(spec, repo)
     if plugin_dir is not None:
-        p_w, p_s = _install_plugin_bundle(plugin_dir, spec)
+        p_w, p_s = _install_bundle(plugin_dir, spec)
         written.extend(p_w)
         skipped.extend(p_s)
     py_up, up_p = (
@@ -977,7 +981,7 @@ def initialize_jezz_workspace(spec: PluginInstallSpec) -> WorkspaceInitReport:
     )
     written.extend([up_p] if up_p is not None else [])
     pc_inst, h_w, h_s = (
-        _maybe_install_pre_commit(repo, overwrite=spec.overwrite)
+        _install_pre_commit(repo, overwrite=spec.overwrite)
         if spec.install_pre_commit
         else (False, None, None)
     )
