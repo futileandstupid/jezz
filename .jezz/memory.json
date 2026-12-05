@@ -147,6 +147,18 @@
         "jezz.hooks.is_governed_workspace_path",
         "jezz.methodology.mandate.partition_permit_paths"
       ]
+    },
+    {
+      "mandate_id": "MND-R5-MYPY-AND-WAVE-EXEMPT",
+      "title": "Fix mypy --strict AnnAssign typing in smt/__init__.py and benchmarks/results/wave_*_artifacts exemption",
+      "artifact_digest": "5f4fd98d65d1df45c1f6a7098ff1b63d9a8c1459063d642e1a55cedcec85bffd",
+      "invariants": [
+        "INV-0514 (tests.test_fifth_review_redteam.test_rt_05_patch_headers_exempt_depth_and_test_relpath_lock): is_governed_workspace_path exempts benchmarks/results/wave_35a_artifacts/** while governing src/jezz/wave_35a_artifacts/** and src/jezz/target/**, and _extract_stmt_cls_alias_specs satisfies mypy --strict."
+      ],
+      "contract_symbols": [
+        "jezz.hooks.is_governed_workspace_path",
+        "jezz.codes.smt.prove_workspace_contracts"
+      ]
     }
   ],
   "architectural_notes": [],

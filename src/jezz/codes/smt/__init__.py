@@ -393,6 +393,7 @@ def _extract_stmt_cls_alias_specs(
 ) -> list[tuple[str, tuple[str, ...]]]:
     if isinstance(stmt, ast.ImportFrom):
         return _extract_import_cls_specs(unit, stmt)
+    val: ast.expr | None = None
     if isinstance(stmt, ast.Assign):
         lhs_names, val = [t.id for t in stmt.targets if isinstance(t, ast.Name)], stmt.value
     elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):

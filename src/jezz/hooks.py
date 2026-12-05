@@ -405,6 +405,10 @@ def _is_tamper_protected_path(rel_posix: str) -> bool:
 def _is_exempt_artifact_relpath(norm: str, parts: tuple[str, ...]) -> bool:
     if parts[0] in _ROOT_EXEMPT_SEGMENTS:
         return True
+    if parts[0] == "benchmarks" and any(
+        seg.startswith("wave_") and seg.endswith("_artifacts") for seg in parts[1:]
+    ):
+        return True
     if (
         len(parts) >= 3
         and parts[0] in {"packages", "crates", "apps", "templates"}

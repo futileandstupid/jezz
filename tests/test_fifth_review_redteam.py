@@ -574,6 +574,13 @@ def test_rt_05_patch_headers_exempt_depth_and_test_relpath_lock(tmp_path: Path) 
 
     assert is_governed_workspace_path("src/jezz/target/evil.py") is True
     assert is_governed_workspace_path("src/jezz/dist/evil.py") is True
+    assert is_governed_workspace_path("src/jezz/wave_35a_artifacts/evil.py") is True
+    assert (
+        is_governed_workspace_path(
+            "benchmarks/results/wave_35a_artifacts/gemini_hydrogen/sdd_prose/x.py"
+        )
+        is False
+    )
     assert is_governed_workspace_path("target/debug/deps/foo.rs") is False
     assert is_governed_workspace_path("packages/jezz-blueprint/dist/index.js") is False
     assert is_governed_workspace_path("src/jezz/__pycache__/mod.cpython-314.pyc") is False
