@@ -23,9 +23,10 @@ specifications.
      symbols and pairwise-disjoint `ModuleWriteScope`s; evaluate package/compartment placement
      with `jbc_assess_lot_line` when introducing new capabilities.
 2. **Phase II — WorkPermit Lease (`BHV-03 BIND_CODES` / `BHV-04 INSPECT_CODE`):**
-   - Open an `ActiveWorkPermit` via `pce_open_permit` (`jezz permit open`) to unlock `test_files`
-     under `PreToolUse` enforcement. Inspect baseline compliance with `jbc_inspect_workspace`,
-     `jbc_inspect_differential`, `jbc_extract_blueprint`, or `jbc_query_ast_graph`.
+   - Open an `ActiveWorkPermit` via `pce_open_permit` (`jezz permit open`; query state with
+     `pce_permit_status`) to unlock `test_files` under `PreToolUse` enforcement. Inspect
+     baseline compliance with `jbc_inspect_workspace`, `jbc_inspect_differential`,
+     `jbc_extract_blueprint`, or `jbc_query_ast_graph`.
 3. **Phase III — Contract & `RED` Instrumentation (`BHV-14 SPECIFY` / `BHV-15 INSTRUMENT`):**
    - Follow archetype bifurcation (`build_abductive_bugfix_graph` reproduction-first `RED` proof on
      defects vs. `build_greenfield_contract_first_graph` contract + property-suite synthesis).
@@ -40,7 +41,8 @@ specifications.
 5. **Phase V — Occupancy Seal (`BHV-18` / `BHV-19` / `BHV-21`):**
    - Seal the active permit via `pce_seal_permit` (`jezz permit seal`), confirm zero unwaived
      `JBC` + custom code violations via `jbc_inspect_differential`, deductive Z3 contract proofs
-     via `jbc_prove_contracts`, and dynamic ecosystem gates.
+     via `jbc_prove_contracts`, and audit full 5-phase dossiers/graphs via `jbc_audit_dossier`
+     and `jbc_verify_behavior_graph` alongside dynamic ecosystem gates.
 
 ## Mode 2: Autonomous `jezz` CLI Delegation
 

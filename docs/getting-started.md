@@ -74,7 +74,7 @@ timeout_sec = 120.0
 
 ### Interactive Coding-Agent Guardrails (Antigravity, Claude Code, Cursor, JetBrains)
 
-Install the read-only `stdio` MCP server (`14` tools including pre-write `jbc_preview_source` and `jbc_prove_contracts`) plus optional Git pre-commit / Stop lifecycle ratchets:
+Install the workspace-jailed `stdio` MCP server (`21` tools: `16` read-only statutory/Z3/CAD tools including `jbc_preview_source` and `jbc_prove_contracts` plus `5` `ActiveWorkPermit`, custom-code, and telemetry tools) along with `PreToolUse` (`jezz hook pre-tool`), `Stop` (`jezz hook stop`), and optional Git pre-commit lifecycle ratchets:
 
 ```bash
 uvx --from git+https://github.com/futileandstupid/jezz@v0.7.1 jezz init . --pre-commit

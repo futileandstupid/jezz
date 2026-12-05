@@ -26,8 +26,8 @@ uv run jezz prove templates/rust --require-deductive
 uv run jezz prove templates/go --require-deductive
 uv run jezz prove . --symbol extract_secret_scheme --symbol compute_cache_hit_ratio --require-deductive
 
-# 4. Verify polyglot starter templates, reproducibility suite, and external audit regressions
-uv run pytest tests/test_track28_polyglot_templates.py tests/test_track29_repro_and_examples.py tests/test_post_v070_audit_findings.py tests/test_third_review_remediation.py tests/test_fourth_review_remediation.py
+# 4. Verify polyglot starter templates, reproducibility suite, 5-archetype matrix, and external audit regressions
+uv run pytest tests/test_track28_polyglot_templates.py tests/test_track29_repro_and_examples.py tests/test_track35_testing_matrix_and_rubric.py tests/test_post_v070_audit_findings.py tests/test_third_review_remediation.py tests/test_fourth_review_remediation.py tests/test_fifth_review_remediation.py tests/test_fifth_review_redteam.py
 ```
 
 ### Committed Machine-Emitted `Wave 35A` (`N = 20`), `Wave 21E` (`N = 144`), `Wave 21D` (`N = 144`), `Wave 21C` (`N = 144`), & Archived `Wave 21B` (`N = 48`) Artifacts
@@ -71,6 +71,7 @@ Live head-to-head trials pit **Control Arm (Tool-Enabled `Prose SDD` — `spec.m
 | **`smoke`** (`1` lang, `1` trial) | Go (`2` cases) | `4` | `uv run jezz benchmark /tmp/jezz-bench --language go --model antigravity:gemini-4-hydrogen-medium --seed 20261202 --write-artifacts-dir /tmp/jezz-bench/artifacts` |
 | **`full`** (`4` langs, `1` trial) | Python + TS + Rust + Go (`12` cases) | `24` | `uv run jezz benchmark /tmp/jezz-bench --language all --model antigravity:gemini-4-hydrogen-medium --seed 20261202` |
 | **`wave_21e`** (`4` langs, `3` trials $\times$ `2` suites) | All `12` cases $\times$ `3` trials | `144` | See [`docs/track-21-polyglot-live-benchmark.md`](../docs/track-21-polyglot-live-benchmark.md#5-reproducible-multi-trial-4-language-cli-commands) (`--trials 3 --seed 20261202 --sdd-require-verify --write-artifacts-dir`) |
+| **`wave_35a`** (`5` archetypes $\times$ `2` suites, `45/30/15/10` rubric) | All `5` matrix archetypes | `20` | See [`docs/track-35-matrix-live-benchmark.md`](../docs/track-35-matrix-live-benchmark.md#4-reproducible-cli-command) (`--matrix --rubric --seed 20261204 --sdd-require-verify --write-artifacts-dir`) |
 
 ---
 

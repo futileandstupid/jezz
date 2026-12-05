@@ -868,7 +868,7 @@ def build_work_permit_mcp_tool_specs(
         (
             "pce_seal_permit",
             "Seal Active PCE WorkPermit",
-            "Verify GREEN tests, differential JBC occupancy, and Z3 proofs to archive dossier.",
+            "Verify GREEN tests, differential JBC occupancy, and Z3 proofs to archive receipt.",
             False,
             _make_seal_permit_handler(anchor_root, sup),
         ),

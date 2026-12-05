@@ -50,7 +50,7 @@ uvx --from git+https://github.com/futileandstupid/jezz@v0.7.1 jezz init my-servi
 
 ## Headline Empirical Results ([Reproduce Independently](benchmarks/README.md))
 
-Across **`569` controlled A/B workspace builds** (`Tracks 4, 10, & 21`, plus `10` `Track 7` cache-ablation builds; including **`432` stochastic multi-trial Gemini 4 builds across `Wave 21C` (optional SDD verify), `Wave 21D` (`--sdd-require-verify` validator), and `Wave 21E` (explicit mandatory Stage 4 prompt + `--sdd-require-verify`)** with seeded held-out property oracles (`--seed 20261202`) and `432` committed workspaces/SHA-256 transcripts plus **`48` archived single-trial `Wave 21B` Claude 5.5 builds**) and **`8.27M` LOC of 40-SHA-pinned brownfield OSS audits** (`896.7K` LOC across `11` repos in `--tier full` + `7.37M` LOC in `kirodotdev/KiroCrew` in `--tier monorepo`):
+Across **`569` controlled A/B workspace builds** (`Tracks 4, 10, & 21`, plus **`20` 5-archetype matrix & weighted-rubric A/B builds in `Wave 35A`** [`Track 35`](docs/track-35-matrix-live-benchmark.md) and `10` `Track 7` cache-ablation builds; including **`432` stochastic multi-trial Gemini 4 builds across `Wave 21C` (optional SDD verify), `Wave 21D` (`--sdd-require-verify` validator), and `Wave 21E` (explicit mandatory Stage 4 prompt + `--sdd-require-verify`)** with seeded held-out property oracles (`--seed 20261202`) and `432` committed workspaces/SHA-256 transcripts plus **`48` archived single-trial `Wave 21B` Claude 5.5 builds**) and **`8.27M` LOC of 40-SHA-pinned brownfield OSS audits** (`896.7K` LOC across `11` repos in `--tier full` + `7.37M` LOC in `kirodotdev/KiroCrew` in `--tier monorepo`):
 
 | Metric (`3` Trials $\times$ `12` Cases $\times$ `2` Gemini 4 Suites per Wave; `N = 432` Across `Waves 21C, 21D, & 21E`) | Control `SDD`: Optional Verify (`Wave 21C`, `N=72`) | Control `SDD`: Validator Retry (`Wave 21D`, `N=72`) | Control `SDD`: Mandatory Prompt + Verify (`Wave 21E`, `N=72`) | Treatment `jezz` `PCE` (`21C` `N=72` · **`21D` `N=72`** · **`21E` `N=72`**) |
 | :--- | :---: | :---: | :---: | :---: |
@@ -87,7 +87,7 @@ Verify all `304` published claims (including favorable/unfavorable cost deltas a
 ## Documentation & Empirical Reports
 
 - **Guides & Reference:** [Getting Started](docs/getting-started.md) · [CLI, MCP, `jezz.toml`, & Action Reference](docs/cli-and-mcp-reference.md) · [JBC v1.3 Codebook Manual](docs/jbc-codebook-reference.md) · [Ecosystem Landscape Comparison](docs/landscape-comparison.md) · [Interactive CAD Blueprint](docs/interactive-blueprint.md) · [Primary-Source Bibliography](docs/references.md)
-- **Empirical Field Trials & Benchmarks:** [White Paper](docs/whitepaper.md) · [Reproducibility Suite](benchmarks/README.md) · [Track 2 (`7.97M` Python LOC / `12`-Repo Lockfile)](docs/track-2-brownfield-field-trial.md) · [Track 4 (Python A/B Waves 4A–4E)](docs/track-4-sdd-vs-pce-benchmark.md) · [Track 5 (Longitudinal Crucible)](docs/track-5-multi-mandate-crucible.md) · [Track 7 (Prompt Caching)](docs/track-7-prompt-caching-and-providers.md) · [Track 8 (`301K` Polyglot LOC)](docs/track-8-polyglot-inspector.md) · [Track 10 (Claude & GPT-OSS)](docs/track-10-cross-provider-benchmark.md) · [Track 11 (OSS `--ratchet` Renovations)](docs/track-11-brownfield-renovation-crucible.md) · [Track 21 (`504`-Build 4-Language A/B)](docs/track-21-polyglot-live-benchmark.md) · [Full Roadmap (Tracks 1–31)](docs/empirical-testing-roadmap.md)
+- **Empirical Field Trials & Benchmarks:** [White Paper](docs/whitepaper.md) · [Reproducibility Suite](benchmarks/README.md) · [Track 2 (`7.97M` Python LOC / `12`-Repo Lockfile)](docs/track-2-brownfield-field-trial.md) · [Track 4 (Python A/B Waves 4A–4E)](docs/track-4-sdd-vs-pce-benchmark.md) · [Track 5 (Longitudinal Crucible)](docs/track-5-multi-mandate-crucible.md) · [Track 7 (Prompt Caching)](docs/track-7-prompt-caching-and-providers.md) · [Track 8 (`301K` Polyglot LOC)](docs/track-8-polyglot-inspector.md) · [Track 10 (Claude & GPT-OSS)](docs/track-10-cross-provider-benchmark.md) · [Track 11 (OSS `--ratchet` Renovations)](docs/track-11-brownfield-renovation-crucible.md) · [Track 21 (`504`-Build 4-Language A/B)](docs/track-21-polyglot-live-benchmark.md) · [Track 35 (`20`-Build 5-Archetype Matrix & Rubric)](docs/track-35-matrix-live-benchmark.md) · [Full Roadmap (Tracks 1–35)](docs/empirical-testing-roadmap.md)
 
 ## Development & Self-Hosted Verification Gates
 
@@ -96,7 +96,7 @@ uv run pytest --cov=jezz --cov-fail-under=92
 uv run jezz inspect . --final --gate-timeout 300
 uv run jezz prove .
 uv run jezz prove templates/python --require-deductive
-uv run jezz prove . --symbol clamp_solver_timeout_ms --symbol compute_cache_hit_ratio --require-deductive
+uv run jezz prove . --symbol clamp_solver_timeout_ms --symbol compute_weighted_certified_score --require-deductive
 uv run mypy .
 uv run ruff check . && uv run ruff format --check .
 npm --prefix packages/jezz-blueprint run typecheck && npm --prefix packages/jezz-blueprint test

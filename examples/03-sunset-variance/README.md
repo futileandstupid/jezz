@@ -2,7 +2,7 @@
 
 Demonstrates how **JBC Edition 1.3** replaces permanent `# noqa` / `//nolint` comment suppressions with auditable, expiring `CodeVariance` waivers inside a `CodePermit` (`LIFE_SAFETY` codes remain strictly non-waivable).
 
-`adapter.go` exposes a 7-parameter legacy C-ABI adapter (`JBC-COG-002` `STRUCTURAL` limit `<= 6`) covered by `VAR-LEGACY-ORDER-01` expiring on `2026-06-30`.
+`adapter.go` exposes a 7-parameter legacy C-ABI adapter (`JBC-COG-002` `WORKMANSHIP` limit `<= 6`) covered by `VAR-LEGACY-ORDER-01` expiring on `2026-06-30`.
 
 ## Run It
 
