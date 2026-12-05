@@ -286,6 +286,22 @@
         "jezz.codes.permits.BinaryExecSpec",
         "jezz.codes.permits.Sec001AllowlistPolicy"
       ]
+    },
+    {
+      "mandate_id": "MND-R6-02",
+      "title": "Enforce SEC-001 callable-sink, object-method, PEP 451, pickle-loader, and option-terminator rules",
+      "artifact_digest": "8ba03fb77cd0408c30e61cd18b4904cb4bd2c29873735f6289cd0778543728b3",
+      "invariants": [
+        "INV-0603 (jezz.codes.rules_sec_obs.check_sec_001): check_sec_001 and polyglot hazard scanners emit JBC-SEC-001 whenever any execution, process, FFI, or unsafe-deserialization sink appears in a non-callee value position.",
+        "INV-0604 (jezz.codes.rules_sec_obs.check_sec_001): check_sec_001 blocks stdlib object-method exec APIs (Pdb, Profile, Trace, Tcl), PEP 451 importlib spec/exec_module loaders, and third-party pickle/exec loaders (torch, joblib, numpy, pandas, ruamel, mako, keras).",
+        "INV-0605 (jezz.codes.dep_graph.has_shell_exec_vector): has_shell_exec_vector rejects unguarded dynamic tokens prior to option terminators after allowlisted subcommands while honoring validated Sec001AllowlistPolicy entries."
+      ],
+      "contract_symbols": [
+        "jezz.codes.dep_graph.has_shell_exec_vector",
+        "jezz.codes.rules_sec_obs.check_sec_001",
+        "jezz.codes.inspector.BuildingInspector.from_workspace",
+        "jezz.codes.polyglot_rules.check_polyglot_unit_code"
+      ]
     }
   ],
   "architectural_notes": [],

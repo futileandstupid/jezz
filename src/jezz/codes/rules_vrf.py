@@ -15,11 +15,22 @@ from jezz.codes.ast_utils import (
     SourceUnit,
     dotted_expr_name,
     is_abstract_or_overload,
+    is_enum_class,
     is_node_visitor_class,
+    is_pydantic_model_class,
 )
-from jezz.codes.complexity import strip_leading_docstring
+from jezz.codes.complexity import (
+    TRACKED_BARE_BUILTINS,
+    TRACKED_MODULE_ROOTS,
+    strip_leading_docstring,
+)
 from jezz.codes.permits import GateAttestation, GateKind
-from jezz.codes.polyglot_cst import HARDCODED_FS_PATH_RE
+from jezz.codes.polyglot_cst import (
+    CREDENTIAL_LITERAL_RE,
+    HARDCODED_FS_PATH_RE,
+    is_sensitive_identifier,
+)
+from jezz.codes.rules_dbc import extract_assign_pair
 from jezz.guards import IdentifierStr, InstanceGuard, jezz_callable
 
 type _GDiscList = Annotated[list[RawDiscrepancy], InstanceGuard(list)]
@@ -812,3 +823,177 @@ def check_sec_006(unit: GuardedSourceUnit) -> _GDiscList:
                 )
             )
     return discrepancies
+
+
+_LOG_METHODS: Final[frozenset[str]] = frozenset(
+    {"debug", "info", "warning", "warn", "error", "critical", "exception"}
+)
+
+
+def _expr_references_sensitive_var(expr: ast.expr) -> str | None:
+    for sub in ast.walk(expr):
+        if isinstance(sub, ast.Name) and is_sensitive_identifier(sub.id):
+            return sub.id
+        if isinstance(sub, ast.Attribute) and is_sensitive_identifier(sub.attr):
+            return sub.attr
+    return None
+
+
+def _extract_assigned_str(node: ast.AST) -> tuple[str, str]:
+    lhs, rhs = extract_assign_pair(node)
+    return (
+        (lhs, rhs.value)
+        if (lhs and isinstance(rhs, ast.Constant) and isinstance(rhs.value, str))
+        else ("", "")
+    )
+
+
+def _check_hardcoded_credentials(unit: SourceUnit) -> list[RawDiscrepancy]:
+    enum_ids = {id(s) for c in unit.classes if is_enum_class(c) for s in ast.walk(c)}
+    assign_t = (ast.Assign, ast.AnnAssign)
+    out: list[RawDiscrepancy] = []
+    for node in unit.all_nodes:
+        if id(node) in enum_ids:
+            continue
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and CREDENTIAL_LITERAL_RE.search(node.value)
+        ):
+            msg = "Source contains a hardcoded credential or private-key literal."
+            rem = "Load secrets from a vault or injected SecretStr configuration."
+            out.append(_obs_hit("JBC-SEC-002", unit, node, msg, rem))
+            continue
+        if not isinstance(node, assign_t):
+            continue
+        t_name, a_val = _extract_assigned_str(node)
+        if t_name and a_val and is_sensitive_identifier(t_name) and a_val.lower() != t_name.lower():
+            msg = f"Sensitive identifier '{t_name}' assigned a hardcoded literal."
+            rem = "Inject credentials at runtime rather than embedding literals."
+            out.append(_obs_hit("JBC-SEC-002", unit, node, msg, rem))
+    return out
+
+
+def _sink_args_for_node(node: ast.AST) -> list[ast.expr]:
+    if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
+        return list(node.exc.args)
+    if not isinstance(node, ast.Call):
+        return []
+    fn = node.func
+    if isinstance(fn, ast.Name):
+        return list(node.args) if fn.id == "print" or fn.id in _LOG_METHODS else []
+    if isinstance(fn, ast.Attribute):
+        return list(node.args) if fn.attr in _LOG_METHODS else []
+    callee = dotted_expr_name(fn)
+    return (
+        list(node.args)
+        if callee == "print" or callee.rsplit(".", maxsplit=1)[-1] in _LOG_METHODS
+        else []
+    )
+
+
+def _check_sensitive_sink_interpolation(unit: SourceUnit) -> list[RawDiscrepancy]:
+    rem = "Redact sensitive values before logging or raising errors."
+    sink_t = (ast.Call, ast.Raise)
+    return [
+        _obs_hit(
+            "JBC-SEC-002", unit, n, f"Sensitive variable '{v}' leaked into log/error output.", rem
+        )
+        for n in unit.all_nodes
+        if isinstance(n, sink_t)
+        for a in _sink_args_for_node(n)
+        if (v := _expr_references_sensitive_var(a)) is not None
+    ]
+
+
+def _field_is_redacted(stmt: ast.AnnAssign) -> bool:
+    if any(
+        isinstance(s, ast.Name) and s.id in {"SecretStr", "SecretBytes"}
+        for s in ast.walk(stmt.annotation)
+    ):
+        return True
+    if isinstance(stmt.value, ast.Call) and dotted_expr_name(stmt.value.func).endswith("Field"):
+        return any(
+            kw.arg == "repr" and isinstance(kw.value, ast.Constant) and kw.value.value is False
+            for kw in stmt.value.keywords
+        )
+    return False
+
+
+def _check_pydantic_sensitive_fields(unit: SourceUnit) -> list[RawDiscrepancy]:
+    rem = "Type field as SecretStr or pass repr=False to Field()."
+    out: list[RawDiscrepancy] = []
+    for c in unit.classes:
+        if not is_pydantic_model_class(c):
+            continue
+        for s in c.body:
+            if (
+                isinstance(s, ast.AnnAssign)
+                and isinstance(s.target, ast.Name)
+                and is_sensitive_identifier(s.target.id)
+                and not _field_is_redacted(s)
+            ):
+                sym = f"{c.name}.{s.target.id}"
+                m = f"Sensitive field '{sym}' lacks SecretStr or Field(repr=False)."
+                out.append(_obs_hit("JBC-SEC-002", unit, s, m, rem, symbol=sym))
+    return out
+
+
+@jezz_callable
+def check_sec_002(unit: GuardedSourceUnit) -> _GDiscList:
+    """Inspect ``unit`` for JBC-SEC-002 (secret containment & redaction)."""
+    return [
+        *_check_hardcoded_credentials(unit),
+        *_check_sensitive_sink_interpolation(unit),
+        *_check_pydantic_sensitive_fields(unit),
+    ]
+
+
+@jezz_callable
+def uninvoked_partial_ids(
+    unit: GuardedSourceUnit,
+) -> Annotated[frozenset[int], InstanceGuard(frozenset)]:
+    """Return AST node IDs of ``functools.partial`` calls not directly invoked in ``unit``."""
+    b = unit.bindings
+    if not b.partial_calls:
+        return frozenset()
+    inv = {id(c.func) for c in unit.calls if isinstance(c.func, ast.Call)}
+    bnd = {
+        id(b.partial_vars[c.func.id])
+        for c in unit.calls
+        if isinstance(c.func, ast.Name) and c.func.id in b.partial_vars
+    }
+    return frozenset(
+        cid for cid, spec in b.partial_calls.items() if cid not in inv and id(spec) not in bnd
+    )
+
+
+def _collect_callee_chain_ids(calls: Sequence[ast.Call]) -> set[int]:
+    ids: set[int] = set()
+    for c in calls:
+        cur: ast.expr = c.func
+        for _ in range(64):
+            if not isinstance(cur, ast.Attribute):
+                break
+            ids.add(id(cur))
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            ids.add(id(cur))
+    return ids
+
+
+@jezz_callable
+def unit_has_non_call_sink_candidate(unit: GuardedSourceUnit) -> bool:
+    """Return True iff ``unit`` may reference a tracked SEC-001 sink outside call position."""
+    b = unit.bindings
+    if b.partial_vars:
+        return True
+    chain_ids = _collect_callee_chain_ids(unit.calls)
+    watch = TRACKED_BARE_BUILTINS | TRACKED_MODULE_ROOTS | set(b.sym_aliases)
+    return any(
+        isinstance(n, ast.Name)
+        and isinstance(n.ctx, ast.Load)
+        and id(n) not in chain_ids
+        and n.id in watch
+        for n in unit.all_nodes
+    )

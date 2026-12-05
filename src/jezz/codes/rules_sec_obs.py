@@ -2,7 +2,7 @@
 
 import ast
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Annotated, Final
 
@@ -16,8 +16,6 @@ from jezz.codes.ast_utils import (
     build_python_symbol_aliases,
     dotted_expr_name,
     effective_call_view,
-    is_enum_class,
-    is_pydantic_model_class,
     iter_effective_call_keywords,
     resolve_aliased_dotted_name,
     resolve_call_callee,
@@ -35,25 +33,29 @@ from jezz.codes.complexity import (
     non_self_param_names,
     subst_python_seq_elt,
 )
-from jezz.codes.dep_graph import (
+from jezz.codes.permits import Sec001AllowlistPolicy
+from jezz.codes.polyglot_cst import extract_env_kv_prefix, has_shell_exec_vector
+from jezz.codes.rules_dbc import (
     bind_helper_call_params,
+    check_banned_exec_subclasses,
+    check_sec_003,
+    check_sec_004,
+    collect_falsy_vars,
+    collect_non_value_ast_ids,
     collect_sql_vars,
+    extract_assign_pair,
+    find_local_callable,
     is_dynamic_sql_query,
-    is_untyped_object_bag,
-    model_is_strictly_closed,
-)
-from jezz.codes.polyglot_cst import (
-    CREDENTIAL_LITERAL_RE,
-    extract_env_kv_prefix,
-    has_shell_exec_vector,
-    is_sensitive_identifier,
 )
 from jezz.codes.rules_vrf import (
     check_obs_001,
     check_obs_002,
     check_obs_003,
+    check_sec_002,
     check_sec_005,
     check_sec_006,
+    uninvoked_partial_ids,
+    unit_has_non_call_sink_candidate,
 )
 from jezz.guards import InstanceGuard, jezz_callable
 
@@ -77,20 +79,41 @@ def _words(spec: str) -> frozenset[str]:
 
 
 _BANNED_EXEC_CALLS: Final[frozenset[str]] = _words(
-    "eval exec compile code.InteractiveInterpreter code.InteractiveConsole code.interact "
+    "eval exec compile builtins.eval builtins.exec builtins.compile "
+    "code.InteractiveInterpreter code.InteractiveConsole code.interact "
     "code.compile_command codeop.compile_command codeop.Compile codeop.CommandCompiler "
-    "timeit.timeit timeit.repeat timeit.Timer pdb.run pdb.runeval pdb.runcall bdb.run "
-    "bdb.runeval bdb.runcall bdb.Bdb.run bdb.Bdb.runeval bdb.Bdb.runcall cProfile.run "
-    "cProfile.runctx profile.run profile.runctx doctest.script_from_examples "
+    "timeit.timeit timeit.repeat timeit.Timer pdb.run pdb.runeval pdb.runcall pdb.Pdb "
+    "bdb.run bdb.runeval bdb.runcall bdb.Bdb bdb.Bdb.run bdb.Bdb.runeval bdb.Bdb.runcall "
+    "cProfile.run cProfile.runctx cProfile.Profile profile.run profile.runctx profile.Profile "
+    "trace.Trace tkinter.Tcl _tkinter.create doctest.script_from_examples "
     "doctest.testsource doctest.run_docstring_examples doctest.testmod doctest.testfile "
     "importlib.machinery.SourceFileLoader importlib.machinery.ExtensionFileLoader "
     "importlib.machinery.SourcelessFileLoader SourceFileLoader ExtensionFileLoader "
     "SourcelessFileLoader imp.load_source imp.load_compiled imp.load_dynamic "
     "pickle.load pickle.loads pickle.Unpickler _pickle.load _pickle.loads _pickle.Unpickler "
-    "dill.load dill.loads dill.Unpickler cloudpickle.load cloudpickle.loads jsonpickle.decode "
+    "dill.load dill.loads dill.Unpickler dill.load_session dill.load_module "
+    "cloudpickle.load cloudpickle.loads jsonpickle.decode jsonpickle.loads jsonpickle.load "
+    "joblib.load pandas.read_pickle mako.template.Template mako.lookup.TemplateLookup "
     "marshal.load marshal.loads shelve.open yaml.unsafe_load yaml.unsafe_load_all "
     "yaml.full_load yaml.full_load_all os.system os.popen pty.spawn runpy.run_path "
     "subprocess.getoutput subprocess.getstatusoutput asyncio.create_subprocess_shell"
+)
+_PEP451_LOADER_CALLS: Final[frozenset[str]] = _words(
+    "importlib.util.spec_from_file_location importlib.util.spec_from_loader "
+    "importlib.util.module_from_spec importlib.machinery.FileFinder "
+    "importlib.machinery.PathFinder importlib.machinery.PathFinder.find_spec "
+    "pkgutil.ImpImporter pkgutil.get_importer pkgutil.iter_importers zipimport.zipimporter"
+)
+_CONDITIONAL_LOADER_CALLS: Final[frozenset[str]] = _words(
+    "torch.load torch.serialization.load numpy.load ruamel.yaml.YAML "
+    "keras.models.load_model keras.saving.load_model tensorflow.keras.models.load_model"
+)
+_INTERNAL_LOADER_KERNELS: Final[frozenset[tuple[str, str]]] = frozenset(
+    {
+        ("jezz/codes/taxonomy.py", "_load_cached_plugin_module"),
+        ("jezz/agents/workspace.py", "_OverlayPatchFinder.find_spec"),
+        ("jezz/evals/verifier.py", "_load_module_from_contained"),
+    }
 )
 _OS_EXECV_CALLS: Final[frozenset[str]] = _words(
     "os.execv os.execve os.execvp os.execvpe os.posix_spawn os.posix_spawnp"
@@ -112,26 +135,20 @@ _SAFE_DUNDER_DICT_READS: Final[tuple[str, ...]] = tuple(
 _SUBPROCESS_CALLS: Final[frozenset[str]] = _words(
     "subprocess.run subprocess.Popen subprocess.call subprocess.check_call subprocess.check_output"
 )
-_SQL_SINK_METHODS: Final[frozenset[str]] = frozenset(
-    {"execute", "executemany", "executescript", "raw"}
-)
+_SQL_SINK_METHODS: Final[frozenset[str]] = _words("execute executemany executescript raw")
+_LOADER_EXEC_METHODS: Final[frozenset[str]] = _words("load_module exec_module create_module")
 _SAFE_YAML_LOADERS: Final[frozenset[str]] = frozenset({"SafeLoader", "CSafeLoader"})
-_DYN_ELT: Final[ast.Name] = ast.Name(id="__dyn__", ctx=ast.Load())
-_LOG_METHODS: Final[frozenset[str]] = frozenset(
-    {"debug", "info", "warning", "warn", "error", "critical", "exception"}
+_SEQ_CAST_BUILTINS: Final[frozenset[str]] = _words("tuple list builtins.tuple builtins.list")
+_DYN_IMPORT_FNS: Final[frozenset[str]] = _words(
+    "importlib.import_module import_module __import__ builtins.__import__"
 )
-_UNTYPED_JSON_CALLS: Final[frozenset[str]] = frozenset({"json.loads", "json.load"})
+_DYN_ELT: Final[ast.Name] = ast.Name(id="__dyn__", ctx=ast.Load())
 
 
-def _node_hit(
-    cid: str, unit: SourceUnit, node: ast.AST, msg: str, rem: str, *, symbol: str = ""
-) -> RawDiscrepancy:
+def _sec_hit(unit: SourceUnit, node: ast.AST, msg: str, rem: str) -> RawDiscrepancy:
     ln, col = getattr(node, "lineno", 1), getattr(node, "col_offset", 0)
-    span = SourceSpan(file_path=unit.file_path, line=ln, column=col, symbol=symbol)
-    return RawDiscrepancy(code_id=cid, location=span, message=msg, remediation=rem)
-
-
-_dotted_expr = dotted_expr_name
+    span = SourceSpan(file_path=unit.file_path, line=ln, column=col)
+    return RawDiscrepancy(code_id="JBC-SEC-001", location=span, message=msg, remediation=rem)
 
 
 @dataclass(frozen=True)
@@ -154,33 +171,17 @@ class _UnitSecState:
     top_ctx: _Sec001Context
     call_ctx_map: Mapping[int, _Sec001Context]
     fn_ctx_map: Mapping[int, _Sec001Context] = MappingProxyType({})
+    sec001_policy: Sec001AllowlistPolicy | None = None
+    uninvoked: frozenset[int] = frozenset()
+    arg_expr_ids: frozenset[int] = frozenset()
+    flagged_ids: set[int] = field(default_factory=set)
 
 
-def _assign_pair(stmt: ast.AST) -> tuple[str, ast.expr | None]:
-    if (
-        isinstance(stmt, ast.Assign)
-        and len(stmt.targets) == 1
-        and isinstance(stmt.targets[0], ast.Name)
-    ):
-        return stmt.targets[0].id, stmt.value
-    return (
-        (stmt.target.id, stmt.value)
-        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)
-        else ("", None)
-    )
-
-
-def _collect_falsy_vars(
-    pairs: Sequence[tuple[str, ast.expr]], mutated: frozenset[str]
-) -> frozenset[str]:
-    return frozenset(
-        lhs
-        for lhs, rhs in pairs
-        if lhs not in mutated
-        and isinstance(rhs, ast.Constant)
-        and rhs.value in (False, 0, "", None)
-        and rhs.value is not True
-    )
+def _is_internal_loader_ctx(unit_path: str, ctx: _Sec001Context) -> bool:
+    if ctx.enclosing_fn is None:
+        return False
+    qn = ctx.enclosing_fn.qualname
+    return any(unit_path.endswith(sfx) and qn == fn_q for sfx, fn_q in _INTERNAL_LOADER_KERNELS)
 
 
 def _collect_ifexp_vars(
@@ -208,10 +209,9 @@ def _is_direct_env_shell_lookup(
     if isinstance(expr, ast.Call) and expr.args:
         callee = resolve_aliased_dotted_name(expr.func, sym_aliases)
         key = (eval_python_const_str(expr.args[0], str_vars) or "").upper()
-        return callee in _words("os.getenv getenv os.environ.get environ.get") and key in {
-            "SHELL",
-            "COMSPEC",
-        }
+        return key in {"SHELL", "COMSPEC"} and callee in _words(
+            "os.getenv getenv os.environ.get environ.get"
+        )
     return False
 
 
@@ -252,13 +252,13 @@ def _make_scope_ctx(
         (lhs, rhs)
         for n in scope_nodes
         if isinstance(n, assign_t)
-        and (rhs := (p := _assign_pair(n))[1]) is not None
+        and (rhs := (p := extract_assign_pair(n))[1]) is not None
         and (lhs := p[0])
     ]
     mutated = collect_python_mutated_names(scope_nodes)
     return _Sec001Context(
         sql_vars=collect_sql_vars(pairs),
-        falsy_vars=_collect_falsy_vars(pairs, mutated),
+        falsy_vars=collect_falsy_vars(pairs, mutated),
         env_shell_vars=_collect_env_shell_vars(pairs, sym_aliases, snap.str_vars),
         sym_aliases=sym_aliases,
         str_vars=snap.str_vars,
@@ -292,7 +292,12 @@ def _resolve_fn_scope_bundle(
     return fn_nodes, fn_snap, fn_aliases
 
 
-def _build_unit_sec_state(unit: SourceUnit) -> _UnitSecState:
+def _build_unit_sec_state(
+    unit: SourceUnit,
+    sec001_policy: Sec001AllowlistPolicy | None,
+    uninvoked: frozenset[int],
+    arg_expr_ids: frozenset[int],
+) -> _UnitSecState:
     b = unit.bindings
     top_nodes = b.top_scope[0] if b.top_scope is not None else iter_python_scope_nodes(unit.tree)
     top_snap = (
@@ -310,7 +315,26 @@ def _build_unit_sec_state(unit: SourceUnit) -> _UnitSecState:
         for sub in fn_nodes:
             if isinstance(sub, ast.Call):
                 call_map[id(sub)] = fn_ctx
-    return _UnitSecState(unit, top_ctx, MappingProxyType(call_map), MappingProxyType(fn_map))
+    return _UnitSecState(
+        unit,
+        top_ctx,
+        MappingProxyType(call_map),
+        MappingProxyType(fn_map),
+        sec001_policy,
+        uninvoked,
+        arg_expr_ids,
+    )
+
+
+def _resolve_joined_str_prefix(node: ast.JoinedStr) -> str | None:
+    if not node.values or not isinstance(node.values[0], ast.Constant):
+        return None
+    head = node.values[0].value
+    if not isinstance(head, str):
+        return None
+    if head.startswith("./"):
+        return "./__dyn__"
+    return extract_env_kv_prefix(head)
 
 
 def _resolve_py_str_elt(node: ast.expr, ctx: _Sec001Context) -> str | None:
@@ -319,10 +343,8 @@ def _resolve_py_str_elt(node: ast.expr, ctx: _Sec001Context) -> str | None:
         return folded
     if resolve_aliased_dotted_name(node, ctx.sym_aliases) == "sys.executable":
         return "python3"
-    if isinstance(node, ast.JoinedStr) and node.values and isinstance(node.values[0], ast.Constant):
-        head = node.values[0].value
-        if isinstance(head, str) and (kv := extract_env_kv_prefix(head)) is not None:
-            return kv
+    if isinstance(node, ast.JoinedStr) and (jp := _resolve_joined_str_prefix(node)) is not None:
+        return jp
     if isinstance(node, ast.Name) and node.id in ctx.env_shell_vars:
         return "$shell"
     return "$shell" if _is_py_env_shell_expr(node, ctx.sym_aliases, ctx.str_vars) else None
@@ -333,7 +355,7 @@ def _expand_starred_seq(
     ctx: _Sec001Context,
     ust: _UnitSecState,
     *,
-    remaining_depth: int = 12,
+    remaining_depth: int = 16,
     param_subst: Mapping[str, ast.expr] = MappingProxyType({}),
 ) -> tuple[tuple[ast.expr, ...], ...]:
     if remaining_depth <= 0:
@@ -350,24 +372,6 @@ def _expand_starred_seq(
     return tuple(acc) if acc else ((_DYN_ELT,),)
 
 
-def _find_local_callable(call: ast.Call, unit: SourceUnit) -> CallableContext | None:
-    if isinstance(call.func, ast.Name):
-        hits = [
-            c for c in unit.callables if c.enclosing_class is None and c.node.name == call.func.id
-        ]
-        return hits[0] if len(hits) == 1 else None
-    is_self = (
-        isinstance(call.func, ast.Attribute)
-        and isinstance(call.func.value, ast.Name)
-        and call.func.value.id == "self"
-    )
-    if not is_self or not isinstance(call.func, ast.Attribute):
-        return None
-    attr = call.func.attr
-    hits = [c for c in unit.callables if c.enclosing_class is not None and c.node.name == attr]
-    return hits[0] if len(hits) == 1 else None
-
-
 def _freeze_seq_in_ctx(seq: Sequence[ast.expr], ctx: _Sec001Context) -> tuple[ast.expr, ...]:
     return tuple(
         ast.Constant(value=s) if (s := _resolve_py_str_elt(e, ctx)) is not None else _DYN_ELT
@@ -375,20 +379,38 @@ def _freeze_seq_in_ctx(seq: Sequence[ast.expr], ctx: _Sec001Context) -> tuple[as
     )
 
 
-def _freeze_arg_expr(
+def _freeze_arg_cands(
     expr: ast.expr, ctx: _Sec001Context, ust: _UnitSecState, *, remaining_depth: int
-) -> ast.expr:
+) -> tuple[ast.expr, ...]:
     if remaining_depth <= 0:
-        return _DYN_ELT
+        return (_DYN_ELT,)
     if (s := _resolve_py_str_elt(expr, ctx)) is not None:
-        return ast.Constant(value=s)
-    if isinstance(expr, ast.List | ast.Tuple) or (
-        isinstance(expr, ast.Name) and expr.id in ctx.seq_vars
-    ):
+        return (ast.Constant(value=s),)
+    if isinstance(expr, ast.List | ast.Tuple | ast.Name | ast.IfExp):
         cands = _resolve_py_seq_cands(expr, ctx, ust, remaining_depth=remaining_depth - 1)
-        if len(cands) == 1:
-            return ast.Tuple(elts=list(_freeze_seq_in_ctx(cands[0], ctx)), ctx=ast.Load())
-    return _DYN_ELT
+        if cands != ((_DYN_ELT,),):
+            return tuple(
+                ast.Tuple(elts=list(_freeze_seq_in_ctx(seq, ctx)), ctx=ast.Load())
+                for seq in cands[:8]
+            )
+    return (_DYN_ELT,)
+
+
+def _build_arg_maps(
+    bound_res: tuple[dict[str, tuple[ast.expr, bool]], set[str]],
+    caller_ctx: _Sec001Context,
+    callee_ctx: _Sec001Context,
+    ust: _UnitSecState,
+    *,
+    remaining_depth: int,
+) -> list[dict[str, ast.expr]]:
+    maps: list[dict[str, ast.expr]] = [{p: _DYN_ELT for p in bound_res[1]}]
+    for p, (ex, in_c) in bound_res[0].items():
+        opts = _freeze_arg_cands(
+            ex, caller_ctx if in_c else callee_ctx, ust, remaining_depth=remaining_depth
+        )
+        maps = [{**m, p: o} for m in maps for o in opts][:8]
+    return maps
 
 
 def _select_ret_elt(ret: ast.expr, tuple_idx: int | None) -> ast.expr:
@@ -409,7 +431,7 @@ def _resolve_helper_return_cands(
     *,
     remaining_depth: int,
 ) -> tuple[tuple[ast.expr, ...], ...]:
-    target = _find_local_callable(call, ust.unit)
+    target = find_local_callable(call, ust.unit)
     if target is None or remaining_depth <= 0:
         return ((_DYN_ELT,),)
     fn_nodes = iter_python_scope_nodes(target.node)
@@ -419,23 +441,17 @@ def _resolve_helper_return_cands(
     if not returns or bound_res is None:
         return ((_DYN_ELT,),)
     callee_ctx = ust.fn_ctx_map.get(id(target.node), ust.top_ctx)
-    arg_map = {p: _DYN_ELT for p in bound_res[1]} | {
-        p: _freeze_arg_expr(
-            ex, caller_ctx if in_c else callee_ctx, ust, remaining_depth=remaining_depth - 1
+    nxt = remaining_depth - 1
+    arg_maps = _build_arg_maps(bound_res, caller_ctx, callee_ctx, ust, remaining_depth=nxt)
+    out = [
+        _freeze_seq_in_ctx(seq, callee_ctx)
+        for ret in returns[:8]
+        for am in arg_maps
+        for seq in _resolve_py_seq_cands(
+            _select_ret_elt(ret, tuple_idx), callee_ctx, ust, remaining_depth=nxt, param_subst=am
         )
-        for p, (ex, in_c) in bound_res[0].items()
-    }
-    out: list[tuple[ast.expr, ...]] = []
-    for ret in returns[:8]:
-        cands = _resolve_py_seq_cands(
-            _select_ret_elt(ret, tuple_idx),
-            callee_ctx,
-            ust,
-            remaining_depth=remaining_depth - 1,
-            param_subst=arg_map,
-        )
-        out.extend(_freeze_seq_in_ctx(seq, callee_ctx) for seq in cands)
-    return tuple(out[:16]) if out else ((_DYN_ELT,),)
+    ]
+    return tuple(out[:32]) if out else ((_DYN_ELT,),)
 
 
 def _private_caller_cands(
@@ -489,8 +505,9 @@ def _resolve_name_seq_cands(
         if not (isinstance(sub, ast.Name) and sub.id == name_id):
             return _resolve_py_seq_cands(sub, ctx, ust, remaining_depth=remaining_depth - 1)
     if name_id in ctx.seq_vars:
+        sub_elts = [subst_python_seq_elt(e, param_subst) for e in ctx.seq_vars[name_id]]
         return _expand_starred_seq(
-            ctx.seq_vars[name_id], ctx, ust, remaining_depth=remaining_depth - 1
+            sub_elts, ctx, ust, remaining_depth=remaining_depth - 1, param_subst=param_subst
         )
     if name_id in ctx.ifexp_vars:
         return _resolve_py_seq_cands(
@@ -508,62 +525,78 @@ def _resolve_name_seq_cands(
     return ((_DYN_ELT,),)
 
 
+def _resolve_call_seq_cands(
+    call: ast.Call,
+    ctx: _Sec001Context,
+    ust: _UnitSecState,
+    param_subst: Mapping[str, ast.expr],
+    *,
+    remaining_depth: int,
+) -> tuple[tuple[ast.expr, ...], ...]:
+    if (
+        len(call.args) == 1
+        and not call.keywords
+        and resolve_aliased_dotted_name(call.func, ctx.sym_aliases) in _SEQ_CAST_BUILTINS
+    ):
+        return _resolve_py_seq_cands(
+            call.args[0], ctx, ust, remaining_depth=remaining_depth, param_subst=param_subst
+        )
+    return _resolve_helper_return_cands(call, None, ctx, ust, remaining_depth=remaining_depth)
+
+
 def _resolve_py_seq_cands(
     expr: ast.expr | None,
     ctx: _Sec001Context,
     ust: _UnitSecState,
     *,
-    remaining_depth: int = 12,
+    remaining_depth: int = 16,
     param_subst: Mapping[str, ast.expr] = MappingProxyType({}),
 ) -> tuple[tuple[ast.expr, ...], ...]:
     if expr is None:
         return ((),)
     if remaining_depth <= 0:
         return ((_DYN_ELT,),)
-    nxt_d = remaining_depth - 1
+    nxt = remaining_depth - 1
     if isinstance(expr, ast.IfExp):
-        return (
-            *_resolve_py_seq_cands(
-                expr.body, ctx, ust, remaining_depth=nxt_d, param_subst=param_subst
-            ),
-            *_resolve_py_seq_cands(
-                expr.orelse, ctx, ust, remaining_depth=nxt_d, param_subst=param_subst
-            ),
-        )[:16]
-    if isinstance(expr, ast.List | ast.Tuple):
-        return _expand_starred_seq(
-            [subst_python_seq_elt(e, param_subst) for e in expr.elts],
-            ctx,
-            ust,
-            remaining_depth=nxt_d,
-            param_subst=param_subst,
+        b_c = _resolve_py_seq_cands(
+            expr.body, ctx, ust, remaining_depth=nxt, param_subst=param_subst
         )
+        o_c = _resolve_py_seq_cands(
+            expr.orelse, ctx, ust, remaining_depth=nxt, param_subst=param_subst
+        )
+        return (*b_c, *o_c)[:16]
+    if isinstance(expr, ast.List | ast.Tuple):
+        sub_elts = [subst_python_seq_elt(e, param_subst) for e in expr.elts]
+        return _expand_starred_seq(sub_elts, ctx, ust, remaining_depth=nxt, param_subst=param_subst)
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
         lc = _resolve_py_seq_cands(
-            expr.left, ctx, ust, remaining_depth=nxt_d, param_subst=param_subst
+            expr.left, ctx, ust, remaining_depth=nxt, param_subst=param_subst
         )
         rc = _resolve_py_seq_cands(
-            expr.right, ctx, ust, remaining_depth=nxt_d, param_subst=param_subst
+            expr.right, ctx, ust, remaining_depth=nxt, param_subst=param_subst
         )
         return tuple((*l_s, *r_s)[:64] for l_s in lc for r_s in rc)[:16]
     if isinstance(expr, ast.Call):
-        return _resolve_helper_return_cands(expr, None, ctx, ust, remaining_depth=nxt_d)
+        return _resolve_call_seq_cands(expr, ctx, ust, param_subst, remaining_depth=nxt)
     if isinstance(expr, ast.Name):
-        return _resolve_name_seq_cands(expr.id, ctx, ust, param_subst, remaining_depth=nxt_d)
+        return _resolve_name_seq_cands(expr.id, ctx, ust, param_subst, remaining_depth=nxt)
     return ((_DYN_ELT,),)
 
 
 def _is_exec_path_argv_shell(
-    path_expr: ast.expr, argv_elts: Sequence[ast.expr], ctx: _Sec001Context
+    path_expr: ast.expr,
+    argv_elts: Sequence[ast.expr],
+    ctx: _Sec001Context,
+    policy: Sec001AllowlistPolicy | None,
 ) -> bool:
     exec_tok = _resolve_py_str_elt(path_expr, ctx)
     argv_toks = [_resolve_py_str_elt(e, ctx) for e in argv_elts]
     replaced_arg0 = [exec_tok, *argv_toks[1:]] if argv_toks else [exec_tok]
     arg0_flag = bool(argv_toks) and (argv_toks[0] or "").strip().startswith("-")
     return (
-        has_shell_exec_vector(replaced_arg0)
-        or (bool(argv_toks) and has_shell_exec_vector(argv_toks))
-        or (arg0_flag and has_shell_exec_vector([exec_tok, *argv_toks]))
+        has_shell_exec_vector(replaced_arg0, policy=policy)
+        or (bool(argv_toks) and has_shell_exec_vector(argv_toks, policy=policy))
+        or (arg0_flag and has_shell_exec_vector([exec_tok, *argv_toks], policy=policy))
     )
 
 
@@ -598,28 +631,33 @@ def _is_subprocess_shell_hazard(call: ast.Call, ctx: _Sec001Context, ust: _UnitS
         ),
         None,
     )
+    pol = ust.sec001_policy
     cands = _resolve_py_seq_cands(args_expr, ctx, ust)
     if exec_expr is not None:
-        return any(_is_exec_path_argv_shell(exec_expr, seq, ctx) for seq in cands)
-    return any(has_shell_exec_vector([_resolve_py_str_elt(e, ctx) for e in seq]) for seq in cands)
+        return any(_is_exec_path_argv_shell(exec_expr, seq, ctx, pol) for seq in cands)
+    return any(
+        has_shell_exec_vector([_resolve_py_str_elt(e, ctx) for e in seq], policy=pol)
+        for seq in cands
+    )
 
 
 def _check_os_proc_args(
     pos_args: Sequence[ast.expr], callee: str, ctx: _Sec001Context, ust: _UnitSecState
 ) -> bool:
+    pol = ust.sec001_policy
     if callee in _OS_EXECV_CALLS:
         return len(pos_args) < 2 or any(
-            _is_exec_path_argv_shell(pos_args[0], s, ctx)
+            _is_exec_path_argv_shell(pos_args[0], s, ctx, pol)
             for s in _resolve_py_seq_cands(pos_args[1], ctx, ust)
         )
     if callee in _OS_EXECL_CALLS:
-        return len(pos_args) < 2 or _is_exec_path_argv_shell(pos_args[0], pos_args[1:], ctx)
+        return len(pos_args) < 2 or _is_exec_path_argv_shell(pos_args[0], pos_args[1:], ctx, pol)
     if callee in _OS_SPAWNV_CALLS:
         return len(pos_args) < 3 or any(
-            _is_exec_path_argv_shell(pos_args[1], s, ctx)
+            _is_exec_path_argv_shell(pos_args[1], s, ctx, pol)
             for s in _resolve_py_seq_cands(pos_args[2], ctx, ust)
         )
-    return len(pos_args) < 3 or _is_exec_path_argv_shell(pos_args[1], pos_args[2:], ctx)
+    return len(pos_args) < 3 or _is_exec_path_argv_shell(pos_args[1], pos_args[2:], ctx, pol)
 
 
 def _check_single_os_or_async_args(
@@ -627,12 +665,13 @@ def _check_single_os_or_async_args(
 ) -> bool:
     if callee in _ALL_OS_PROC_CALLS:
         return _check_os_proc_args(pos_args, callee, ctx, ust)
+    pol = ust.sec001_policy
     if callee == "asyncio.create_subprocess_exec":
         return not pos_args or has_shell_exec_vector(
-            [_resolve_py_str_elt(a, ctx) for a in pos_args]
+            [_resolve_py_str_elt(a, ctx) for a in pos_args], policy=pol
         )
     return len(pos_args) < 2 or has_shell_exec_vector(
-        [_resolve_py_str_elt(a, ctx) for a in pos_args[1:]]
+        [_resolve_py_str_elt(a, ctx) for a in pos_args[1:]], policy=pol
     )
 
 
@@ -665,16 +704,80 @@ def _has_safe_yaml_loader(call: ast.Call, ctx: _Sec001Context) -> bool:
     )
 
 
+def _kw_bool_const(eff_kws: Sequence[tuple[str, ast.expr | None]], key: str) -> bool | str:
+    for k, v in eff_kws:
+        if k == key and v is not None:
+            return v.value if isinstance(v, ast.Constant) and isinstance(v.value, bool) else "dyn"
+    return "absent"
+
+
+def _is_unsafe_ruamel_yaml(
+    call: ast.Call, eff_kws: Sequence[tuple[str, ast.expr | None]], ctx: _Sec001Context
+) -> bool:
+    typ_expr = (
+        call.args[0]
+        if call.args
+        else next((v for k, v in eff_kws if k == "typ" and v is not None), None)
+    )
+    if typ_expr is None:
+        return True
+    return (eval_python_const_str(typ_expr, ctx.str_vars) or "") not in {"safe", "csafe"}
+
+
+def _is_unsafe_conditional_loader(callee: str, call: ast.Call, ctx: _Sec001Context) -> bool:
+    if callee not in _CONDITIONAL_LOADER_CALLS:
+        return False
+    eff_kws = iter_effective_call_keywords(call, ctx.dict_vars)
+    if any(k == "**" for k, _ in eff_kws):
+        return True
+    if callee in {"torch.load", "torch.serialization.load"}:
+        return _kw_bool_const(eff_kws, "weights_only") is not True
+    if callee == "ruamel.yaml.YAML":
+        return _is_unsafe_ruamel_yaml(call, eff_kws, ctx)
+    want_bool = callee != "numpy.load"
+    kw_name = "allow_pickle" if callee == "numpy.load" else "safe_mode"
+    pos_bad = len(call.args) >= 4 and not (
+        isinstance(call.args[3], ast.Constant) and call.args[3].value is want_bool
+    )
+    return pos_bad or _kw_bool_const(eff_kws, kw_name) not in ("absent", want_bool)
+
+
 def _normalize_sec_001_callee(callee: str) -> str:
     if not callee.startswith(_DYN_MOD_PREFIXES) or callee.endswith(_SAFE_DUNDER_DICT_READS):
         return callee
     return f"__banned_dyn_mod__.{callee.rsplit('.', maxsplit=1)[-1]}"
 
 
-def _is_banned_exec_callee(
-    callee: str, eff_call: ast.Call, cite_node: ast.Call, ctx: _Sec001Context, *, is_test: bool
+def _is_already_banned_loader_ctor(recv: ast.expr, ctx: _Sec001Context, ust: _UnitSecState) -> bool:
+    if id(recv) in ust.flagged_ids or not isinstance(recv, ast.Call):
+        return id(recv) in ust.flagged_ids
+    rc = ust.unit.bindings.call_callees.get(id(recv), "") or resolve_call_callee(
+        recv, ctx.sym_aliases, ctx.str_vars, ctx.dict_vars
+    )
+    return _normalize_sec_001_callee(rc) in (_BANNED_EXEC_CALLS | _PEP451_LOADER_CALLS)
+
+
+def _is_banned_loader_call(
+    callee: str, cite_node: ast.Call, ctx: _Sec001Context, ust: _UnitSecState
 ) -> bool:
-    if callee in _BANNED_EXEC_CALLS:
+    if ust.unit.is_test_file or _is_internal_loader_ctx(ust.unit.file_path, ctx):
+        return False
+    if callee in _PEP451_LOADER_CALLS:
+        return True
+    return (
+        isinstance(cite_node.func, ast.Attribute)
+        and cite_node.func.attr in _LOADER_EXEC_METHODS
+        and not _is_already_banned_loader_ctor(cite_node.func.value, ctx, ust)
+    )
+
+
+def _is_banned_exec_callee(
+    callee: str, eff_call: ast.Call, cite_node: ast.Call, ctx: _Sec001Context, ust: _UnitSecState
+) -> bool:
+    is_test = ust.unit.is_test_file
+    if callee in _BANNED_EXEC_CALLS or _is_unsafe_conditional_loader(callee, eff_call, ctx):
+        return True
+    if _is_banned_loader_call(callee, cite_node, ctx, ust):
         return True
     if not is_test and callee.startswith(("ctypes.", "_ctypes.", "cffi.")):
         return True
@@ -682,15 +785,11 @@ def _is_banned_exec_callee(
         return (
             not is_test
             or not eff_call.args
-            or (eval_python_const_str(eff_call.args[0], ctx.str_vars) is None)
+            or eval_python_const_str(eff_call.args[0], ctx.str_vars) is None
         )
     if callee.startswith(("__dynamic_getattr__.", "__banned_dyn_mod__.")):
         return True
-    if not isinstance(cite_node.func, ast.Attribute):
-        return False
-    return cite_node.func.attr == "subprocess_shell" or (
-        cite_node.func.attr == "load_module" and not isinstance(cite_node.func.value, ast.Call)
-    )
+    return isinstance(cite_node.func, ast.Attribute) and cite_node.func.attr == "subprocess_shell"
 
 
 def _inspect_sql_sink_call(
@@ -698,15 +797,12 @@ def _inspect_sql_sink_call(
 ) -> RawDiscrepancy | None:
     if not (isinstance(cite_node.func, ast.Attribute) and cite_node.func.attr in _SQL_SINK_METHODS):
         return None
+    kws = iter_effective_call_keywords(eff_call, ctx.dict_vars)
     sql_arg = (
         eff_call.args[0]
         if eff_call.args
         else next(
-            (
-                v
-                for k, v in iter_effective_call_keywords(eff_call, ctx.dict_vars)
-                if k in {"sql", "query", "statement", "stmt"} and v is not None
-            ),
+            (v for k, v in kws if k in {"sql", "query", "statement", "stmt"} and v is not None),
             None,
         )
     )
@@ -717,7 +813,7 @@ def _inspect_sql_sink_call(
     ):
         msg = f"SQL sink '.{cite_node.func.attr}()' receives a dynamically interpolated query."
         rem = "Use parameterized query placeholders and bound parameter tuples/dicts."
-        return _node_hit("JBC-SEC-001", unit, cite_node, msg, rem)
+        return _sec_hit(unit, cite_node, msg, rem)
     return None
 
 
@@ -728,59 +824,44 @@ def _inspect_sec_001_call(
     raw_callee: str,
     ctx: _Sec001Context,
 ) -> RawDiscrepancy | None:
-    unit = ust.unit
-    callee = _normalize_sec_001_callee(raw_callee)
-    if _is_banned_exec_callee(callee, eff_call, cite_node, ctx, is_test=unit.is_test_file):
-        lbl = raw_callee or ".subprocess_shell"
-        msg = f"Prohibited dynamic execution or deserialization sink '{lbl}()'."
-        rem = "Use safe typed parsers (tomllib/Pydantic) or arg-list subprocesses."
-        return _node_hit("JBC-SEC-001", unit, cite_node, msg, rem)
+    unit, callee = ust.unit, _normalize_sec_001_callee(raw_callee)
+    if _is_banned_exec_callee(callee, eff_call, cite_node, ctx, ust):
+        lbl = raw_callee or f".{getattr(cite_node.func, 'attr', 'exec')}"
+        m = f"Prohibited dynamic execution or deserialization sink '{lbl}()'."
+        return _sec_hit(unit, cite_node, m, "Use safe typed parsers or arg-list subprocesses.")
     if callee in {"yaml.load", "yaml.load_all"} and not _has_safe_yaml_loader(eff_call, ctx):
-        msg = f"{callee}() invoked without SafeLoader/CSafeLoader."
-        rem = "Use yaml.safe_load() / yaml.safe_load_all() or pass Loader=yaml.SafeLoader."
-        return _node_hit("JBC-SEC-001", unit, cite_node, msg, rem)
+        m = f"{callee}() invoked without SafeLoader/CSafeLoader."
+        return _sec_hit(unit, cite_node, m, "Use yaml.safe_load() or pass Loader=yaml.SafeLoader.")
     if (callee in _SUBPROCESS_CALLS and _is_subprocess_shell_hazard(eff_call, ctx, ust)) or (
         not unit.is_test_file and _is_os_or_async_shell_hazard(eff_call, callee, ctx, ust)
     ):
-        lbl = raw_callee or _dotted_expr(cite_node.func)
-        msg = f"'{lbl}()' invoked with shell=True or unresolved/unsafe executable argv."
-        rem = "Pass a statically resolved non-shell executable and safe argument vector."
-        return _node_hit("JBC-SEC-001", unit, cite_node, msg, rem)
+        lbl = raw_callee or dotted_expr_name(cite_node.func)
+        m = f"'{lbl}()' invoked with shell=True or unresolved/unsafe executable argv."
+        return _sec_hit(unit, cite_node, m, "Pass a static non-shell executable and safe argv.")
     return _inspect_sql_sink_call(unit, cite_node, eff_call, ctx)
 
 
-def _uninvoked_partial_ids(unit: SourceUnit) -> set[int]:
-    b = unit.bindings
-    if not b.partial_calls:
-        return set()
-    invoked_ids = {id(c.func) for c in unit.calls if isinstance(c.func, ast.Call)}
-    bound_specs = {
-        id(b.partial_vars[c.func.id])
-        for c in unit.calls
-        if isinstance(c.func, ast.Name) and c.func.id in b.partial_vars
-    }
-    return {
-        cid
-        for cid, spec in b.partial_calls.items()
-        if cid not in invoked_ids and id(spec) not in bound_specs
-    }
-
-
-def _synth_partial_call(node: ast.Call, spec: PartialSpec) -> ast.Call:
+def _synth_partial_call(node: ast.Call, spec: PartialSpec, *, passed_as_arg: bool) -> ast.Call:
     fn = node.args[0] if node.args else node.func
+    extra = (_DYN_ELT,) if passed_as_arg else ()
     return ast.copy_location(
-        ast.Call(func=fn, args=list(spec.args), keywords=list(spec.keywords)), node
+        ast.Call(func=fn, args=[*spec.args, *extra], keywords=list(spec.keywords)), node
     )
 
 
-_SEC_001_CAND_ATTRS: Final[frozenset[str]] = _SQL_SINK_METHODS | _words(
-    "subprocess_shell load_module subprocess_exec"
+_SEC_001_CAND_ATTRS: Final[frozenset[str]] = (
+    _SQL_SINK_METHODS | _LOADER_EXEC_METHODS | _words("subprocess_shell subprocess_exec")
 )
 _SEC_001_CAND_CALLEES: Final[frozenset[str]] = (
     _BANNED_EXEC_CALLS
+    | _PEP451_LOADER_CALLS
+    | _CONDITIONAL_LOADER_CALLS
     | _SUBPROCESS_CALLS
     | _ALL_OS_PROC_CALLS
     | _words("yaml.load yaml.load_all runpy.run_module asyncio.create_subprocess_exec")
+)
+_FIRST_CLASS_SINK_REFS: Final[frozenset[str]] = _SEC_001_CAND_CALLEES | _words(
+    "__import__ importlib.import_module"
 )
 
 
@@ -795,16 +876,14 @@ def _is_sec_001_fast_safe(node: ast.Call, raw_callee: str) -> bool:
 
 
 def _eval_sec_001_node(
-    ust: _UnitSecState, node: ast.Call, cached: str, uninvoked: set[int], *, has_p: bool
+    ust: _UnitSecState, node: ast.Call, cached: str, *, has_p: bool
 ) -> RawDiscrepancy | None:
     b = ust.unit.bindings
     ctx = ust.call_ctx_map.get(id(node), ust.top_ctx)
-    if id(node) in uninvoked:
+    if id(node) in ust.uninvoked:
         ps = b.partial_calls[id(node)]
-        p_hit = _inspect_sec_001_call(
-            ust, node, _synth_partial_call(node, ps), ps.target_callee, ctx
-        )
-        if p_hit is not None:
+        s_call = _synth_partial_call(node, ps, passed_as_arg=(id(node) in ust.arg_expr_ids))
+        if (p_hit := _inspect_sec_001_call(ust, node, s_call, ps.target_callee, ctx)) is not None:
             return p_hit
     callee = cached or resolve_call_callee(node, ctx.sym_aliases, ctx.str_vars, ctx.dict_vars)
     return _inspect_sec_001_call(
@@ -812,186 +891,102 @@ def _eval_sec_001_node(
     )
 
 
+def _is_imported_module_var(node: ast.expr, ctx: _Sec001Context) -> bool:
+    if not isinstance(node, ast.Name) or node.id not in ctx.call_assigns:
+        return False
+    c_node, t_idx = ctx.call_assigns[node.id]
+    return (
+        t_idx is None
+        and resolve_aliased_dotted_name(c_node.func, ctx.sym_aliases) in _DYN_IMPORT_FNS
+    )
+
+
+def _is_sink_value_ref(resolved: str, *, is_test: bool) -> bool:
+    if resolved in _FIRST_CLASS_SINK_REFS:
+        return not (is_test and resolved in _PEP451_LOADER_CALLS)
+    if resolved.startswith(("__dynamic_getattr__.", "__banned_dyn_mod__.")):
+        return True
+    return not is_test and resolved.startswith(("ctypes.", "_ctypes.", "cffi."))
+
+
+def _classify_sink_ref_hit(
+    node: ast.Name | ast.Attribute, ctx: _Sec001Context, unit: SourceUnit
+) -> RawDiscrepancy | None:
+    rem = "Invoke static argument vectors directly rather than passing sink callables."
+    if isinstance(node, ast.Name) and node.id in unit.bindings.partial_vars:
+        return _sec_hit(unit, node, f"Partial sink '{node.id}' passed as callable.", rem)
+    if _is_imported_module_var(node, ctx):
+        return None
+    res = _normalize_sec_001_callee(resolve_aliased_dotted_name(node, ctx.sym_aliases))
+    if not _is_sink_value_ref(res, is_test=unit.is_test_file):
+        return None
+    return _sec_hit(unit, node, f"Sink '{res}' referenced as callable bypasses inspection.", rem)
+
+
+def _check_scope_sink_refs(
+    scope_nodes: Sequence[ast.AST], ctx: _Sec001Context, unit: SourceUnit, skip_ids: set[int]
+) -> list[RawDiscrepancy]:
+    if _is_internal_loader_ctx(unit.file_path, ctx):
+        return []
+    return [
+        hit
+        for node in scope_nodes
+        if isinstance(node, ast.Name | ast.Attribute)
+        and id(node) not in skip_ids
+        and isinstance(node.ctx, ast.Load)
+        and (hit := _classify_sink_ref_hit(node, ctx, unit)) is not None
+    ]
+
+
+def _check_first_class_sink_refs(ust: _UnitSecState) -> list[RawDiscrepancy]:
+    unit, b = ust.unit, ust.unit.bindings
+    callee_ids = {id(c.func) for c in unit.calls} | {
+        id(c.args[0]) for c in unit.calls if id(c) in b.partial_calls and c.args
+    }
+    attr_parents = {id(n.value) for n in unit.all_nodes if isinstance(n, ast.Attribute)}
+    skip_ids = callee_ids | attr_parents | collect_non_value_ast_ids(unit)
+    top_nodes = b.top_scope[0] if b.top_scope is not None else iter_python_scope_nodes(unit.tree)
+    out = _check_scope_sink_refs(top_nodes, ust.top_ctx, unit, skip_ids)
+    for cctx in unit.callables:
+        fn_nodes = (
+            b.scoped_contexts[id(cctx.node)][0]
+            if id(cctx.node) in b.scoped_contexts
+            else iter_python_scope_nodes(cctx.node)
+        )
+        out.extend(
+            _check_scope_sink_refs(
+                fn_nodes, ust.fn_ctx_map.get(id(cctx.node), ust.top_ctx), unit, skip_ids
+            )
+        )
+    return out
+
+
 @jezz_callable
-def check_sec_001(unit: GuardedSourceUnit) -> _GDiscList:
+def check_sec_001(
+    unit: GuardedSourceUnit, *, sec001_policy: Sec001AllowlistPolicy | None = None
+) -> _GDiscList:
     """Inspect ``unit`` for JBC-SEC-001 (injection immunity & eval/deserialization ban)."""
     b = unit.bindings
     has_p = bool(b.partial_calls or b.partial_vars)
-    uninvoked = _uninvoked_partial_ids(unit) if b.partial_calls else set()
-    ust: _UnitSecState | None = _build_unit_sec_state(unit) if has_p else None
-    out: list[RawDiscrepancy] = []
+    uninv = uninvoked_partial_ids(unit)
+    arg_ids = (
+        frozenset(id(a) for c in unit.calls for a in (*c.args, *(kw.value for kw in c.keywords)))
+        if uninv
+        else frozenset()
+    )
+    need_refs = unit_has_non_call_sink_candidate(unit)
+    ust: _UnitSecState | None = (
+        _build_unit_sec_state(unit, sec001_policy, uninv, arg_ids) if (has_p or need_refs) else None
+    )
+    out = check_banned_exec_subclasses(unit)
     for node in unit.calls:
         cached = b.call_callees.get(id(node), "")
         if ust is None and _is_sec_001_fast_safe(node, cached):
             continue
-        ust = ust or _build_unit_sec_state(unit)
-        if (hit := _eval_sec_001_node(ust, node, cached, uninvoked, has_p=has_p)) is not None:
+        ust = ust or _build_unit_sec_state(unit, sec001_policy, uninv, arg_ids)
+        if (hit := _eval_sec_001_node(ust, node, cached, has_p=has_p)) is not None:
+            ust.flagged_ids.add(id(node))
             out.append(hit)
-    return out
-
-
-def _expr_references_sensitive_var(expr: ast.expr) -> str | None:
-    for sub in ast.walk(expr):
-        if isinstance(sub, ast.Name) and is_sensitive_identifier(sub.id):
-            return sub.id
-        if isinstance(sub, ast.Attribute) and is_sensitive_identifier(sub.attr):
-            return sub.attr
-    return None
-
-
-def _extract_assigned_str(node: ast.AST) -> tuple[str, str]:
-    lhs, rhs = _assign_pair(node)
-    return (
-        (lhs, rhs.value)
-        if (lhs and isinstance(rhs, ast.Constant) and isinstance(rhs.value, str))
-        else ("", "")
-    )
-
-
-def _check_hardcoded_credentials(unit: SourceUnit) -> list[RawDiscrepancy]:
-    enum_ids = {id(s) for c in unit.classes if is_enum_class(c) for s in ast.walk(c)}
-    assign_t = (ast.Assign, ast.AnnAssign)
-    out: list[RawDiscrepancy] = []
-    for node in unit.all_nodes:
-        if id(node) in enum_ids:
-            continue
-        if (
-            isinstance(node, ast.Constant)
-            and isinstance(node.value, str)
-            and CREDENTIAL_LITERAL_RE.search(node.value)
-        ):
-            msg = "Source contains a hardcoded credential or private-key literal."
-            rem = "Load secrets from a vault or injected SecretStr configuration."
-            out.append(_node_hit("JBC-SEC-002", unit, node, msg, rem))
-            continue
-        if not isinstance(node, assign_t):
-            continue
-        t_name, a_val = _extract_assigned_str(node)
-        if t_name and a_val and is_sensitive_identifier(t_name) and a_val.lower() != t_name.lower():
-            msg = f"Sensitive identifier '{t_name}' assigned a hardcoded literal."
-            rem = "Inject credentials at runtime rather than embedding literals."
-            out.append(_node_hit("JBC-SEC-002", unit, node, msg, rem))
-    return out
-
-
-def _sink_args_for_node(node: ast.AST) -> list[ast.expr]:
-    if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
-        return list(node.exc.args)
-    if not isinstance(node, ast.Call):
-        return []
-    fn = node.func
-    if isinstance(fn, ast.Name):
-        return list(node.args) if fn.id == "print" or fn.id in _LOG_METHODS else []
-    if isinstance(fn, ast.Attribute):
-        return list(node.args) if fn.attr in _LOG_METHODS else []
-    callee = _dotted_expr(fn)
-    return (
-        list(node.args)
-        if callee == "print" or callee.rsplit(".", maxsplit=1)[-1] in _LOG_METHODS
-        else []
-    )
-
-
-def _check_sensitive_sink_interpolation(unit: SourceUnit) -> list[RawDiscrepancy]:
-    rem = "Redact sensitive values before logging or raising errors."
-    sink_t = (ast.Call, ast.Raise)
-    return [
-        _node_hit(
-            "JBC-SEC-002", unit, n, f"Sensitive variable '{v}' leaked into log/error output.", rem
-        )
-        for n in unit.all_nodes
-        if isinstance(n, sink_t)
-        for a in _sink_args_for_node(n)
-        if (v := _expr_references_sensitive_var(a)) is not None
-    ]
-
-
-def _field_is_redacted(stmt: ast.AnnAssign) -> bool:
-    if any(
-        isinstance(s, ast.Name) and s.id in {"SecretStr", "SecretBytes"}
-        for s in ast.walk(stmt.annotation)
-    ):
-        return True
-    if isinstance(stmt.value, ast.Call) and _dotted_expr(stmt.value.func).endswith("Field"):
-        return any(
-            kw.arg == "repr" and isinstance(kw.value, ast.Constant) and kw.value.value is False
-            for kw in stmt.value.keywords
-        )
-    return False
-
-
-def _check_pydantic_sensitive_fields(unit: SourceUnit) -> list[RawDiscrepancy]:
-    rem = "Type field as SecretStr or pass repr=False to Field()."
-    out: list[RawDiscrepancy] = []
-    for c in unit.classes:
-        if not is_pydantic_model_class(c):
-            continue
-        for s in c.body:
-            if (
-                isinstance(s, ast.AnnAssign)
-                and isinstance(s.target, ast.Name)
-                and is_sensitive_identifier(s.target.id)
-                and not _field_is_redacted(s)
-            ):
-                sym = f"{c.name}.{s.target.id}"
-                m = f"Sensitive field '{sym}' lacks SecretStr or Field(repr=False)."
-                out.append(_node_hit("JBC-SEC-002", unit, s, m, rem, symbol=sym))
-    return out
-
-
-@jezz_callable
-def check_sec_002(unit: GuardedSourceUnit) -> _GDiscList:
-    """Inspect ``unit`` for JBC-SEC-002 (secret containment & redaction)."""
-    return [
-        *_check_hardcoded_credentials(unit),
-        *_check_sensitive_sink_interpolation(unit),
-        *_check_pydantic_sensitive_fields(unit),
-    ]
-
-
-@jezz_callable
-def check_sec_003(unit: GuardedSourceUnit) -> _GDiscList:
-    """Inspect ``unit`` for JBC-SEC-003 (extra='forbid', strict=True, allow_inf_nan=False)."""
-    rem = "Set model_config = STRICT_FROZEN_CONFIG or STRICT_MUTABLE_CONFIG."
-    out: list[RawDiscrepancy] = []
-    for c in unit.classes:
-        if is_pydantic_model_class(c) and not model_is_strictly_closed(c):
-            m = f"BaseModel '{c.name}' omits extra='forbid', strict=True, or allow_inf_nan=False."
-            out.append(_node_hit("JBC-SEC-003", unit, c, m, rem, symbol=c.name))
-    return out
-
-
-def _check_public_bag_signatures(unit: SourceUnit, ctx: CallableContext) -> list[RawDiscrepancy]:
-    args = [*ctx.node.args.posonlyargs, *ctx.node.args.args, *ctx.node.args.kwonlyargs]
-    qn, in_r = ctx.qualname, "Accept a closed Pydantic BaseModel ingress schema."
-    out: list[RawDiscrepancy] = []
-    for a in args:
-        if a.annotation is not None and is_untyped_object_bag(a.annotation):
-            m = f"Public parameter '{a.arg}' in '{qn}' accepts an untyped dict/Mapping."
-            out.append(_node_hit("JBC-SEC-004", unit, a, m, in_r, symbol=qn))
-    if ctx.node.returns is not None and is_untyped_object_bag(ctx.node.returns):
-        eg_m = f"Public callable '{qn}' returns an untyped dict/Mapping egress bag."
-        eg_r = "Project egress data through a dedicated frozen BaseModel."
-        out.append(_node_hit("JBC-SEC-004", unit, ctx.node.returns, eg_m, eg_r, symbol=qn))
-    return out
-
-
-@jezz_callable
-def check_sec_004(unit: GuardedSourceUnit) -> _GDiscList:
-    """Inspect ``unit`` for JBC-SEC-004 (typed wire ingress & explicit egress projection)."""
-    if unit.is_test_file:
-        return []
-    j_r = "Use Model.model_validate_json() or TypeAdapter(T).validate_json()."
-    out: list[RawDiscrepancy] = []
-    for n in unit.calls:
-        if (
-            isinstance(n.func, ast.Attribute)
-            and n.func.attr in {"loads", "load"}
-            and (c := _dotted_expr(n.func)) in _UNTYPED_JSON_CALLS
-        ):
-            m = f"Untyped '{c}()' produces unvalidated dict/list trees."
-            out.append(_node_hit("JBC-SEC-004", unit, n, m, j_r))
-    for ctx in unit.callables:
-        if not ctx.node.name.startswith("_"):
-            out.extend(_check_public_bag_signatures(unit, ctx))
+    if need_refs and ust is not None:
+        out.extend(_check_first_class_sink_refs(ust))
     return out

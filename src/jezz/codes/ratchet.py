@@ -257,13 +257,22 @@ def resolve_git_changed_paths(
     clean_ref = validate_git_ref(base_ref)
     merge_base = _run_git_command(
         resolved_root,
-        ("merge-base", clean_ref, "HEAD"),
+        ("merge-base", "--end-of-options", clean_ref, "HEAD"),
         timeout_sec,
     ).strip()
     clean_base = validate_git_ref(merge_base)
     diff_out = _run_git_command(
         resolved_root,
-        ("diff", "-z", "--relative", "--name-only", "--diff-filter=ACMR", clean_base, "--"),
+        (
+            "diff",
+            "-z",
+            "--relative",
+            "--name-only",
+            "--diff-filter=ACMR",
+            "--end-of-options",
+            clean_base,
+            "--",
+        ),
         timeout_sec,
     )
     discovered = _extract_contained_source_paths(resolved_root, diff_out)

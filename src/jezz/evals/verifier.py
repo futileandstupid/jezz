@@ -460,12 +460,23 @@ class UvWorkspaceVerifier:
         oracle_file = _write_ws_file(
             resolved_ws, "_heldout_oracle/test_oracle.py", task.oracle_test_source
         )
-        seed_args = (f"--hypothesis-seed={task.seed}",) if task.seed > 0 else ()
+        rel_orac = oracle_file.relative_posix
+        seeded_cmd = (
+            "pytest",
+            "-q",
+            "--hypothesis-seed",
+            str(task.seed),
+            "-o",
+            "testpaths=[]",
+            "--",
+            rel_orac,
+        )
+        unseeded_cmd = ("pytest", "-q", "-o", "testpaths=[]", "--", rel_orac)
         try:
-            oracle_rc, oracle_out = self._run_uv(
-                resolved_ws,
-                ("pytest", "-q", *seed_args, "-o", "testpaths=[]", oracle_file.relative_posix),
-                seed=task.seed,
+            oracle_rc, oracle_out = (
+                self._run_uv(resolved_ws, seeded_cmd, seed=task.seed)
+                if task.seed > 0
+                else self._run_uv(resolved_ws, unseeded_cmd)
             )
         finally:
             if oracle_dir.resolved_path.exists():

@@ -843,51 +843,30 @@ def _check_ts_json_or_path_call(
     return out
 
 
+def _ts_disc(cid: str, span: SourceSpan, msg: str, rem: str) -> RawDiscrepancy:
+    return RawDiscrepancy(code_id=cid, location=span, message=msg, remediation=rem)
+
+
 def _check_ts_obs_vrf_call(
-    span: SourceSpan,
-    callee: str,
-    first_arg: ts.Node | None,
-    is_test: bool,
+    span: SourceSpan, callee: str, first_arg: ts.Node | None, is_test: bool
 ) -> list[RawDiscrepancy]:
     out: list[RawDiscrepancy] = []
     if not is_test and callee in {"console.log", "console.debug", "console.info"}:
-        out.append(
-            RawDiscrepancy(
-                code_id="JBC-OBS-001",
-                location=span,
-                message=f"Unstructured '{callee}()' call in production TypeScript module.",
-                remediation="Emit structured telemetry records or return typed domain values.",
-            )
-        )
+        msg = f"Unstructured '{callee}()' call in production TypeScript module."
+        rem = "Emit structured telemetry records or return typed domain values."
+        out.append(_ts_disc("JBC-OBS-001", span, msg, rem))
     if callee == "Math.random":
-        out.append(
-            RawDiscrepancy(
-                code_id="JBC-OBS-003",
-                location=span,
-                message="Unseeded 'Math.random()' compromises determinism and security.",
-                remediation="Inject a seeded PRNG or use crypto.getRandomValues / randomBytes.",
-            )
-        )
+        msg = "Unseeded 'Math.random()' compromises determinism and security."
+        rem = "Inject a seeded PRNG or use crypto.getRandomValues / randomBytes."
+        out.append(_ts_disc("JBC-OBS-003", span, msg, rem))
     if callee in {"it.skip", "test.skip", "describe.skip"}:
-        out.append(
-            RawDiscrepancy(
-                code_id="JBC-VRF-004",
-                location=span,
-                message=f"Skipped test '{callee}()' bypasses dynamic verification.",
-                remediation="Remove .skip or register a time-bounded CodeVariance.",
-            )
-        )
+        msg = f"Skipped test '{callee}()' bypasses dynamic verification."
+        out.append(_ts_disc("JBC-VRF-004", span, msg, "Remove .skip or register a CodeVariance."))
     if callee.endswith(".catch") and first_arg is not None:
         cb_body = first_arg.child_by_field_name("body")
         if cb_body is not None and cb_body.type == "statement_block" and not cb_body.named_children:
-            out.append(
-                RawDiscrepancy(
-                    code_id="JBC-FLT-001",
-                    location=span,
-                    message="Promise '.catch(() => {})' silently swallows rejected fault.",
-                    remediation="Handle rejection explicitly or propagate a chained Error.",
-                )
-            )
+            msg = "Promise '.catch(() => {})' silently swallows rejected fault."
+            out.append(_ts_disc("JBC-FLT-001", span, msg, "Handle rejection or propagate Error."))
     return out
 
 
@@ -916,38 +895,59 @@ def _is_deno_cmd_shell(node: ts.Node, env: TsExecEnv) -> bool:
     return has_shell_exec_vector([prog, *arg_toks])
 
 
-def _check_ts_new_node(
-    file_path: str,
-    node: ts.Node,
-    env: TsExecEnv,
-) -> list[RawDiscrepancy]:
+def _check_ts_new_node(file_path: str, node: ts.Node, env: TsExecEnv) -> list[RawDiscrepancy]:
     ctor = canonical_ts_expr(node.child_by_field_name("constructor"), env)
     if ctor == "Deno.Command" and _is_deno_cmd_shell(node, env):
-        return [
-            RawDiscrepancy(
-                code_id="JBC-SEC-001",
-                location=node_span(file_path, node),
-                message="Process constructor 'new Deno.Command()' invokes shell '-c'.",
-                remediation="Pass discrete non-shell binary arguments to Deno.Command.",
-            )
-        ]
+        msg = "Process constructor 'new Deno.Command()' invokes shell '-c'."
+        rem = "Pass discrete non-shell binary arguments to Deno.Command."
+        return [_ts_disc("JBC-SEC-001", node_span(file_path, node), msg, rem)]
     if ctor not in TS_BANNED_NEW_CTORS:
         return []
-    return [
-        RawDiscrepancy(
-            code_id="JBC-SEC-001",
-            location=node_span(file_path, node),
-            message=f"Prohibited dynamic code compilation constructor 'new {ctor}()'.",
-            remediation="Eliminate dynamic code compilation in favor of static dispatch.",
-        )
-    ]
+    msg = f"Prohibited dynamic code compilation constructor 'new {ctor}()'."
+    rem = "Eliminate dynamic code compilation in favor of static dispatch."
+    return [_ts_disc("JBC-SEC-001", node_span(file_path, node), msg, rem)]
+
+
+_TS_ALL_SINK_REFS: Final[frozenset[str]] = (
+    TS_BANNED_EXEC_SINKS | TS_SHELL_OPT_SINKS | TS_BANNED_NEW_CTORS
+)
+_TS_SKIP_REF_PARENTS: Final[frozenset[str]] = frozenset(
+    {"import_specifier", "import_clause", "namespace_import", "export_specifier"}
+)
+
+
+def _is_ts_non_callee_pos(node: ts.Node) -> bool:
+    p = node.parent
+    if p is None or p.type in _TS_SKIP_REF_PARENTS:
+        return False
+    if p.type == "member_expression" and p.child_by_field_name("object") == node:
+        return False
+    if p.type == "call_expression" and p.child_by_field_name("function") == node:
+        return False
+    if p.type == "new_expression" and p.child_by_field_name("constructor") == node:
+        return False
+    if p.type == "variable_declarator" and p.child_by_field_name("name") == node:
+        return False
+    if p.type == "assignment_expression" and p.child_by_field_name("left") == node:
+        return False
+    return not (p.type == "pair" and p.child_by_field_name("key") == node)
+
+
+def _check_ts_sink_ref_node(
+    file_path: str, node: ts.Node, env: TsExecEnv, is_test: bool
+) -> list[RawDiscrepancy]:
+    if is_test or not _is_ts_non_callee_pos(node):
+        return []
+    resolved = canonical_ts_expr(node, env)
+    if resolved not in _TS_ALL_SINK_REFS:
+        return []
+    msg = f"Sink '{resolved}' passed or bound as a first-class callable."
+    rem = "Invoke safe argument arrays directly rather than passing sink callables."
+    return [_ts_disc("JBC-SEC-001", node_span(file_path, node), msg, rem)]
 
 
 def _check_ts_call_node(
-    file_path: str,
-    call: ts.Node,
-    is_test: bool,
-    env: TsExecEnv,
+    file_path: str, call: ts.Node, is_test: bool, env: TsExecEnv
 ) -> list[RawDiscrepancy]:
     callee = canonical_ts_expr(call.child_by_field_name("function"), env)
     args_node = call.child_by_field_name("arguments")
@@ -986,6 +986,8 @@ def scan_typescript_cst_hazards(
         if node.type == "new_expression":
             out.extend(_check_ts_new_node(file_path, node, env))
             continue
+        if node.type in {"identifier", "member_expression"}:
+            out.extend(_check_ts_sink_ref_node(file_path, node, env, is_test))
         scanner = _TS_NODE_SCANNERS.get(node.type)
         if scanner is not None:
             out.extend(scanner(file_path, node, is_test))

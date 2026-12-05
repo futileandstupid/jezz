@@ -426,6 +426,47 @@ def _discover_scoped_cargo_packages(
     return tuple(sorted(names))
 
 
+def _run_cargo_test_crates(
+    repo_root: Path, scoped_crates: Sequence[str], spec: _SubprocessGateSpec, timeout_sec: float
+) -> GateAttestation:
+    if not scoped_crates:
+        return _run_subprocess_gate(repo_root, ("cargo", "test", "--quiet"), spec, timeout_sec)
+    last = _run_subprocess_gate(
+        repo_root, ("cargo", "test", "--quiet", "-p", scoped_crates[0]), spec, timeout_sec
+    )
+    for crate in scoped_crates[1:]:
+        if not last.passed:
+            return last
+        last = _run_subprocess_gate(
+            repo_root, ("cargo", "test", "--quiet", "-p", crate), spec, timeout_sec
+        )
+    return last
+
+
+def _run_cargo_check_crates(
+    repo_root: Path, scoped_crates: Sequence[str], spec: _SubprocessGateSpec, timeout_sec: float
+) -> GateAttestation:
+    base = ("cargo", "check", "--all-targets", "--quiet")
+    if not scoped_crates:
+        return _run_subprocess_gate(repo_root, base, spec, timeout_sec)
+    last = _run_subprocess_gate(
+        repo_root,
+        ("cargo", "check", "--all-targets", "--quiet", "-p", scoped_crates[0]),
+        spec,
+        timeout_sec,
+    )
+    for crate in scoped_crates[1:]:
+        if not last.passed:
+            return last
+        last = _run_subprocess_gate(
+            repo_root,
+            ("cargo", "check", "--all-targets", "--quiet", "-p", crate),
+            spec,
+            timeout_sec,
+        )
+    return last
+
+
 class CargoSubprocessGateRunner:
     """Subprocess dynamic and static-type gate runner for Rust Cargo workspaces."""
 
@@ -458,7 +499,6 @@ class CargoSubprocessGateRunner:
             if self._ratchet_to_scope
             else ()
         )
-        pkg_flags = tuple(flag for pkg in scoped_crates for flag in ("-p", pkg))
         env = {"CARGO_TERM_COLOR": "never"}
         dyn_spec = _SubprocessGateSpec(
             gate_kind=GateKind.DYNAMIC_SUITE,
@@ -467,12 +507,7 @@ class CargoSubprocessGateRunner:
             extra_env=env,
         )
         dyn_att = (
-            _run_subprocess_gate(
-                sandbox.repo_root,
-                ("cargo", "test", "--quiet", *pkg_flags),
-                dyn_spec,
-                self._timeout_sec,
-            )
+            _run_cargo_test_crates(sandbox.repo_root, scoped_crates, dyn_spec, self._timeout_sec)
             if has_tests
             else _failed_attestation(
                 GateKind.DYNAMIC_SUITE,
@@ -489,11 +524,8 @@ class CargoSubprocessGateRunner:
             fallback_checks=max(1, len(rs_units)),
             extra_env=env,
         )
-        static_att = _run_subprocess_gate(
-            sandbox.repo_root,
-            ("cargo", "check", "--all-targets", "--quiet", *pkg_flags),
-            static_spec,
-            self._timeout_sec,
+        static_att = _run_cargo_check_crates(
+            sandbox.repo_root, scoped_crates, static_spec, self._timeout_sec
         )
         return dyn_att, static_att
 
@@ -520,6 +552,38 @@ def _scoped_go_pkgs_have_tests(repo_root: Path, pkgs: Sequence[str]) -> bool:
         if pkg_dir.is_dir() and any(pkg_dir.glob("*_test.go")):
             return True
     return False
+
+
+def _run_go_test_pkgs(
+    repo_root: Path, scoped_pkgs: Sequence[str], spec: _SubprocessGateSpec, timeout_sec: float
+) -> GateAttestation:
+    if not scoped_pkgs:
+        return _run_subprocess_gate(repo_root, ("go", "test", "-v", "./..."), spec, timeout_sec)
+    last: GateAttestation | None = None
+    for pkg in scoped_pkgs:
+        if last is not None and not last.passed:
+            return last
+        rel = pkg.removeprefix("./")
+        cmd = ("go", "test", "-v", ".") if pkg == "." else ("go", "test", "-v", f"./{rel}")
+        last = _run_subprocess_gate(repo_root, cmd, spec, timeout_sec)
+    assert last is not None
+    return last
+
+
+def _run_go_vet_pkgs(
+    repo_root: Path, scoped_pkgs: Sequence[str], spec: _SubprocessGateSpec, timeout_sec: float
+) -> GateAttestation:
+    if not scoped_pkgs:
+        return _run_subprocess_gate(repo_root, ("go", "vet", "./..."), spec, timeout_sec)
+    last: GateAttestation | None = None
+    for pkg in scoped_pkgs:
+        if last is not None and not last.passed:
+            return last
+        rel = pkg.removeprefix("./")
+        cmd = ("go", "vet", ".") if pkg == "." else ("go", "vet", f"./{rel}")
+        last = _run_subprocess_gate(repo_root, cmd, spec, timeout_sec)
+    assert last is not None
+    return last
 
 
 class GoSubprocessGateRunner:
@@ -549,11 +613,10 @@ class GoSubprocessGateRunner:
             if self._ratchet_to_scope
             else ()
         )
-        vet_targets = scoped_pkgs if scoped_pkgs else ("./...",)
-        test_targets = (
+        test_pkgs = (
             scoped_pkgs
             if (scoped_pkgs and _scoped_go_pkgs_have_tests(sandbox.repo_root, scoped_pkgs))
-            else ("./...",)
+            else ()
         )
         dyn_spec = _SubprocessGateSpec(
             gate_kind=GateKind.DYNAMIC_SUITE,
@@ -561,12 +624,7 @@ class GoSubprocessGateRunner:
             fallback_checks=max(1, len(go_tests)),
         )
         dyn_att = (
-            _run_subprocess_gate(
-                sandbox.repo_root,
-                ("go", "test", "-v", *test_targets),
-                dyn_spec,
-                self._timeout_sec,
-            )
+            _run_go_test_pkgs(sandbox.repo_root, test_pkgs, dyn_spec, self._timeout_sec)
             if go_tests
             else _failed_attestation(
                 GateKind.DYNAMIC_SUITE,
@@ -582,11 +640,8 @@ class GoSubprocessGateRunner:
             tool_name="go-vet",
             fallback_checks=max(1, len(go_units)),
         )
-        static_att = _run_subprocess_gate(
-            sandbox.repo_root,
-            ("go", "vet", *vet_targets),
-            static_spec,
-            self._timeout_sec,
+        static_att = _run_go_vet_pkgs(
+            sandbox.repo_root, scoped_pkgs, static_spec, self._timeout_sec
         )
         return dyn_att, static_att
 

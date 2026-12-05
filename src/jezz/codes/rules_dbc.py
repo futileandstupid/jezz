@@ -4,6 +4,8 @@ import ast
 from collections.abc import Sequence
 from typing import Annotated, Final
 
+from pydantic import Field
+
 from jezz.codes.ast_utils import (
     CallableContext,
     GuardedSourceUnit,
@@ -15,6 +17,7 @@ from jezz.codes.ast_utils import (
     is_abstract_or_overload,
     is_node_visitor_class,
     is_pydantic_model_class,
+    resolve_aliased_dotted_name,
 )
 from jezz.codes.complexity import strip_leading_docstring
 from jezz.guards import InstanceGuard, jezz_callable
@@ -663,3 +666,332 @@ def check_dbc_005(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
         if _requires_public_breaker(ctx, unit.file_path):
             discrepancies.extend(_check_public_param_bounds(unit, ctx))
     return discrepancies
+
+
+_STRICT_CONFIG_PRESETS: Final[frozenset[str]] = frozenset(
+    {"STRICT_FROZEN_CONFIG", "STRICT_MUTABLE_CONFIG"}
+)
+
+
+def _ast_tail_ident(expr: ast.expr) -> str:
+    if isinstance(expr, ast.Name):
+        return expr.id
+    return expr.attr if isinstance(expr, ast.Attribute) else ""
+
+
+def _extract_model_config_value(stmt: ast.stmt) -> ast.expr | None:
+    if isinstance(stmt, ast.Assign) and any(
+        isinstance(t, ast.Name) and t.id == "model_config" for t in stmt.targets
+    ):
+        return stmt.value
+    if (
+        isinstance(stmt, ast.AnnAssign)
+        and isinstance(stmt.target, ast.Name)
+        and stmt.target.id == "model_config"
+    ):
+        return stmt.value
+    return None
+
+
+def _keywords_satisfy_strict_schema(keywords: Sequence[ast.keyword]) -> bool:
+    kw_map = {
+        kw.arg: kw.value.value
+        for kw in keywords
+        if kw.arg is not None and isinstance(kw.value, ast.Constant)
+    }
+    return (
+        kw_map.get("extra") == "forbid"
+        and kw_map.get("strict") is True
+        and kw_map.get("allow_inf_nan") is False
+    )
+
+
+@jezz_callable
+def model_is_strictly_closed(
+    cls_node: Annotated[ast.ClassDef, InstanceGuard(ast.ClassDef)],
+) -> bool:
+    """Return True iff ``cls_node`` sets strict closed Pydantic ``model_config``."""
+    if _keywords_satisfy_strict_schema(cls_node.keywords):
+        return True
+    for stmt in cls_node.body:
+        val = _extract_model_config_value(stmt)
+        if val is None:
+            continue
+        if _ast_tail_ident(val) in _STRICT_CONFIG_PRESETS:
+            return True
+        if isinstance(val, ast.Call) and _keywords_satisfy_strict_schema(val.keywords):
+            return True
+    return False
+
+
+def _untyped_bag_bounded(expr: ast.expr, remaining_depth: int) -> bool:
+    if remaining_depth <= 0:
+        return False
+    if isinstance(expr, ast.Name) and expr.id in {"dict", "Mapping"}:
+        return True
+    if not isinstance(expr, ast.Subscript):
+        return False
+    root = _ast_tail_ident(expr.value)
+    if root == "Annotated" and isinstance(expr.slice, ast.Tuple) and expr.slice.elts:
+        return _untyped_bag_bounded(expr.slice.elts[0], remaining_depth - 1)
+    if root not in {"dict", "Mapping"}:
+        return False
+    if isinstance(expr.slice, ast.Tuple) and len(expr.slice.elts) == 2:
+        val_type = expr.slice.elts[1]
+        return isinstance(val_type, ast.Name) and val_type.id in {"object", "Any"}
+    return False
+
+
+@jezz_callable
+def is_untyped_object_bag(
+    expr: Annotated[ast.expr, InstanceGuard(ast.expr)],
+) -> bool:
+    """Return True iff ``expr`` is bare dict/Mapping or dict[str, object]/Mapping[str, object]."""
+    return _untyped_bag_bounded(expr, 16)
+
+
+def _is_dynamic_sql_raw(expr: ast.expr) -> bool:
+    if isinstance(expr, ast.JoinedStr):
+        return True
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add | ast.Mod):
+        return True
+    return (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Attribute)
+        and expr.func.attr == "format"
+    )
+
+
+@jezz_callable
+def is_dynamic_sql_query(
+    expr: Annotated[ast.expr, InstanceGuard(ast.expr)],
+) -> bool:
+    """Return True iff ``expr`` builds SQL via string interpolation, ``+``/``%``, or ``.format``."""
+    return _is_dynamic_sql_raw(expr)
+
+
+@jezz_callable
+def collect_sql_vars(
+    pairs: Annotated[Sequence[tuple[str, ast.expr]], InstanceGuard(Sequence)],
+) -> Annotated[frozenset[str], InstanceGuard(frozenset)]:
+    """Propagate local identifiers assigned dynamically interpolated SQL query strings."""
+    sql_vars: set[str] = set()
+    for _ in range(4):
+        for lhs, rhs in pairs:
+            if _is_dynamic_sql_raw(rhs) or (isinstance(rhs, ast.Name) and rhs.id in sql_vars):
+                sql_vars.add(lhs)
+    return frozenset(sql_vars)
+
+
+@jezz_callable
+def extract_assign_pair(
+    stmt: Annotated[ast.AST, InstanceGuard(ast.AST)],
+) -> Annotated[tuple[str, ast.expr | None], InstanceGuard(tuple)]:
+    """Return ``(lhs_name, rhs_expr)`` for single-target ``Assign`` or ``AnnAssign`` AST nodes."""
+    if (
+        isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(stmt.targets[0], ast.Name)
+    ):
+        return stmt.targets[0].id, stmt.value
+    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+        return stmt.target.id, stmt.value
+    return "", None
+
+
+@jezz_callable
+def unshadowed_top_nodes(
+    top_nodes: Annotated[Sequence[ast.AST], InstanceGuard(Sequence)],
+    fn_nodes: Annotated[Sequence[ast.AST], InstanceGuard(Sequence)],
+) -> Annotated[list[ast.AST], InstanceGuard(list)]:
+    """Filter module-scope AST nodes excluding identifiers locally rebound inside ``fn_nodes``."""
+    local_stores = {
+        n.id for n in fn_nodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store | ast.Del)
+    }
+    return [
+        n for n in top_nodes if not ((lhs := extract_assign_pair(n)[0]) and lhs in local_stores)
+    ]
+
+
+@jezz_callable
+def bind_helper_call_params(
+    fn: Annotated[
+        ast.FunctionDef | ast.AsyncFunctionDef,
+        InstanceGuard((ast.FunctionDef, ast.AsyncFunctionDef)),
+    ],
+    params: Annotated[Sequence[str], Field(max_length=128)],
+    call: Annotated[ast.Call, InstanceGuard(ast.Call)],
+) -> tuple[dict[str, tuple[ast.expr, bool]], set[str]] | None:
+    """Bind helper call args/defaults into ``(expr, in_caller_scope)`` map and unbound set."""
+    if any(isinstance(a, ast.Starred) for a in call.args) or any(
+        kw.arg is None for kw in call.keywords
+    ):
+        return None
+    pos_all = [a.arg for a in [*fn.args.posonlyargs, *fn.args.args]]
+    all_p = [*params, *(a.arg for a in fn.args.kwonlyargs)]
+    bound: dict[str, tuple[ast.expr, bool]] = {}
+    d_off = len(pos_all) - len(fn.args.defaults)
+    for p_nm, d_ex in zip(pos_all[d_off:], fn.args.defaults, strict=True):
+        if p_nm in all_p:
+            bound[p_nm] = (d_ex, False)
+    for kw_a, kw_d in zip(fn.args.kwonlyargs, fn.args.kw_defaults, strict=True):
+        if kw_d is not None:
+            bound[kw_a.arg] = (kw_d, False)
+    for i in range(min(len(params), len(call.args))):
+        bound[params[i]] = (call.args[i], True)
+    for kw in call.keywords:
+        if kw.arg in all_p:
+            bound[kw.arg] = (kw.value, True)
+    return bound, set(all_p) - set(bound)
+
+
+_BANNED_EXEC_BASE_CLASSES: Final[frozenset[str]] = frozenset(
+    {
+        "code.InteractiveInterpreter",
+        "code.InteractiveConsole",
+        "bdb.Bdb",
+        "pdb.Pdb",
+        "importlib.machinery.SourceFileLoader",
+        "importlib.machinery.ExtensionFileLoader",
+        "importlib.machinery.SourcelessFileLoader",
+        "SourceFileLoader",
+        "ExtensionFileLoader",
+        "SourcelessFileLoader",
+    }
+)
+_UNTYPED_JSON_CALLS: Final[frozenset[str]] = frozenset({"json.loads", "json.load"})
+
+
+def _dbc_hit(
+    cid: str, unit: SourceUnit, node: ast.AST, msg: str, rem: str, *, symbol: str = ""
+) -> RawDiscrepancy:
+    ln, col = getattr(node, "lineno", 1), getattr(node, "col_offset", 0)
+    return RawDiscrepancy(
+        code_id=cid,
+        location=SourceSpan(file_path=unit.file_path, line=ln, column=col, symbol=symbol),
+        message=msg,
+        remediation=rem,
+    )
+
+
+@jezz_callable
+def collect_non_value_ast_ids(unit: GuardedSourceUnit) -> Annotated[set[int], InstanceGuard(set)]:
+    """Return AST node IDs belonging to type annotations or class base expressions."""
+    roots: list[ast.AST] = []
+    for n in unit.all_nodes:
+        match n:
+            case ast.AnnAssign():
+                roots.append(n.annotation)
+            case ast.arg(annotation=ann) if ann is not None:
+                roots.append(ann)
+            case ast.FunctionDef(returns=ret) | ast.AsyncFunctionDef(returns=ret) if (
+                ret is not None
+            ):
+                roots.append(ret)
+            case ast.TypeAlias():
+                roots.append(n.value)
+            case ast.ClassDef():
+                roots.extend(n.bases)
+    return {id(sub) for r in roots for sub in ast.walk(r)}
+
+
+@jezz_callable
+def check_banned_exec_subclasses(unit: GuardedSourceUnit) -> _GDiscList:
+    """Emit JBC-SEC-001 discrepancies for classes inheriting banned exec/loader bases."""
+    out: list[RawDiscrepancy] = []
+    for cls in unit.classes:
+        if unit.file_path.endswith("jezz/codes/taxonomy.py") and cls.name == "_VerifiedBytesLoader":
+            continue
+        for base in cls.bases:
+            resolved = resolve_aliased_dotted_name(base, unit.bindings.sym_aliases)
+            if resolved in _BANNED_EXEC_BASE_CLASSES:
+                msg = f"Class '{cls.name}' subclasses prohibited execution/loader '{resolved}'."
+                rem = "Remove dynamic interpreter/loader inheritance."
+                out.append(_dbc_hit("JBC-SEC-001", unit, cls, msg, rem, symbol=cls.name))
+    return out
+
+
+@jezz_callable
+def check_sec_003(unit: GuardedSourceUnit) -> _GDiscList:
+    """Inspect ``unit`` for JBC-SEC-003 (extra='forbid', strict=True, allow_inf_nan=False)."""
+    rem = "Set model_config = STRICT_FROZEN_CONFIG or STRICT_MUTABLE_CONFIG."
+    out: list[RawDiscrepancy] = []
+    for c in unit.classes:
+        if is_pydantic_model_class(c) and not model_is_strictly_closed(c):
+            m = f"BaseModel '{c.name}' omits extra='forbid', strict=True, or allow_inf_nan=False."
+            out.append(_dbc_hit("JBC-SEC-003", unit, c, m, rem, symbol=c.name))
+    return out
+
+
+def _check_public_bag_signatures(unit: SourceUnit, ctx: CallableContext) -> list[RawDiscrepancy]:
+    args = [*ctx.node.args.posonlyargs, *ctx.node.args.args, *ctx.node.args.kwonlyargs]
+    qn, in_r = ctx.qualname, "Accept a closed Pydantic BaseModel ingress schema."
+    out: list[RawDiscrepancy] = []
+    for a in args:
+        if a.annotation is not None and is_untyped_object_bag(a.annotation):
+            m = f"Public parameter '{a.arg}' in '{qn}' accepts an untyped dict/Mapping."
+            out.append(_dbc_hit("JBC-SEC-004", unit, a, m, in_r, symbol=qn))
+    if ctx.node.returns is not None and is_untyped_object_bag(ctx.node.returns):
+        eg_m = f"Public callable '{qn}' returns an untyped dict/Mapping egress bag."
+        eg_r = "Project egress data through a dedicated frozen BaseModel."
+        out.append(_dbc_hit("JBC-SEC-004", unit, ctx.node.returns, eg_m, eg_r, symbol=qn))
+    return out
+
+
+@jezz_callable
+def check_sec_004(unit: GuardedSourceUnit) -> _GDiscList:
+    """Inspect ``unit`` for JBC-SEC-004 (typed wire ingress & explicit egress projection)."""
+    if unit.is_test_file:
+        return []
+    j_r = "Use Model.model_validate_json() or TypeAdapter(T).validate_json()."
+    out: list[RawDiscrepancy] = []
+    for n in unit.calls:
+        if (
+            isinstance(n.func, ast.Attribute)
+            and n.func.attr in {"loads", "load"}
+            and (c := dotted_expr_name(n.func)) in _UNTYPED_JSON_CALLS
+        ):
+            m = f"Untyped '{c}()' produces unvalidated dict/list trees."
+            out.append(_dbc_hit("JBC-SEC-004", unit, n, m, j_r))
+    for ctx in unit.callables:
+        if not ctx.node.name.startswith("_"):
+            out.extend(_check_public_bag_signatures(unit, ctx))
+    return out
+
+
+@jezz_callable
+def find_local_callable(
+    call: Annotated[ast.Call, InstanceGuard(ast.Call)],
+    unit: GuardedSourceUnit,
+) -> Annotated[CallableContext | None, InstanceGuard((CallableContext, type(None)))]:
+    """Resolve an intra-module helper or ``self.method`` call target within ``unit``."""
+    if isinstance(call.func, ast.Name):
+        hits = [
+            c for c in unit.callables if c.enclosing_class is None and c.node.name == call.func.id
+        ]
+        return hits[0] if len(hits) == 1 else None
+    if (
+        isinstance(call.func, ast.Attribute)
+        and isinstance(call.func.value, ast.Name)
+        and call.func.value.id == "self"
+    ):
+        attr = call.func.attr
+        hits = [c for c in unit.callables if c.enclosing_class is not None and c.node.name == attr]
+        return hits[0] if len(hits) == 1 else None
+    return None
+
+
+@jezz_callable
+def collect_falsy_vars(
+    pairs: Annotated[Sequence[tuple[str, ast.expr]], InstanceGuard(Sequence)],
+    mutated: Annotated[frozenset[str], InstanceGuard(frozenset)],
+) -> Annotated[frozenset[str], InstanceGuard(frozenset)]:
+    """Return unmutated local variable names statically bound to falsy scalar literals."""
+    return frozenset(
+        lhs
+        for lhs, rhs in pairs
+        if lhs not in mutated
+        and isinstance(rhs, ast.Constant)
+        and rhs.value in (False, 0, "", None)
+        and rhs.value is not True
+    )
