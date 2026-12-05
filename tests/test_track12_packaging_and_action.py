@@ -178,17 +178,32 @@ def _seed_go_git_repo_and_dossier(tmp_path: Path) -> tuple[Path, Path]:
 
 
 def test_release_version_and_pyproject_metadata_parity() -> None:
+    from jezz.plugin import classify_shell_command
+
     root = _repo_root()
     pyproject = tomllib.loads(read_bounded_text(ContainedPath.from_parts(root, "pyproject.toml")))
     project = pyproject["project"]
     assert project["name"] == "jezz"
     assert project["version"] == __version__
-    assert __version__ in {"0.2.1", "0.3.0", "0.4.0", "0.5.0", "0.6.0", "0.6.1", "0.7.0", "0.7.1"}
+    assert __version__ == "0.8.0"
     assert __version__ == SERVER_VERSION
     assert project["requires-python"] == ">=3.14"
     assert project["scripts"]["jezz"] == "jezz.cli:main"
     urls = project["urls"]
     assert "https://github.com/futileandstupid/jezz" in urls["Repository"]
+
+    citation = read_bounded_text(ContainedPath.from_parts(root, "CITATION.cff"))
+    bp_pkg = read_bounded_text(
+        ContainedPath.from_parts(root, "packages/jezz-blueprint/package.json")
+    )
+    assert 'version: "0.8.0"' in citation
+    assert '"version": "0.8.0"' in bp_pkg
+
+    rel_ok = "gh release create v0.8.0 --target main --title 'jezz v0.8.0' --notes-file notes.md"
+    assert classify_shell_command(rel_ok) == (False, (), False)
+    assert classify_shell_command("gh release view v0.8.0") == (False, (), False)
+    assert classify_shell_command("gh release create v0.8.0 .env")[0] is True
+    assert classify_shell_command("gh release delete v0.8.0")[0] is True
 
 
 def test_composite_github_action_and_workflow_dogfood_hygiene() -> None:

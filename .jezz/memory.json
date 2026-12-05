@@ -260,6 +260,17 @@
         "jezz.mcp_blueprint.build_work_permit_mcp_tool_specs",
         "jezz.plugin.initialize_jezz_workspace"
       ]
+    },
+    {
+      "mandate_id": "MND-REL-080",
+      "title": "Release v0.8.0 across package metadata, lockfiles, starter templates, and documentation",
+      "artifact_digest": "f5a86430b6596a008daaae83f84caedd650177129998828589afea521a8ad7c2",
+      "invariants": [
+        "INV-01208 (tests.test_track12_packaging_and_action.test_release_version_and_pyproject_metadata_parity): Package version 0.8.0 matches across pyproject.toml, jezz.__version__, SERVER_VERSION, CITATION.cff, @jezz/blueprint, and template @v0.8.0 pins, and classify_shell_command allows asset-free 'gh release create v0.8.0' while blocking file-upload positional arguments."
+      ],
+      "contract_symbols": [
+        "jezz.plugin.classify_shell_command"
+      ]
     }
   ],
   "architectural_notes": [],
