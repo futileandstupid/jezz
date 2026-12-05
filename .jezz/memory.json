@@ -236,6 +236,17 @@
         "jezz.codes.rules_dbc.check_dbc_001",
         "jezz.codes.rules_flt.check_flt_003"
       ]
+    },
+    {
+      "mandate_id": "MND-GIT-BRANCH-ALLOW",
+      "title": "Allow safe git fetch and non-destructive branch creation in PreToolUse gate",
+      "artifact_digest": "5dfe01d59c36b01c47f5075099aa0f15fbab50ab21e2e74d1c594fe65ce237e6",
+      "invariants": [
+        "INV-0521 (tests.test_fifth_review_redteam.test_rt_08_pretool_gate_allows_gh_pr_squash_merge_and_blocks_unsafe_flags): classify_shell_command permits non-destructive 'git fetch origin main' and 'git switch -c <branch> origin/main' while blocking '--force', '--discard-changes', '-B', '-C', and pathspec checkouts."
+      ],
+      "contract_symbols": [
+        "jezz.plugin.classify_shell_command"
+      ]
     }
   ],
   "architectural_notes": [],

@@ -728,6 +728,9 @@ def test_rt_08_pretool_gate_allows_gh_pr_squash_merge_and_blocks_unsafe_flags(
     assert classify_shell_command("gh pr merge 26 --squash --auto") == (False, (), False)
     assert classify_shell_command("gh pr merge 26 --squash") == (False, (), False)
     assert classify_shell_command("gh pr merge 26 -s --auto") == (False, (), False)
+    assert classify_shell_command("git fetch origin main") == (False, (), False)
+    assert classify_shell_command("git switch -c docs/sync origin/main") == (False, (), False)
+    assert classify_shell_command("git checkout -b docs/sync origin/main") == (False, (), False)
 
     for blocked in (
         "gh pr merge 26",
@@ -737,6 +740,12 @@ def test_rt_08_pretool_gate_allows_gh_pr_squash_merge_and_blocks_unsafe_flags(
         "gh pr merge 26 --squash --delete-branch",
         "gh pr merge 26 --squash -d",
         "gh pr merge 26 --squash --body-file msg.txt",
+        "git fetch --upload-pack=/bin/sh origin main",
+        "git switch -C docs/sync origin/main",
+        "git switch -c docs/sync --discard-changes origin/main",
+        "git checkout -B docs/sync origin/main",
+        "git checkout -b docs/sync -- src/jezz/plugin.py",
+        "git checkout -- src/jezz/plugin.py",
     ):
         is_mut, _, unscoped = classify_shell_command(blocked)
         assert is_mut and unscoped, blocked

@@ -330,11 +330,8 @@ def _lex_pipeline_segments(normalized: str) -> tuple[list[list[str]], list[str],
     except ValueError:
         return [], [], True
 
-    segments: list[list[str]] = []
-    cur: list[str] = []
-    redirects: list[str] = []
-    unscoped = False
-    idx, total = 0, len(raw_tokens)
+    segments, cur, redirects = list[list[str]](), list[str](), list[str]()
+    idx, total, unscoped = 0, len(raw_tokens), False
     budget = LoopBudget(max_steps=total + 4)
     while idx < total:
         budget.tick()
@@ -398,11 +395,19 @@ def _git_push_is_safe(sub_tail: Sequence[str]) -> bool:
 
 _GIT_ADD_BAD: Final[frozenset[str]] = _words("-e --edit -i --interactive -p --patch")
 _GIT_COMMIT_BAD: Final[frozenset[str]] = _words("--amend -n --no-verify --allow-empty")
+_GIT_FETCH_BAD: Final[frozenset[str]] = _words("-u --update-head-ok --upload-pack")
+_GIT_NEW_BR_BAD: Final[frozenset[str]] = _words(
+    "-f --force -C --force-create -B --discard-changes -d --detach -m --merge -p --patch "
+    "--ours --theirs --"
+)
 _GIT_SUB_PREDICATES: Final[Mapping[str, Callable[[Sequence[str]], bool]]] = MappingProxyType(
     {
         "branch": lambda t: all(x in _GIT_BRANCH_RO_FLAGS for x in t),
         "tag": lambda t: not t or t[0] in {"-l", "--list"},
         "remote": lambda t: not t or list(t) == ["-v"] or list(t[:1]) in (["show"], ["get-url"]),
+        "fetch": lambda t: not any(x in _GIT_FETCH_BAD or x.startswith("--upload-pack") for x in t),
+        "switch": lambda t: ("-c" in t or "--create" in t) and _GIT_NEW_BR_BAD.isdisjoint(t),
+        "checkout": lambda t: "-b" in t and _GIT_NEW_BR_BAD.isdisjoint(t),
         "add": lambda t: not any(x in _GIT_ADD_BAD or x.startswith("--chmod") for x in t),
         "commit": lambda t: not any(x in _GIT_COMMIT_BAD or x.startswith("--output") for x in t),
         "push": _git_push_is_safe,
@@ -425,11 +430,8 @@ def _classify_git(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
     while idx < len(tail):
         budget.tick()
         tok = tail[idx]
-        if tok in {"-P", "--no-pager"}:
-            idx += 1
-            continue
-        if tok == "-C" and idx + 1 < len(tail):
-            idx += 2
+        if tok in {"-P", "--no-pager"} or (tok == "-C" and idx + 1 < len(tail)):
+            idx += 2 if tok == "-C" else 1
             continue
         break
     if idx >= len(tail) or tail[idx].startswith("-"):
@@ -492,30 +494,28 @@ def _classify_jezz(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
 
 
 _PYTEST_BAD_PREF: Final[tuple[str, ...]] = tuple(
-    sorted(
-        _words(
-            "--junitxml --junit-xml --result-log --resultlog --basetemp "
-            "--log-file --override-ini --rootdir --confcutdir"
-        )
+    _words(
+        "--junitxml --junit-xml --result-log --resultlog --basetemp "
+        "--log-file --override-ini --rootdir --confcutdir"
     )
 )
 
 
 def _classify_pytest(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
     has_short = any(t.startswith(("-c", "-p", "-o")) and not t.startswith("--") for t in tail)
-    if has_short or any(t.startswith(_PYTEST_BAD_PREF) for t in tail):
-        return True, _non_flag_args(tail), True
     cov_reps = _extract_flag_vals(tail, frozenset({"--cov-report"}))
-    if any(not rep.startswith("term") for rep in cov_reps):
+    if (
+        has_short
+        or any(t.startswith(_PYTEST_BAD_PREF) for t in tail)
+        or any(not rep.startswith("term") for rep in cov_reps)
+    ):
         return True, _non_flag_args(tail), True
     return False, (), False
 
 
 def _classify_mypy(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
     bad = ("--install-types", "--html-report", "--xml-report", "--txt-report", "--junit-xml")
-    if any(t == "--install-types" or t.startswith(bad) for t in tail):
-        return True, _non_flag_args(tail), True
-    return False, (), False
+    return _ro_unless(any(t == "--install-types" or t.startswith(bad) for t in tail), tail)
 
 
 def _classify_ruff(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
@@ -539,11 +539,10 @@ def _classify_ruff(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
 
 def _classify_npm(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
     rem = list(tail[2:]) if len(tail) >= 2 and tail[0] == "--prefix" else list(tail)
-    if rem[:1] == ["test"]:
-        return False, (), False
-    if len(rem) >= 2 and rem[0] == "run" and rem[1] in {"test", "check", "typecheck", "lint"}:
-        return False, (), False
-    return True, _non_flag_args(rem), True
+    is_ro = rem[:1] == ["test"] or (
+        len(rem) >= 2 and rem[0] == "run" and rem[1] in _words("test check typecheck lint")
+    )
+    return _ro_unless(not is_ro, rem)
 
 
 def _is_safe_tsc_or_vitest(verb: str, tail: Sequence[str]) -> bool:
@@ -563,13 +562,10 @@ def _is_safe_go_gate(tail: Sequence[str]) -> bool:
     if not tail:
         return False
     sub, rest = tail[0], tail[1:]
-    if sub == "version":
-        return not rest
-    if sub == "env":
-        return not any(t.startswith(("-w", "-u")) for t in rest)
-    bad_g = ("-o", "--o", "-exec", "--exec")
+    if sub in {"version", "env"}:
+        return (not rest) if sub == "version" else not any(t.startswith(("-w", "-u")) for t in rest)
     return sub in {"test", "vet"} and not any(
-        t in {"-c", "-i"} or t.startswith(bad_g) for t in rest
+        t in {"-c", "-i"} or t.startswith(("-o", "--o", "-exec", "--exec")) for t in rest
     )
 
 
