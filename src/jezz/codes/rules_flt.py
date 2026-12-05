@@ -3,7 +3,7 @@
 import ast
 from collections import deque
 from collections.abc import Mapping, Sequence
-from typing import Final
+from typing import Annotated, Final
 
 from jezz.codes.ast_utils import (
     CallableContext,
@@ -20,7 +20,11 @@ from jezz.codes.ast_utils import (
     resolve_aliased_dotted_name,
 )
 from jezz.codes.rules_cog import check_flt_006 as check_flt_006
-from jezz.guards import LoopBudget, jezz_callable
+from jezz.guards import InstanceGuard, LoopBudget, jezz_callable
+
+type _GDiscList = Annotated[list[RawDiscrepancy], InstanceGuard(list)]
+_WITH_TYPES: Final = (ast.With, ast.AsyncWith)
+_FLT_BIND_TYPES: Final = (ast.Assign, ast.AnnAssign, ast.NamedExpr, ast.With, ast.AsyncWith)
 
 _BROAD_EXCEPTIONS: Final[frozenset[str]] = frozenset({"Exception", "BaseException"})
 _CONTROL_FLOW_EXITS: Final[frozenset[str]] = frozenset(
@@ -29,32 +33,19 @@ _CONTROL_FLOW_EXITS: Final[frozenset[str]] = frozenset(
 _MANAGED_RESOURCE_CALLS: Final[frozenset[str]] = frozenset(
     {"open", "io.open", "socket.socket", "tempfile.NamedTemporaryFile", "subprocess.Popen"}
 )
-_TIMEOUT_REQUIRED_CALLS: Final[frozenset[str]] = frozenset(
-    [
-        "subprocess.run",
-        "subprocess.call",
-        "subprocess.check_call",
-        "subprocess.check_output",
-        "socket.create_connection",
-        "urllib.request.urlopen",
-        "requests.get",
-        "requests.post",
-        "requests.put",
-        "requests.delete",
-        "requests.head",
-        "requests.patch",
-        "requests.options",
-        "requests.request",
-        "httpx.get",
-        "httpx.post",
-        "httpx.put",
-        "httpx.delete",
-        "httpx.head",
-        "httpx.patch",
-        "httpx.options",
-        "httpx.request",
-        "httpx.stream",
-    ]
+
+
+def _words(spec: str) -> frozenset[str]:
+    return frozenset(spec.split())
+
+
+_TIMEOUT_REQUIRED_CALLS: Final[frozenset[str]] = _words(
+    "subprocess.run subprocess.call subprocess.check_call subprocess.check_output "
+    "socket.create_connection urllib.request.urlopen "
+    "requests.get requests.post requests.put requests.delete requests.head "
+    "requests.patch requests.options requests.request "
+    "httpx.get httpx.post httpx.put httpx.delete httpx.head httpx.patch "
+    "httpx.options httpx.request httpx.stream"
 )
 _HTTP_CLIENT_METHODS: Final[frozenset[str]] = frozenset(
     {"get", "post", "put", "delete", "head", "patch", "options", "request", "send", "stream"}
@@ -116,7 +107,8 @@ def _inspect_except_handler(
             message="Exception handler silently discards fault with pass/ellipsis.",
             remediation="Propagate exception, translate with 'from', or log context.",
         )
-    has_action = any(isinstance(sub, ast.Raise | ast.Call) for sub in iter_local_scope_nodes(node))
+    act_t = (ast.Raise, ast.Call)
+    has_action = any(isinstance(sub, act_t) for sub in iter_local_scope_nodes(node))
     if _catches_broad_type(node.type) and not has_action:
         return RawDiscrepancy(
             code_id="JBC-FLT-001",
@@ -128,7 +120,7 @@ def _inspect_except_handler(
 
 
 @jezz_callable
-def check_flt_001(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
+def check_flt_001(unit: GuardedSourceUnit) -> _GDiscList:
     """Inspect ``unit`` for JBC-FLT-001 (prohibition of silent fault suppression)."""
     discrepancies: list[RawDiscrepancy] = []
     for node in unit.all_nodes:
@@ -252,13 +244,15 @@ def _unwrap_with_ctx_id(ctx_expr: ast.expr) -> int:
 def _managed_call_ids(nodes: Sequence[ast.AST]) -> set[int]:
     managed: set[int] = set()
     for node in nodes:
-        if isinstance(node, ast.With | ast.AsyncWith):
+        if isinstance(node, _WITH_TYPES):
             managed.update(_unwrap_with_ctx_id(item.context_expr) for item in node.items)
-            continue
-        if isinstance(node, ast.Call) and node.args:
-            tail = dotted_expr_name(node.func).rsplit(".", maxsplit=1)[-1]
-            if tail in {"enter_context", "enter_async_context"}:
-                managed.add(id(node.args[0]))
+        elif (
+            isinstance(node, ast.Call)
+            and node.args
+            and dotted_expr_name(node.func).rsplit(".", maxsplit=1)[-1]
+            in {"enter_context", "enter_async_context"}
+        ):
+            managed.add(id(node.args[0]))
     return managed
 
 
@@ -431,7 +425,7 @@ def _extract_flt_bind_pairs(node: ast.AST) -> list[tuple[str, ast.expr]]:
         return [(key, node.value)] if key else []
     if isinstance(node, ast.NamedExpr):
         return [(node.target.id, node.value)]
-    if isinstance(node, ast.With | ast.AsyncWith):
+    if isinstance(node, _WITH_TYPES):
         return [
             (key, item.context_expr)
             for item in node.items
@@ -473,13 +467,14 @@ def _propagate_handle_rebinds(
 
 
 def _collect_io_handle_vars(unit: SourceUnit) -> tuple[frozenset[str], frozenset[str]]:
-    untimed_clients: set[str] = set()
-    popen_vars: set[str] = set()
+    untimed_clients, popen_vars = set[str](), set[str]()
     rebinds: list[tuple[str, str]] = []
     for node in unit.all_nodes:
-        for lhs, rhs in _extract_flt_bind_pairs(node):
-            _record_handle_binding(lhs, rhs, unit, untimed_clients, popen_vars, rebinds)
-    _propagate_handle_rebinds(rebinds, untimed_clients, popen_vars)
+        if isinstance(node, _FLT_BIND_TYPES):
+            for lhs, rhs in _extract_flt_bind_pairs(node):
+                _record_handle_binding(lhs, rhs, unit, untimed_clients, popen_vars, rebinds)
+    if untimed_clients or popen_vars:
+        _propagate_handle_rebinds(rebinds, untimed_clients, popen_vars)
     return frozenset(untimed_clients), frozenset(popen_vars)
 
 
@@ -591,11 +586,11 @@ def _check_with_popen_exit(unit: SourceUnit, bad_vars: frozenset[str]) -> list[R
             message="'enter_context(Popen(...))' registers unbounded __exit__ wait().",
             remediation="Manage Popen explicitly with communicate(timeout=...) + kill().",
         )
-        for n in unit.all_nodes
-        if isinstance(n, ast.Call) and _is_enter_ctx_popen(n, unit)
+        for n in unit.calls
+        if _is_enter_ctx_popen(n, unit)
     ]
     for node in unit.all_nodes:
-        if isinstance(node, ast.With | ast.AsyncWith) and any(
+        if isinstance(node, _WITH_TYPES) and any(
             _with_item_lacks_popen_timeout(it, node.body, unit, bad_vars) for it in node.items
         ):
             hits.append(
@@ -713,7 +708,7 @@ def _check_async_subproc_waits(
 
 
 @jezz_callable
-def check_flt_003(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
+def check_flt_003(unit: GuardedSourceUnit) -> _GDiscList:
     """Inspect ``unit`` for JBC-FLT-003 (managed handles, sync timeouts, & bounded retries)."""
     discrepancies: list[RawDiscrepancy] = []
     managed_ids = _managed_call_ids(unit.all_nodes)

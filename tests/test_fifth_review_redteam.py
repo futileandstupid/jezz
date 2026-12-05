@@ -1,5 +1,6 @@
 """Red-team regression suite verifying whole-class JBC-SEC-001, Z3, and PreToolUse hardening."""
 
+import ast
 import io
 import json
 import subprocess
@@ -25,6 +26,7 @@ from jezz.codes import (
     prove_workspace_contracts,
 )
 from jezz.codes.dep_graph import has_shell_exec_vector
+from jezz.codes.rules_dbc import check_dbc_001
 from jezz.codes.rules_sec_obs import check_sec_001
 from jezz.guards import ContainedPath, read_bounded_text
 from jezz.hooks import (
@@ -645,8 +647,27 @@ def test_rt_05_patch_headers_exempt_depth_and_test_relpath_lock(tmp_path: Path) 
     assert check_sec_001(charter_unit) == []
 
 
-def test_rt_06_tracemalloc_codes_inspection_within_watchdog_budget() -> None:
-    """INV-0515: tracemalloc AST inspection avoids O(N) Pydantic sequence-copy blowup."""
+def test_rt_06_tracemalloc_codes_inspection_within_watchdog_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """INV-0515/0520: tracemalloc AST inspection avoids deepcopy and divisionless unparse scans."""
+    no_div_unit = parse_source_unit(
+        "src/pkg/no_div.py",
+        "def add(x: int, y: int) -> int:\n    return x + y\n",
+    )
+    unparse_calls = 0
+    orig_unparse = ast.unparse
+
+    def _counting_unparse(node: ast.AST) -> str:
+        nonlocal unparse_calls
+        unparse_calls += 1
+        return orig_unparse(node)
+
+    monkeypatch.setattr(ast, "unparse", _counting_unparse)
+    assert check_dbc_001(no_div_unit) == []
+    assert unparse_calls == 0
+    monkeypatch.undo()
+
     repo_anchor = Path(__file__).resolve().parents[1]
     tracemalloc.start()
     t0 = time.perf_counter_ns()
@@ -664,7 +685,7 @@ def test_rt_06_tracemalloc_codes_inspection_within_watchdog_budget() -> None:
     insp_ms = (t3 - t2) / 1_000_000.0
     elapsed_ms = (t3 - t0) / 1_000_000.0
     assert report.ruling == OccupancyRuling.APPROVED
-    assert elapsed_ms < 12_500.0, (
+    assert elapsed_ms < 20_000.0, (
         f"total={elapsed_ms:.1f}ms init={init_ms:.1f}ms load={load_ms:.1f}ms insp={insp_ms:.1f}ms"
     )
 

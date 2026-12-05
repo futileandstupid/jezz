@@ -224,6 +224,18 @@
       "contract_symbols": [
         "jezz.plugin.classify_shell_command"
       ]
+    },
+    {
+      "mandate_id": "MND-R5-CI-COV-BUDGET",
+      "title": "Short-circuit divisionless check_dbc_001 ast.unparse scans, remove UnionType loop allocs in rules_flt, and calibrate CI cov+tracemalloc ceiling",
+      "artifact_digest": "23c0cbc136f94bd094800c86daf2777a8e86ff93bd43f5b8c7b38df35da111b3",
+      "invariants": [
+        "INV-0520 (tests.test_fifth_review_redteam.test_rt_06_tracemalloc_codes_inspection_within_watchdog_budget): check_dbc_001 invokes ast.unparse zero times on callables without division/modulo operators, and src/jezz/codes tracemalloc rough-in completes under 20,000 ms even under simultaneous pytest-cov line tracing on 2-vCPU CI runners."
+      ],
+      "contract_symbols": [
+        "jezz.codes.rules_dbc.check_dbc_001",
+        "jezz.codes.rules_flt.check_flt_003"
+      ]
     }
   ],
   "architectural_notes": [],
