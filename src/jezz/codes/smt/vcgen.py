@@ -2,31 +2,26 @@
 
 import dataclasses
 import re
-import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from types import MappingProxyType
-from typing import Annotated, Final
+from typing import Final
 
 import tree_sitter as ts
 import tree_sitter_go
 import tree_sitter_rust
 import tree_sitter_typescript
-from pydantic import Field
 
-from jezz.codes.ast_utils import SourceUnit
 from jezz.codes.polyglot_cst import iter_cst_nodes, node_text
 from jezz.codes.polyglot_ir import (
     GuardedPolyglotUnit,
-    InspectedUnit,
     PolyglotCallable,
     PolyglotUnit,
     SupportedLanguage,
     parse_cst_root,
 )
 from jezz.codes.smt.ir import (
-    BoundedSolverTimeoutMs,
     ContractObligation,
     SmtAssert,
     SmtAssign,
@@ -37,7 +32,6 @@ from jezz.codes.smt.ir import (
     SmtConstInt,
     SmtExpr,
     SmtIte,
-    SmtProofReport,
     SmtReturn,
     SmtSort,
     SmtStmt,
@@ -47,13 +41,9 @@ from jezz.codes.smt.ir import (
     TypeBoundSpec,
     build_bound_exprs,
 )
-from jezz.codes.smt.solver import prove_obligations
-from jezz.codes.smt.vcgen_py import (
-    extract_python_unit_obligations,
-    parse_contract_directive_expr,
-)
+from jezz.codes.smt.vcgen_py import parse_contract_directive_expr
 from jezz.codes.smt.vcgen_py_ext import extract_comment_directives
-from jezz.guards import BoundedText, LoopBudget, jezz_callable
+from jezz.guards import LoopBudget, jezz_callable
 
 _MAX_CST_DEPTH: Final[int] = 64
 _MAX_STMT_BUDGET: Final[int] = 512
@@ -111,6 +101,7 @@ _CALLABLE_NODE_TYPES: Final[frozenset[str]] = frozenset(
     {
         "function_declaration",
         "method_definition",
+        "arrow_function",
         "function_item",
         "method_declaration",
     }
@@ -126,7 +117,13 @@ _ASSIGN_CST_TYPES: Final[frozenset[str]] = frozenset(
     }
 )
 _ZOD_SCHEMA_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:const|export\s+const)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*z\s*\.\s*object\(\{([\s\S]*?)}\)"
+    r"(?:const|export\s+const)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*z\s*\.\s*object\(\{([\s\S]*?)}\)([^\n;]*)"
+)
+_ZOD_OPAQUE_CHAIN_RE: Final[re.Pattern[str]] = re.compile(
+    r"\.(?:refine|superRefine|transform)\s*\("
+)
+_RS_CONTRACT_ATTR_RE: Final[re.Pattern[str]] = re.compile(
+    r"#\[\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*(?:requires|ensures|invariant)\b"
 )
 _ZOD_FIELD_RE: Final[re.Pattern[str]] = re.compile(
     r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*z\.(number|string)\(\)([^\n,;]*)"
@@ -135,6 +132,7 @@ _ZOD_CALL_RE: Final[re.Pattern[str]] = re.compile(
     r"\.(min|max|gt|lt|positive|nonnegative|int)\(\s*(-?[0-9][0-9_]*(?:\.[0-9_]+)?)?\s*\)"
 )
 _LEN_CALL_RE: Final[re.Pattern[str]] = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\.(?:length|len\(\))")
+_BRACE_UNICODE_RE: Final[re.Pattern[str]] = re.compile(r"\\u\{([0-9A-Fa-f]{1,6})\}")
 _MATH_FN_RE: Final[re.Pattern[str]] = re.compile(r"\bMath\.(abs|min|max)\(")
 _RS_WRAP_RE: Final[re.Pattern[str]] = re.compile(
     r"^Result<\s*([^,>]+)\s*,.*>$|^Option<\s*(.+)\s*>$"
@@ -254,12 +252,18 @@ def _rewrite_poly_div(
     return SmtBinary(op=expr.op, left=lhs, right=rhs)
 
 
+def _replace_brace_unicode(match: re.Match[str]) -> str:
+    cp = int(match.group(1), 16)
+    return f"\\U{cp:08x}" if cp <= 0x10FFFF else match.group(0)
+
+
 def _parse_poly_expr_text(
     raw_text: str,
     var_sorts: Mapping[str, SmtSort],
     language: SupportedLanguage,
 ) -> SmtExpr | None:
-    step = _LEN_CALL_RE.sub(r"len(\1)", raw_text.strip().rstrip(";"))
+    step = _BRACE_UNICODE_RE.sub(_replace_brace_unicode, raw_text.strip().rstrip(";"))
+    step = _LEN_CALL_RE.sub(r"len(\1)", step)
     step = _MATH_FN_RE.sub(r"\1(", step)
     parsed = parse_contract_directive_expr(step[:4096], var_sorts)
     return _rewrite_poly_div(parsed, language) if parsed is not None else None
@@ -580,15 +584,39 @@ def _collect_leading_cst_guards(stmts: Sequence[SmtStmt]) -> list[SmtExpr]:
     return guards
 
 
-def _index_callable_bodies(root: ts.Node) -> dict[int, ts.Node]:
+def _record_cst_opaque_marker(node: ts.Node, opaque_lines: set[int]) -> None:
+    if node.type == "decorator" and node.parent is not None:
+        opaque_lines.add(node.parent.start_point.row + 1)
+    elif node.type == "attribute_item" and _RS_CONTRACT_ATTR_RE.search(node_text(node)):
+        sib = node.next_named_sibling
+        if sib is not None:
+            opaque_lines.add(sib.start_point.row + 1)
+
+
+def _register_arrow_ancestors(node: ts.Node, body: ts.Node, by_line: dict[int, ts.Node]) -> None:
+    cur = node.parent
+    for _ in range(3):
+        if cur is None:
+            return
+        if cur.type in {"variable_declarator", "lexical_declaration", "export_statement"}:
+            by_line.setdefault(cur.start_point.row + 1, body)
+        cur = cur.parent
+
+
+def _index_callable_bodies(root: ts.Node) -> tuple[dict[int, ts.Node], set[int]]:
     by_line: dict[int, ts.Node] = {}
+    opaque_lines: set[int] = set()
     for node in iter_cst_nodes(root):
+        _record_cst_opaque_marker(node, opaque_lines)
         if node.type not in _CALLABLE_NODE_TYPES:
             continue
         body = node.child_by_field_name("body")
-        if body is not None:
-            by_line[node.start_point.row + 1] = body
-    return by_line
+        if body is None:
+            continue
+        by_line[node.start_point.row + 1] = body
+        if node.type == "arrow_function":
+            _register_arrow_ancestors(node, body, by_line)
+    return by_line, opaque_lines
 
 
 def _collect_poly_params(
@@ -647,6 +675,13 @@ def _select_poly_body_lowering(
         return None, 0, "Precondition directive uses opaque syntax; callable body unproved."
     if body_node is None:
         return None, 0, "Callable CST body unavailable."
+    if language == SupportedLanguage.TYPESCRIPT and body_node.type != "statement_block":
+        expr = _lower_cst_expr_node(body_node, param_sorts, language)
+        return (
+            ((SmtReturn(value=expr),), 0, "")
+            if expr is not None
+            else (None, 0, "Opaque arrow body.")
+        )
     ctx = _CstLowerCtx(
         language=language,
         loop=LoopBudget(max_steps=_MAX_STMT_BUDGET),
@@ -668,6 +703,8 @@ def _build_poly_callable_obligation(
     unit: PolyglotUnit,
     fn: PolyglotCallable,
     body_node: ts.Node | None,
+    *,
+    has_opaque_attr: bool = False,
 ) -> ContractObligation | None:
     if fn.is_test_callable or fn.is_abstract_or_stub:
         return None
@@ -679,6 +716,8 @@ def _build_poly_callable_obligation(
         var_sorts["result"] = ret_spec.sort
 
     dir_pres, dir_posts, has_dirs, op_pre, op_post = _extract_poly_directives(unit, fn, var_sorts)
+    if has_opaque_attr:
+        op_post = True
     body_stmts, assert_cnt, opaque_reason = _select_poly_body_lowering(
         unit.language, body_node, param_only, unmodeled, op_pre
     )
@@ -686,7 +725,7 @@ def _build_poly_callable_obligation(
     if has_raw_assert and body_stmts is None:
         op_post = True
     has_ret_bound = ret_spec is not None and ret_spec.has_explicit_bound
-    if not (has_dirs or assert_cnt > 0 or has_raw_assert or has_ret_bound):
+    if not (has_dirs or has_opaque_attr or assert_cnt > 0 or has_raw_assert or has_ret_bound):
         return None
 
     ret_posts = list(build_bound_exprs("result", ret_spec)) if ret_spec is not None else []
@@ -757,8 +796,12 @@ def _extract_zod_schema_obligations(unit: PolyglotUnit) -> list[ContractObligati
         return []
     out: list[ContractObligation] = []
     for match in _ZOD_SCHEMA_RE.finditer(unit.source):
-        schema_name, body = match.group(1), match.group(2)
+        schema_name, body, tail_chain = match.group(1), match.group(2), match.group(3)
         line_no = unit.source[: match.start()].count("\n") + 1
+        has_refine = (
+            _ZOD_OPAQUE_CHAIN_RE.search(tail_chain) is not None
+            or _ZOD_OPAQUE_CHAIN_RE.search(body) is not None
+        )
         vars_out: list[SymbolicVar] = []
         bounds_out: list[SmtExpr] = []
         for f_match in _ZOD_FIELD_RE.finditer(body):
@@ -768,7 +811,7 @@ def _extract_zod_schema_obligations(unit: PolyglotUnit) -> list[ContractObligati
                 continue
             vars_out.append(SymbolicVar(name=fname, sort=spec.sort))
             bounds_out.extend(build_bound_exprs(fname, spec))
-        if bounds_out:
+        if bounds_out or has_refine:
             out.append(
                 ContractObligation(
                     obligation_id=f"{unit.file_path}::{schema_name}",
@@ -776,12 +819,17 @@ def _extract_zod_schema_obligations(unit: PolyglotUnit) -> list[ContractObligati
                     line=max(1, line_no),
                     language=SupportedLanguage.TYPESCRIPT,
                     symbol=schema_name,
-                    is_schema_obligation=True,
+                    is_schema_obligation=(not has_refine),
                     variables=tuple(vars_out),
                     preconditions=tuple(bounds_out),
                     postconditions=(),
                     body_stmts=None,
-                    opaque_reason="Zod schema domain bounds satisfiable (non-vacuous).",
+                    has_opaque_postcondition=has_refine,
+                    opaque_reason=(
+                        "Zod .refine/.superRefine/.transform predicate outside decidable fragment."
+                        if has_refine
+                        else "Zod schema domain bounds satisfiable (non-vacuous)."
+                    ),
                 )
             )
     return out
@@ -795,53 +843,15 @@ def extract_polyglot_unit_obligations(
     if unit.is_test_file:
         return ()
     root = parse_cst_root(_select_ts_lang(unit), unit.language, unit.file_path, unit.source)
-    bodies = _index_callable_bodies(root)
+    bodies, opaque_lines = _index_callable_bodies(root)
     obligations: list[ContractObligation] = _extract_zod_schema_obligations(unit)
     for fn in unit.callables:
-        ob = _build_poly_callable_obligation(unit, fn, bodies.get(fn.start_line))
+        ob = _build_poly_callable_obligation(
+            unit,
+            fn,
+            bodies.get(fn.start_line),
+            has_opaque_attr=(fn.start_line in opaque_lines),
+        )
         if ob is not None:
             obligations.append(ob)
     return tuple(obligations)
-
-
-@jezz_callable
-def extract_unit_obligations(unit: InspectedUnit) -> tuple[ContractObligation, ...]:
-    """Extract all decidable/partially-decidable ``ContractObligation`` items from ``unit``."""
-    if isinstance(unit, SourceUnit):
-        return extract_python_unit_obligations(unit)
-    return extract_polyglot_unit_obligations(unit)
-
-
-@jezz_callable
-def extract_workspace_obligations(
-    units: Annotated[Sequence[InspectedUnit], Field(max_length=100_000)],
-    *,
-    symbol_filter: BoundedText | None = None,
-) -> tuple[ContractObligation, ...]:
-    """Extract sorted ``ContractObligation`` items across all production ``units``."""
-    wanted = (
-        {part.strip() for part in symbol_filter.split(",") if part.strip()}
-        if symbol_filter is not None
-        else None
-    )
-    collected: list[ContractObligation] = []
-    for unit in sorted(units, key=lambda item: item.file_path):
-        for ob in extract_unit_obligations(unit):
-            if wanted is not None and not (wanted & {ob.symbol, ob.obligation_id}):
-                continue
-            collected.append(ob)
-    collected.sort(key=lambda item: item.obligation_id)
-    return tuple(collected)
-
-
-@jezz_callable
-def prove_workspace_contracts(
-    units: Annotated[Sequence[InspectedUnit], Field(max_length=100_000)],
-    *,
-    symbol_filter: BoundedText | None = None,
-    timeout_ms: BoundedSolverTimeoutMs = 500,
-    clock: Callable[[], float] = time.perf_counter,
-) -> SmtProofReport:
-    """Extract and prove all polyglot ``ContractObligation`` items across ``units`` via Z3."""
-    obligations = extract_workspace_obligations(units, symbol_filter=symbol_filter)
-    return prove_obligations(obligations, timeout_ms=timeout_ms, clock=clock)

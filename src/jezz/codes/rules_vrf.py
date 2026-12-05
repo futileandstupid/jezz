@@ -5,7 +5,7 @@ import re
 import sys
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
-from typing import Final
+from typing import Annotated, Final
 
 from jezz.codes.ast_utils import (
     CallableContext,
@@ -19,8 +19,37 @@ from jezz.codes.ast_utils import (
 )
 from jezz.codes.complexity import strip_leading_docstring
 from jezz.codes.permits import GateAttestation, GateKind
-from jezz.guards import IdentifierStr, jezz_callable
+from jezz.codes.polyglot_cst import HARDCODED_FS_PATH_RE
+from jezz.guards import IdentifierStr, InstanceGuard, jezz_callable
 
+type _GDiscList = Annotated[list[RawDiscrepancy], InstanceGuard(list)]
+type _GRootSet = Annotated[AbstractSet[IdentifierStr], InstanceGuard(AbstractSet)]
+
+UNANCHORED_PATH_CTORS: Final[frozenset[str]] = frozenset(
+    {
+        "Path",
+        "pathlib.Path",
+        "PosixPath",
+        "pathlib.PosixPath",
+        "WindowsPath",
+        "pathlib.WindowsPath",
+        "os.path.abspath",
+        "os.path.realpath",
+        "os.path.expanduser",
+    }
+)
+_SAFE_ANCHOR_TYPES: Final[frozenset[str]] = frozenset(
+    {"Path", "PurePath", "PurePosixPath", "ContainedPath", "HttpUrl", "AnyHttpUrl"}
+)
+_PATH_METHOD_SINKS: Final[frozenset[str]] = frozenset(
+    {"open", "read_text", "read_bytes", "write_text", "write_bytes", "unlink", "rmdir"}
+)
+_RAW_PATH_SINKS: Final[frozenset[str]] = frozenset(
+    {"open", "os.remove", "os.unlink", "shutil.rmtree"}
+)
+_RAW_URL_SINKS: Final[frozenset[str]] = frozenset(
+    {"urllib.request.urlopen", "requests.get", "requests.post", "httpx.get", "httpx.post"}
+)
 _DEFERRED_COMMENT_RE: Final[re.Pattern[str]] = re.compile(
     r"^#\s*(?:"
     r"(?:TODO|FIXME|XXX|HACK)(?:\([^)]*\))?(?:\s*:|\s+(?!list\b|items?\b|panel\b|widget\b)|$)|"
@@ -167,18 +196,13 @@ def _iter_absolute_import_roots(nodes: Sequence[ast.AST]) -> list[tuple[str, int
     return roots
 
 
-@jezz_callable
-def check_vrf_003(
-    unit: GuardedSourceUnit,
-    *,
-    runtime_roots: AbstractSet[IdentifierStr],
-    dev_roots: AbstractSet[IdentifierStr],
-    workspace_roots: AbstractSet[IdentifierStr],
+def _scan_unit_vrf_003(
+    unit: SourceUnit,
+    prod_allowed: AbstractSet[str],
+    test_allowed: AbstractSet[str],
+    dev_roots: AbstractSet[str],
 ) -> list[RawDiscrepancy]:
-    """Inspect ``unit`` for JBC-VRF-003 (epistemic import & declared dependency grounding)."""
-    base_allowed = sys.stdlib_module_names | set(workspace_roots) | set(runtime_roots)
-    allowed = base_allowed | set(dev_roots) if unit.is_test_file else base_allowed
-
+    allowed = test_allowed if unit.is_test_file else prod_allowed
     discrepancies: list[RawDiscrepancy] = []
     for root_pkg, line, col in _iter_absolute_import_roots(unit.all_nodes):
         if root_pkg in allowed:
@@ -205,6 +229,38 @@ def check_vrf_003(
             )
         )
     return discrepancies
+
+
+@jezz_callable
+def check_vrf_003(
+    unit: GuardedSourceUnit,
+    *,
+    runtime_roots: AbstractSet[IdentifierStr],
+    dev_roots: AbstractSet[IdentifierStr],
+    workspace_roots: AbstractSet[IdentifierStr],
+) -> list[RawDiscrepancy]:
+    """Inspect ``unit`` for JBC-VRF-003 (epistemic import & declared dependency grounding)."""
+    prod_allowed = sys.stdlib_module_names | set(workspace_roots) | set(runtime_roots)
+    test_allowed = prod_allowed | set(dev_roots)
+    return _scan_unit_vrf_003(unit, prod_allowed, test_allowed, dev_roots)
+
+
+@jezz_callable
+def check_vrf_003_batch(
+    units: Annotated[Sequence[SourceUnit], InstanceGuard(Sequence)],
+    *,
+    runtime_roots: _GRootSet,
+    dev_roots: _GRootSet,
+    workspace_roots: _GRootSet,
+) -> _GDiscList:
+    """Inspect a batch of Python ``units`` for JBC-VRF-003 with precomputed root sets."""
+    prod_allowed = sys.stdlib_module_names | set(workspace_roots) | set(runtime_roots)
+    test_allowed = prod_allowed | set(dev_roots)
+    return [
+        item
+        for unit in units
+        for item in _scan_unit_vrf_003(unit, prod_allowed, test_allowed, dev_roots)
+    ]
 
 
 @jezz_callable
@@ -486,6 +542,273 @@ def check_obs_003(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
                     node,
                     "Direct mutation of process-global os.environ in production code.",
                     "Pass explicit configuration objects instead of mutating os.environ.",
+                )
+            )
+    return discrepancies
+
+
+def _names_in_expr(expr: ast.expr) -> set[str]:
+    return {sub.id for sub in ast.walk(expr) if isinstance(sub, ast.Name)}
+
+
+def _extract_assign_name_rhs(stmt: ast.AST) -> tuple[str, ast.expr | None]:
+    if (
+        isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(stmt.targets[0], ast.Name)
+    ):
+        return stmt.targets[0].id, stmt.value
+    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+        return stmt.target.id, stmt.value
+    return "", None
+
+
+def _is_sanitizer_call(expr: ast.expr) -> bool:
+    if not isinstance(expr, ast.Call):
+        return False
+    callee = dotted_expr_name(expr.func)
+    return callee.endswith(("ContainedPath.from_parts", "HttpUrl", "AnyHttpUrl"))
+
+
+def _is_path_wrap_expr(expr: ast.expr) -> bool:
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+        return True
+    if not isinstance(expr, ast.Call):
+        return False
+    callee = dotted_expr_name(expr.func)
+    return callee in UNANCHORED_PATH_CTORS or callee.endswith((".joinpath", ".resolve", "join"))
+
+
+def _seed_untrusted_param_names(ctx: CallableContext) -> set[str]:
+    args = [*ctx.node.args.posonlyargs, *ctx.node.args.args, *ctx.node.args.kwonlyargs]
+    tainted: set[str] = set()
+    for arg in args:
+        if arg.arg in {"self", "cls"}:
+            continue
+        ann_names = _names_in_expr(arg.annotation) if arg.annotation is not None else set()
+        if not (ann_names & _SAFE_ANCHOR_TYPES):
+            tainted.add(arg.arg)
+    return tainted
+
+
+def _has_resolved_path_attr(expr: ast.expr) -> bool:
+    return any(isinstance(s, ast.Attribute) and s.attr == "resolved_path" for s in ast.walk(expr))
+
+
+def _collect_callable_path_taint(ctx: CallableContext) -> tuple[frozenset[str], frozenset[str]]:
+    tainted_strs = _seed_untrusted_param_names(ctx)
+    uncontained_paths: set[str] = set()
+    assigns = [
+        (lhs, _names_in_expr(rhs), _is_path_wrap_expr(rhs))
+        for n in ctx.local_nodes
+        if (rhs := (p := _extract_assign_name_rhs(n))[1]) is not None
+        and (lhs := p[0])
+        and not (_is_sanitizer_call(rhs) or _has_resolved_path_attr(rhs))
+    ]
+    for _ in range(4):
+        for lhs, refs, is_wrap in assigns:
+            if is_wrap and (refs & (tainted_strs | uncontained_paths)):
+                uncontained_paths.add(lhs)
+            elif refs & tainted_strs:
+                tainted_strs.add(lhs)
+    return frozenset(tainted_strs), frozenset(uncontained_paths)
+
+
+def _body_checks_containment(ctx: CallableContext) -> bool:
+    return any(
+        isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Attribute)
+        and n.func.attr == "is_relative_to"
+        for n in ctx.local_nodes
+    )
+
+
+def _check_callable_path_method_sink(
+    unit: SourceUnit,
+    ctx: CallableContext,
+    call: ast.Call,
+    tainted_strs: frozenset[str],
+    uncontained_paths: frozenset[str],
+) -> RawDiscrepancy | None:
+    if not isinstance(call.func, ast.Attribute) or call.func.attr not in _PATH_METHOD_SINKS:
+        return None
+    recv = call.func.value
+    if isinstance(recv, ast.Attribute) and recv.attr == "resolved_path":
+        return None
+    is_tainted_recv = (isinstance(recv, ast.Name) and recv.id in uncontained_paths) or (
+        _is_path_wrap_expr(recv) and bool(_names_in_expr(recv) & (tainted_strs | uncontained_paths))
+    )
+    if not is_tainted_recv:
+        return None
+    return _obs_hit(
+        "JBC-SEC-005",
+        unit,
+        call,
+        (
+            f"Filesystem sink '.{call.func.attr}()' invoked on uncontained Path derived from "
+            "untrusted parameter."
+        ),
+        "Confine relative path via ContainedPath.from_parts(root, rel) before I/O.",
+        symbol=ctx.qualname,
+    )
+
+
+def _check_callable_taint_aliases(unit: SourceUnit, ctx: CallableContext) -> list[RawDiscrepancy]:
+    if ctx.qualname == "ContainedPath.from_parts" or _body_checks_containment(ctx):
+        return []
+    tainted_strs, uncontained_paths = _collect_callable_path_taint(ctx)
+    if not tainted_strs and not uncontained_paths:
+        return []
+    out: list[RawDiscrepancy] = []
+    for node in ctx.local_nodes:
+        if not isinstance(node, ast.Call):
+            continue
+        method_hit = _check_callable_path_method_sink(
+            unit, ctx, node, tainted_strs, uncontained_paths
+        )
+        if method_hit is not None:
+            out.append(method_hit)
+    return out
+
+
+def _inspect_sec_005_raw_call(unit: SourceUnit, node: ast.Call) -> list[RawDiscrepancy]:
+    if not node.args:
+        return []
+    callee = dotted_expr_name(node.func)
+    if callee not in _RAW_PATH_SINKS and callee not in _RAW_URL_SINKS:
+        return []
+    first_arg = node.args[0]
+    is_raw_expr = isinstance(first_arg, ast.Name | ast.Constant | ast.JoinedStr | ast.BinOp)
+    out: list[RawDiscrepancy] = []
+    if callee in _RAW_PATH_SINKS and (
+        is_raw_expr or (not _has_resolved_path_attr(first_arg) and bool(_names_in_expr(first_arg)))
+    ):
+        out.append(
+            _obs_hit(
+                "JBC-SEC-005",
+                unit,
+                node,
+                f"Filesystem sink '{callee}()' invoked with uncontained raw path.",
+                "Anchor path via ContainedPath.from_parts() before sink access.",
+            )
+        )
+    if callee in _RAW_URL_SINKS and is_raw_expr:
+        out.append(
+            _obs_hit(
+                "JBC-SEC-005",
+                unit,
+                node,
+                f"Network sink '{callee}()' invoked with unvalidated raw URL.",
+                "Validate scheme/host via HttpUrl/AnyHttpUrl before request.",
+            )
+        )
+    return out
+
+
+@jezz_callable
+def check_sec_005(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
+    """Inspect ``unit`` for JBC-SEC-005 (taint separation & canonicalized path/URL sinks)."""
+    if unit.is_test_file:
+        return []
+    discrepancies: list[RawDiscrepancy] = []
+    for node in unit.calls:
+        discrepancies.extend(_inspect_sec_005_raw_call(unit, node))
+    for ctx in unit.callables:
+        discrepancies.extend(_check_callable_taint_aliases(unit, ctx))
+    return discrepancies
+
+
+def _docstring_constant_ids(nodes: Sequence[ast.AST]) -> set[int]:
+    doc_ids: set[int] = set()
+    doc_scopes = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+    for node in nodes:
+        if isinstance(node, doc_scopes) and node.body:
+            first_stmt = node.body[0]
+            if (
+                isinstance(first_stmt, ast.Expr)
+                and isinstance(first_stmt.value, ast.Constant)
+                and isinstance(first_stmt.value.value, str)
+            ):
+                doc_ids.add(id(first_stmt.value))
+    return doc_ids
+
+
+def _extract_static_arg_prefix(expr: ast.expr) -> tuple[str | None, int | None]:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value, id(expr)
+    if isinstance(expr, ast.JoinedStr) and expr.values:
+        head = expr.values[0]
+        if isinstance(head, ast.Constant) and isinstance(head.value, str):
+            return head.value, id(head)
+    return None, None
+
+
+def _is_hardcoded_host_path_literal(val: str) -> bool:
+    return "\n" not in val and "://" not in val and HARDCODED_FS_PATH_RE.search(val) is not None
+
+
+def _inspect_sec_006_call(
+    unit: SourceUnit,
+    call: ast.Call,
+) -> tuple[RawDiscrepancy | None, int | None]:
+    callee = dotted_expr_name(call.func)
+    if not call.args or callee not in UNANCHORED_PATH_CTORS:
+        return None, None
+    prefix, consumed_id = _extract_static_arg_prefix(call.args[0])
+    if prefix is None:
+        return None, None
+    if unit.is_test_file and not (
+        prefix.startswith(("/", "~")) or HARDCODED_FS_PATH_RE.search(prefix) is not None
+    ):
+        return None, None
+    return (
+        _obs_hit(
+            "JBC-SEC-006",
+            unit,
+            call,
+            (
+                f"Path constructor '{callee}()' invoked with hardcoded literal '{prefix[:64]}' "
+                "instead of a dynamic anchor."
+            ),
+            (
+                "Derive paths from Path(__file__).resolve(), importlib.resources, Path.home(), "
+                "Path.cwd(), tempfile, or ContainedPath.from_parts(anchor, rel)."
+            ),
+        ),
+        consumed_id,
+    )
+
+
+@jezz_callable
+def check_sec_006(unit: GuardedSourceUnit) -> _GDiscList:
+    """Inspect ``unit`` for JBC-SEC-006 (dynamic path anchoring & hardcoded path prohibition)."""
+    skip_ids = _docstring_constant_ids(
+        (unit.tree, *unit.classes, *(c.node for c in unit.callables))
+    )
+    discrepancies: list[RawDiscrepancy] = []
+    for call_node in unit.calls:
+        finding, consumed_id = _inspect_sec_006_call(unit, call_node)
+        if consumed_id is not None:
+            skip_ids.add(consumed_id)
+        if finding is not None:
+            discrepancies.append(finding)
+    for node in unit.all_nodes:
+        if (
+            isinstance(node, ast.Constant)
+            and id(node) not in skip_ids
+            and isinstance(node.value, str)
+            and _is_hardcoded_host_path_literal(node.value)
+        ):
+            discrepancies.append(
+                _obs_hit(
+                    "JBC-SEC-006",
+                    unit,
+                    node,
+                    f"Hardcoded host/OS filesystem path literal '{node.value[:64]}'.",
+                    (
+                        "Calculate paths dynamically from Path(__file__).resolve(), "
+                        "importlib.resources, tmp_path/tempfile, or ContainedPath.from_parts()."
+                    ),
                 )
             )
     return discrepancies

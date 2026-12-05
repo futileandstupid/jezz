@@ -55,6 +55,7 @@ nav:
       - Getting Started: getting-started.md
       - CLI, MCP, & Action Reference: cli-and-mcp-reference.md
       - JBC v1.3 Codebook (32 Rules): jbc-codebook-reference.md
+      - Agent Testing Matrix & Rubric: agent-testing-matrix.md
       - Interactive CAD Blueprint (A-1 / E-1): interactive-blueprint.md
       - Ecosystem Landscape Comparison: landscape-comparison.md
       - Primary-Source Bibliography: references.md
@@ -66,7 +67,7 @@ nav:
       - Pillar 3B — PCE Methodology: pillar-3b-pce-methodology.md
       - Pillar 4 — Pydantic AI Runtime: pillar-4-pydantic-ai-runtime.md
   - Empirical Trials & Benchmarks:
-      - Validation Roadmap (Tracks 1–26): empirical-testing-roadmap.md
+      - Validation Roadmap (Tracks 1–31): empirical-testing-roadmap.md
       - Track 2 — 7.41M Python LOC Audit: track-2-brownfield-field-trial.md
       - Track 3 — Live Occupancy Probes: track-3-live-occupancy-trial.md
       - Track 4 — Python SDD-vs-PCE A/B: track-4-sdd-vs-pce-benchmark.md
@@ -79,3 +80,4 @@ nav:
       - Track 11 — OSS Ratchet Renovations: track-11-brownfield-renovation-crucible.md
       - Track 12 — Distribution & CI Gate: track-12-distribution-and-ci-gate.md
       - Track 21 — 4-Language Multi-Trial A/B: track-21-polyglot-live-benchmark.md
+      - Track 35 — 5-Archetype Matrix & Rubric A/B: track-35-matrix-live-benchmark.md

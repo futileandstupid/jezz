@@ -1,4 +1,4 @@
-"""Python PEP 695 TypeAliasType misuse static guard for staged candidate units."""
+"""Python PEP 695 TypeAliasType misuse and Z3 contract preview guards for staged units."""
 
 import ast
 from collections.abc import Sequence
@@ -8,8 +8,14 @@ from typing import Annotated, Final
 from pydantic import Field
 
 from jezz.codes.ast_utils import SourceUnit, dotted_expr_name
-from jezz.codes.polyglot_ir import InspectedUnit
-from jezz.guards import ShortText, jezz_callable
+from jezz.codes.polyglot_ir import InspectedUnit, PolyglotUnit
+from jezz.codes.smt import ContractProofStatus, prove_workspace_contracts
+from jezz.guards import BoundedText, InstanceGuard, ShortText, jezz_callable
+
+type GuardedInspectedUnit = Annotated[
+    InspectedUnit,
+    InstanceGuard((SourceUnit, PolyglotUnit)),
+]
 
 _JEZZ_PEP695_ALIASES: Final[frozenset[str]] = frozenset(
     {
@@ -85,3 +91,32 @@ def find_type_alias_misuse(
         if issue is not None:
             return issue
     return None
+
+
+@jezz_callable
+def preview_unit_smt_contracts(
+    candidate_unit: GuardedInspectedUnit,
+    other_units: Annotated[Sequence[InspectedUnit], Field(max_length=100_000)] = (),
+) -> tuple[BoundedText | None, BoundedText]:
+    """Run Z3 contract proof preview on ``candidate_unit`` returning ``(red_tag, summary)``."""
+    smt_rep = prove_workspace_contracts((*other_units, candidate_unit))
+    file_res = [r for r in smt_rep.results if r.file_path == candidate_unit.file_path]
+    bad_statuses = {ContractProofStatus.COUNTEREXAMPLE_FOUND, ContractProofStatus.VACUOUS_CONTRACT}
+    failures = [r for r in file_res if r.status in bad_statuses]
+    if failures:
+        msgs = [
+            f"{r.symbol} (L{r.line}, {r.status.value}): {r.detail}"
+            + (f" cex={r.counterexample}" if r.counterexample else "")
+            for r in failures[:4]
+        ]
+        return ("RED_TAG (Z3 contract proof failure): " + " | ".join(msgs))[:65_536], ""
+    ded = sum(1 for r in file_res if r.status == ContractProofStatus.PROVED_DEDUCTIVE)
+    non_vac = sum(1 for r in file_res if r.status == ContractProofStatus.SCHEMA_NON_VACUOUS)
+    opaque = sum(1 for r in file_res if r.status == ContractProofStatus.UNPROVED_OPAQUE)
+    hint = (
+        "; tip: factor core int/bool arithmetic into a pure scalar @icontract.ensure helper "
+        "to earn PROVED_DEDUCTIVE Z3 credit"
+        if smt_rep.proved_deductive_count == 0 and opaque > 0
+        else ""
+    )
+    return None, f" (Z3 proofs: {ded} deductive, {non_vac} non-vacuous, {opaque} opaque{hint})"

@@ -46,6 +46,7 @@ from jezz.codes.taxonomy import (
     CodeSeverity,
     CodeTrigger,
     InspectionMethod,
+    load_workspace_custom_registry,
 )
 from jezz.guards import (
     STRICT_FROZEN_CONFIG,
@@ -65,6 +66,8 @@ from jezz.mcp_blueprint import (
     BlueprintLvsToolArgs,
     SmtProveToolArgs,
     build_blueprint_mcp_tool_specs,
+    dispatch_extended_worker_tool,
+    register_extended_mcp_tools,
     run_mcp_extract_blueprint,
     run_mcp_prove_contracts,
     run_mcp_verify_blueprint_lvs,
@@ -230,16 +233,33 @@ class _ReloadToolArgs(BaseModel):
 def list_jbc_codes(
     article: CodeArticle | None = None,
     trigger: CodeTrigger | None = None,
+    workspace_root: Path | None = None,
 ) -> JbcCatalogPayload:
-    """List JBC Edition 1.3 provisions filtered optionally by ``article`` and ``trigger``."""
-    matched: list[BuildingCodeSummary] = []
-    for code_id in sorted(CODE_BOOK):
-        code = CODE_BOOK[code_id]
-        if article is not None and code.article != article:
-            continue
-        if trigger is not None and trigger not in code.triggers:
-            continue
-        matched.append(BuildingCodeSummary.from_code(code))
+    """List JBC Edition 1.3 and workspace custom provisions filtered by ``article``/``trigger``."""
+    matched = [
+        BuildingCodeSummary.from_code(CODE_BOOK[cid])
+        for cid in sorted(CODE_BOOK)
+        if (article is None or CODE_BOOK[cid].article == article)
+        and (trigger is None or trigger in CODE_BOOK[cid].triggers)
+    ]
+    if workspace_root is not None:
+        by_val = {a.value: a for a in CodeArticle}
+        for spec in load_workspace_custom_registry(workspace_root).codes:
+            d = spec.definition
+            art = by_val.get(d.code_id.split("-")[1], CodeArticle.OBS)
+            if (article is None or art == article) and (trigger is None or trigger in d.triggers):
+                matched.append(
+                    BuildingCodeSummary(
+                        code_id=d.code_id,
+                        article=art,
+                        title=d.title,
+                        severity=d.severity,
+                        variance_permitted=d.variance_permitted,
+                        inspection_method=d.inspection_method,
+                        triggers=tuple(sorted(d.triggers, key=str)),
+                        pass_criteria=d.pass_criteria,
+                    )
+                )
     summaries = tuple(matched)
     return JbcCatalogPayload(
         edition=CODEBOOK_EDITION,
@@ -582,49 +602,23 @@ class JezzWorkspaceGate:
         )
 
 
-def _dispatch_verify_graph(_gate: JezzWorkspaceGate, args: _ReloadToolArgs) -> BaseModel:
-    if args.graph is None:
-        raise ToolError("Missing required 'graph' payload for jbc_verify_behavior_graph.")
-    return verify_jbc_behavior_graph(args.graph)
-
-
-def _dispatch_start_intake(gate: JezzWorkspaceGate, args: _ReloadToolArgs) -> BaseModel:
-    if args.intake_args is None:
-        raise ToolError("Missing required 'intake_args' payload for pce_start_intake.")
-    return run_mcp_start_intake(gate.anchor_root, args.intake_args)
-
-
-def _dispatch_seal_charter(gate: JezzWorkspaceGate, args: _ReloadToolArgs) -> BaseModel:
-    if args.seal_charter_args is None:
-        raise ToolError("Missing required 'seal_charter_args' payload for pce_seal_charter.")
-    return run_mcp_seal_charter(gate.anchor_root, args.seal_charter_args)
-
-
-def _dispatch_extract_blueprint(gate: JezzWorkspaceGate, args: _ReloadToolArgs) -> BaseModel:
-    if args.blueprint_extract_args is None:
-        raise ToolError("Missing required 'blueprint_extract_args' for jbc_extract_blueprint.")
-    return run_mcp_extract_blueprint(gate.anchor_root, args.blueprint_extract_args)
-
-
-def _dispatch_verify_lvs(gate: JezzWorkspaceGate, args: _ReloadToolArgs) -> BaseModel:
-    if args.blueprint_lvs_args is None:
-        raise ToolError("Missing required 'blueprint_lvs_args' for jbc_verify_blueprint_lvs.")
-    return run_mcp_verify_blueprint_lvs(gate.anchor_root, args.blueprint_lvs_args)
-
-
-def _dispatch_prove_contracts(gate: JezzWorkspaceGate, args: _ReloadToolArgs) -> BaseModel:
-    if args.smt_prove_args is None:
-        raise ToolError("Missing required 'smt_prove_args' for jbc_prove_contracts.")
-    return run_mcp_prove_contracts(gate.anchor_root, args.smt_prove_args)
+def _req_reload_arg[ArgT](value: ArgT | None, field_name: str, tool_name: str) -> ArgT:
+    if value is None:
+        raise ToolError(f"Missing required '{field_name}' payload for {tool_name}.")
+    return value
 
 
 type _WorkerDispatchFn = Callable[[JezzWorkspaceGate, _ReloadToolArgs], BaseModel]
 
 _WORKER_TOOL_DISPATCH: Final[Mapping[str, _WorkerDispatchFn]] = MappingProxyType(
     {
-        "jbc_list_codes": lambda _g, a: list_jbc_codes(article=a.article, trigger=a.trigger),
+        "jbc_list_codes": lambda g, a: list_jbc_codes(
+            article=a.article, trigger=a.trigger, workspace_root=g.anchor_root
+        ),
         "jbc_get_code": lambda _g, a: get_jbc_code(a.code_id),
-        "jbc_verify_behavior_graph": _dispatch_verify_graph,
+        "jbc_verify_behavior_graph": lambda _g, a: verify_jbc_behavior_graph(
+            _req_reload_arg(a.graph, "graph", "jbc_verify_behavior_graph")
+        ),
         "jbc_inspect_workspace": lambda g, a: g.inspect_workspace(
             a.workspace_subpath, a.target_dirs, a.permit_path, a.as_of
         ),
@@ -643,11 +637,27 @@ _WORKER_TOOL_DISPATCH: Final[Mapping[str, _WorkerDispatchFn]] = MappingProxyType
         "jbc_assess_lot_line": lambda g, a: g.assess_lot_line(
             a.mandate_path, a.mandate_json, a.workspace_subpath, a.target_dirs, a.permit_path
         ),
-        "pce_start_intake": _dispatch_start_intake,
-        "pce_seal_charter": _dispatch_seal_charter,
-        "jbc_extract_blueprint": _dispatch_extract_blueprint,
-        "jbc_verify_blueprint_lvs": _dispatch_verify_lvs,
-        "jbc_prove_contracts": _dispatch_prove_contracts,
+        "pce_start_intake": lambda g, a: run_mcp_start_intake(
+            g.anchor_root, _req_reload_arg(a.intake_args, "intake_args", "pce_start_intake")
+        ),
+        "pce_seal_charter": lambda g, a: run_mcp_seal_charter(
+            g.anchor_root,
+            _req_reload_arg(a.seal_charter_args, "seal_charter_args", "pce_seal_charter"),
+        ),
+        "jbc_extract_blueprint": lambda g, a: run_mcp_extract_blueprint(
+            g.anchor_root,
+            _req_reload_arg(
+                a.blueprint_extract_args, "blueprint_extract_args", "jbc_extract_blueprint"
+            ),
+        ),
+        "jbc_verify_blueprint_lvs": lambda g, a: run_mcp_verify_blueprint_lvs(
+            g.anchor_root,
+            _req_reload_arg(a.blueprint_lvs_args, "blueprint_lvs_args", "jbc_verify_blueprint_lvs"),
+        ),
+        "jbc_prove_contracts": lambda g, a: run_mcp_prove_contracts(
+            g.anchor_root,
+            _req_reload_arg(a.smt_prove_args, "smt_prove_args", "jbc_prove_contracts"),
+        ),
     }
 )
 
@@ -659,15 +669,19 @@ def dispatch_reloaded_mcp_call(
     arguments_json: SourceCodeText,
 ) -> SourceCodeText:
     """Execute ``tool_name`` inside a fresh reload worker process and return serialized JSON."""
+    gate = JezzWorkspaceGate(workspace_root=workspace_root)
+    ext_res = dispatch_extended_worker_tool(gate.anchor_root, tool_name, arguments_json)
+    if ext_res is not None:
+        return ext_res.model_dump_json()
     handler = _WORKER_TOOL_DISPATCH.get(tool_name)
     if handler is None:
         raise ToolError(f"Unknown MCP statutory tool '{tool_name}'.")
     parsed_args = _run_tool_safely(lambda: _ReloadToolArgs.model_validate_json(arguments_json))
-    gate = JezzWorkspaceGate(workspace_root=workspace_root)
     return handler(gate, parsed_args).model_dump_json()
 
 
 def _build_catalog_handlers(
+    anchor_root: Path,
     sup: HotReloadSupervisor,
 ) -> tuple[
     Callable[..., JbcCatalogPayload],
@@ -688,7 +702,7 @@ def _build_catalog_handlers(
             "jbc_list_codes",
             raw,
             JbcCatalogPayload,
-            lambda: list_jbc_codes(article=article, trigger=trigger),
+            lambda: list_jbc_codes(article=article, trigger=trigger, workspace_root=anchor_root),
         )
 
     def _get_tool(code_id: IdentifierStr) -> BuildingCode:
@@ -876,7 +890,7 @@ def _register_statutory_tools(
     gate: JezzWorkspaceGate,
     sup: HotReloadSupervisor,
 ) -> None:
-    list_fn, get_fn, verify_fn = _build_catalog_handlers(sup)
+    list_fn, get_fn, verify_fn = _build_catalog_handlers(gate.anchor_root, sup)
     ws_fn, diff_fn, preview_fn = _build_inspection_handlers(gate, sup)
     dossier_fn, ast_fn, lot_line_fn = _build_dossier_and_graph_handlers(gate, sup)
     specs: tuple[tuple[str, str, str, Callable[..., object]], ...] = (
@@ -946,6 +960,7 @@ def _register_statutory_tools(
             annotations=_READ_ONLY_ANNOTATIONS,
             structured_output=True,
         )
+    register_extended_mcp_tools(server, gate.anchor_root, sup)
 
 
 @jezz_callable

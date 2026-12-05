@@ -701,7 +701,9 @@ class ProtonPassSecretProvider:
         timeout_sec: Annotated[float, Field(gt=0.0, le=120.0, allow_inf_nan=False)] = 15.0,
     ) -> None:
         _validate_binary_name(binary_name, "pass-cli")
-        self._binary_name = binary_name
+        if binary_name != "pass-cli":
+            msg = f"Invalid pass-cli executable name '{binary_name}'; expected 'pass-cli'."
+            raise ValueError(msg)
         self._timeout_sec = timeout_sec
 
     @icontract.ensure(lambda result: len(result.get_secret_value()) >= 1)
@@ -716,7 +718,7 @@ class ProtonPassSecretProvider:
         parsed = parse_pass_uri(pass_uri)
         clean_reason = _validate_agent_reason_text(reason)
         return _run_secret_cli(
-            (self._binary_name, "item", "view", parsed.uri),
+            ("pass-cli", "item", "view", parsed.uri),
             parsed.uri,
             "Proton Pass CLI",
             self._timeout_sec,
@@ -735,7 +737,9 @@ class OnePasswordSecretProvider:
         timeout_sec: Annotated[float, Field(gt=0.0, le=120.0, allow_inf_nan=False)] = 15.0,
     ) -> None:
         _validate_binary_name(binary_name, "1Password CLI")
-        self._binary_name = binary_name
+        if binary_name != "op":
+            msg = f"Invalid 1Password CLI executable name '{binary_name}'; expected 'op'."
+            raise ValueError(msg)
         self._timeout_sec = timeout_sec
 
     @icontract.ensure(lambda result: len(result.get_secret_value()) >= 1)
@@ -750,7 +754,7 @@ class OnePasswordSecretProvider:
         parsed = parse_op_uri(op_uri)
         _validate_agent_reason_text(reason)
         return _run_secret_cli(
-            (self._binary_name, "read", parsed.uri),
+            ("op", "read", parsed.uri),
             parsed.uri,
             "1Password CLI",
             self._timeout_sec,

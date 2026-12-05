@@ -8,6 +8,7 @@ from typing import Annotated
 from pydantic import Field
 from pydantic_graph import Graph, GraphBuilder
 
+from jezz.agents.memory import TelemetryEventKind, record_telemetry_event
 from jezz.agents.nodes import ElicitationCallback, FrameNode, PceGraphDeps, PceInteractionHooks
 from jezz.agents.provision import InProcessProvisionRunner, ProvisionPort
 from jezz.agents.schemas import (
@@ -77,6 +78,27 @@ def _coerce_interaction_hooks(
     if isinstance(raw, PceInteractionHooks):
         return raw
     return PceInteractionHooks(on_elicit=raw)
+
+
+def _record_workflow_friction_telemetry(resolved_root: Path, outcome: PceWorkflowResult) -> None:
+    try:
+        for inv in outcome.telemetry:
+            extra_turns = inv.requests - inv.tool_calls - 1
+            if extra_turns > 0:
+                record_telemetry_event(
+                    resolved_root,
+                    TelemetryEventKind.MODEL_RETRY,
+                    f"Specialist '{inv.specialist_role}' required {extra_turns} retry(ies).",
+                    subagent_role=inv.specialist_role,
+                )
+        for neg in outcome.falsified_paths[-4:]:
+            record_telemetry_event(
+                resolved_root,
+                TelemetryEventKind.RED_TAG_REVERT,
+                neg,
+            )
+    except OSError, ValueError:
+        return
 
 
 def _rollback_aborted_sandbox(sandbox: WorkspaceSandbox) -> None:
@@ -159,6 +181,7 @@ class PceWorkflowOrchestrator:
         if not isinstance(outcome, PceWorkflowResult):
             msg = f"Unexpected workflow output type: {type(outcome).__name__}."
             raise RuntimeError(msg)
+        _record_workflow_friction_telemetry(resolved_root, outcome)
         return outcome
 
     @jezz_callable

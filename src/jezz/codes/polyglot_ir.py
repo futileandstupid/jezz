@@ -1,19 +1,36 @@
 """Language-agnostic AST/CST intermediate representation for polyglot JBC v1.3 inspection."""
 
+import ast
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from enum import StrEnum
-from pathlib import PurePosixPath
 from types import MappingProxyType
 from typing import Annotated, Final
 
 import tree_sitter as ts
 from pydantic import BaseModel, Field
 
-from jezz.codes.ast_utils import CommentToken, GuardedSourceUnit, RawDiscrepancy, SourceUnit
+from jezz.codes.ast_utils import (
+    CommentToken,
+    GuardedSourceUnit,
+    RawDiscrepancy,
+    SourceUnit,
+    dotted_expr_name,
+    extract_icontract_cond_lambda,
+    resolve_aliased_dotted_name,
+)
+from jezz.codes.cohesion import (
+    ExternalAttrMutations,
+    class_has_self_mutator,
+    collect_external_attr_mutations,
+    collect_mutable_module_globals,
+    extract_init_self_assigns,
+    is_pure_total_uf_body,
+)
 from jezz.guards import (
+    LANGUAGE_DISPLAY_NAMES,
     STRICT_FROZEN_CONFIG,
+    SUPPORTED_SOURCE_EXTENSIONS,
     WIRE_FROZENSET_VALIDATOR,
     WIRE_TUPLE_VALIDATOR,
     BoundedText,
@@ -24,6 +41,9 @@ from jezz.guards import (
     LoopBudget,
     NonNegativeInt,
     SourceCodeText,
+    SupportedLanguage,
+    detect_language_for_path,
+    is_supported_source_path,
     jezz_callable,
 )
 
@@ -43,55 +63,6 @@ _TS_ASI_NEXT_GENERIC_RE: Final[re.Pattern[str]] = re.compile(
 
 type GuardedTsLanguage = Annotated[ts.Language, InstanceGuard(ts.Language)]
 type GuardedTsNode = Annotated[ts.Node, InstanceGuard(ts.Node)]
-
-
-class SupportedLanguage(StrEnum):
-    """Canonical source languages governed by the Polyglot JBC Inspector."""
-
-    PYTHON = "python"
-    TYPESCRIPT = "typescript"
-    RUST = "rust"
-    GO = "go"
-
-
-SUPPORTED_SOURCE_EXTENSIONS: Final[Mapping[str, SupportedLanguage]] = MappingProxyType(
-    {
-        ".py": SupportedLanguage.PYTHON,
-        ".ts": SupportedLanguage.TYPESCRIPT,
-        ".tsx": SupportedLanguage.TYPESCRIPT,
-        ".rs": SupportedLanguage.RUST,
-        ".go": SupportedLanguage.GO,
-    }
-)
-
-LANGUAGE_DISPLAY_NAMES: Final[Mapping[SupportedLanguage, str]] = MappingProxyType(
-    {
-        SupportedLanguage.PYTHON: "Python",
-        SupportedLanguage.TYPESCRIPT: "TypeScript",
-        SupportedLanguage.RUST: "Rust",
-        SupportedLanguage.GO: "Go",
-    }
-)
-
-
-@jezz_callable
-def detect_language_for_path(file_path: IdentifierStr) -> SupportedLanguage | None:
-    """Return the ``SupportedLanguage`` for ``file_path``, or ``None`` if unsupported."""
-    suffix = PurePosixPath(file_path).suffix.lower()
-    return SUPPORTED_SOURCE_EXTENSIONS.get(suffix)
-
-
-@jezz_callable
-def is_supported_source_path(
-    file_path: IdentifierStr,
-    *,
-    include_ambient_dts: bool = False,
-) -> bool:
-    """Return True iff ``file_path`` is an inspectable source module in a supported language."""
-    lowered = file_path.lower()
-    if not include_ambient_dts and lowered.endswith(".d.ts"):
-        return False
-    return detect_language_for_path(file_path) is not None
 
 
 class EcosystemManifest(BaseModel):
@@ -363,3 +334,387 @@ def parse_cst_root(
     snippet = (err_node.text or b"").decode("utf-8", "replace")[:32]
     detail = f"invalid {lang_label} syntax near '{snippet}'"
     raise SyntaxError(detail, (file_path, line_no, col_no, line_text))
+
+
+_PLANE2_BASE: Final[int] = 0x20000
+_Z3_MAX_CP: Final[int] = 0x2FFFF
+_UNICODE_MAX_CP: Final[int] = 0x10FFFF
+_Z3_SMTLIB_ESC_RE: Final[re.Pattern[str]] = re.compile(r"\\u\{([0-9a-fA-F]{1,6})\}")
+_HEX_ESC_WIDTHS: Final[Mapping[str, int]] = MappingProxyType({"x": 2, "u": 4, "U": 8})
+_REGEX_SIMPLE_ESCAPES: Final[Mapping[str, str]] = MappingProxyType(
+    {"n": "\n", "r": "\r", "t": "\t", "v": "\x0b", "f": "\x0c"}
+    | {ch: ch for ch in r"\-[].+*?^$/~_"}
+)
+
+
+@jezz_callable
+def read_regex_escaped_char(
+    body: BoundedText, pos: NonNegativeInt
+) -> tuple[BoundedText, NonNegativeInt]:
+    """Decode one literal or ``\\x``/``\\u``/``\\U`` escaped character at ``body[pos]``."""
+    ch = body[pos]
+    if ch != "\\":
+        return ch, pos + 1
+    if pos + 1 >= len(body):
+        raise ValueError("Trailing backslash in regex pattern.")
+    esc = body[pos + 1]
+    width = _HEX_ESC_WIDTHS.get(esc)
+    if width is not None and pos + 2 + width <= len(body):
+        cp = int(body[pos + 2 : pos + 2 + width], 16)
+        if cp > _UNICODE_MAX_CP:
+            raise ValueError("Unicode escape exceeds U+10FFFF.")
+        return chr(cp), pos + 2 + width
+    mapped = _REGEX_SIMPLE_ESCAPES.get(esc)
+    if mapped is None:
+        raise ValueError(f"Unsupported regex escape '\\{esc}'.")
+    return mapped, pos + 2
+
+
+@dataclass(frozen=True)
+class UnicodeAlphabetMap:
+    """Order-preserving landmark quotient map from U+20000..U+10FFFF onto Z3 Plane 2."""
+
+    fwd: Mapping[int, int]
+    rev: Mapping[int, int]
+    intervals: tuple[tuple[int, int, int], ...] = ()
+
+
+def _decode_plane2_cp(cp: int, umap: UnicodeAlphabetMap) -> int:
+    hit = umap.rev.get(cp)
+    if hit is not None:
+        return hit
+    for p2_lo, p2_hi, uni_lo in umap.intervals:
+        if p2_lo <= cp <= p2_hi:
+            return uni_lo + (cp - p2_lo)
+    return cp
+
+
+@jezz_callable
+def encode_unicode_for_z3(
+    val: BoundedText,
+    umap: Annotated[UnicodeAlphabetMap, InstanceGuard(UnicodeAlphabetMap)],
+) -> BoundedText:
+    """Map astral characters >= U+20000 in ``val`` into Z3's Plane-2 StringSort range."""
+    if all(ord(c) < _PLANE2_BASE for c in val):
+        return val
+    return "".join(chr(c if (c := ord(ch)) < _PLANE2_BASE else umap.fwd[c]) for ch in val)
+
+
+@jezz_callable
+def decode_z3_smtlib_str(
+    smtlib_str: BoundedText,
+    umap: Annotated[UnicodeAlphabetMap, InstanceGuard(UnicodeAlphabetMap)],
+) -> BoundedText:
+    """Unescape Z3 ``\\u{HEX}`` tokens and lift Plane-2 quotient representatives to Unicode."""
+    raw = _Z3_SMTLIB_ESC_RE.sub(lambda m: chr(int(m.group(1), 16)), smtlib_str)
+    return "".join(
+        chr(c if (c := ord(ch)) < _PLANE2_BASE else _decode_plane2_cp(c, umap)) for ch in raw
+    )
+
+
+def _collect_pattern_landmarks(pattern: str, pts: set[int]) -> None:
+    pos = 0
+    budget = LoopBudget(max_steps=65_600)
+    while pos < len(pattern):
+        budget.tick()
+        if pattern[pos] == "\\":
+            try:
+                ch, pos = read_regex_escaped_char(pattern, pos)
+            except ValueError:
+                pos += 1
+                continue
+        else:
+            ch, pos = pattern[pos], pos + 1
+        cp = ord(ch)
+        if cp >= _PLANE2_BASE:
+            pts.update((max(_PLANE2_BASE, cp - 1), cp, min(_UNICODE_MAX_CP, cp + 1)))
+
+
+def _allocate_plane2_gaps(ordered: Sequence[int]) -> list[int]:
+    m = len(ordered)
+    total_slots = (_Z3_MAX_CP - _PLANE2_BASE + 1) - m
+    gaps = [ordered[i + 1] - ordered[i] - 1 for i in range(m - 1)]
+    non_zero = sum(1 for g in gaps if g > 0)
+    if total_slots < non_zero:
+        raise ValueError("Astral landmark count exceeds Z3 Plane-2 alphabet capacity.")
+    base_cap = max(1, total_slots // max(1, non_zero))
+    allocs = [min(g, base_cap) for g in gaps]
+    rem = total_slots - sum(allocs)
+    for i, g in enumerate(gaps):
+        if rem <= 0:
+            break
+        add = min(rem, g - allocs[i])
+        allocs[i] += add
+        rem -= add
+    return allocs
+
+
+@jezz_callable
+def build_unicode_alphabet_map(
+    literals: Annotated[Sequence[BoundedText], Field(max_length=10_000)],
+    patterns: Annotated[Sequence[BoundedText], Field(max_length=10_000)],
+) -> Annotated[UnicodeAlphabetMap, InstanceGuard(UnicodeAlphabetMap)]:
+    """Build an order-preserving landmark quotient map from U+20000..U+10FFFF into Plane 2."""
+    pts: set[int] = {_PLANE2_BASE, _Z3_MAX_CP, 0x30000, _UNICODE_MAX_CP}
+    for lit in literals:
+        pts.update(ord(c) for c in lit if ord(c) >= _PLANE2_BASE)
+    for pat in patterns:
+        _collect_pattern_landmarks(pat, pts)
+    ordered = sorted(pts)
+    allocs = _allocate_plane2_gaps(ordered)
+    fwd: dict[int, int] = {}
+    rev: dict[int, int] = {}
+    intervals: list[tuple[int, int, int]] = []
+    cursor = _PLANE2_BASE
+    for i, cp in enumerate(ordered):
+        fwd[cp] = cursor
+        rev[cursor] = cp
+        cursor += 1
+        if i < len(allocs) and allocs[i] > 0:
+            intervals.append((cursor, cursor + allocs[i] - 1, cp + 1))
+            for k in range(min(allocs[i], 64)):
+                rev[cursor + k] = cp + 1 + k
+            cursor += allocs[i]
+    return UnicodeAlphabetMap(
+        fwd=MappingProxyType(fwd),
+        rev=MappingProxyType(rev),
+        intervals=tuple(intervals),
+    )
+
+
+type SharedContractSpec = tuple[str, ast.Lambda | None]
+
+TRANSPARENT_PY_DECORATORS: Final[frozenset[str]] = frozenset(
+    [
+        "jezz_callable",
+        "jezz.guards.jezz_callable",
+        "jezz_generator",
+        "jezz.guards.jezz_generator",
+        "validate_call",
+        "pydantic.validate_call",
+        "property",
+        "builtins.property",
+        "cached_property",
+        "functools.cached_property",
+        "classmethod",
+        "builtins.classmethod",
+        "staticmethod",
+        "builtins.staticmethod",
+        "abstractmethod",
+        "abc.abstractmethod",
+        "overload",
+        "typing.overload",
+        "typing_extensions.overload",
+        "override",
+        "typing.override",
+        "typing_extensions.override",
+        "final",
+        "typing.final",
+        "typing_extensions.final",
+        "dataclass",
+        "dataclasses.dataclass",
+        "runtime_checkable",
+        "typing.runtime_checkable",
+        "typing_extensions.runtime_checkable",
+        "lru_cache",
+        "functools.lru_cache",
+        "wraps",
+        "functools.wraps",
+        "contextmanager",
+        "contextlib.contextmanager",
+        "asynccontextmanager",
+        "contextlib.asynccontextmanager",
+        "total_ordering",
+        "functools.total_ordering",
+    ]
+)
+
+
+def _extract_rhs_contract_spec(rhs: ast.expr, unit: SourceUnit) -> SharedContractSpec | None:
+    if not isinstance(rhs, ast.Call):
+        return None
+    callee = unit.bindings.call_callees.get(id(rhs), "") or resolve_aliased_dotted_name(
+        rhs.func, unit.bindings.sym_aliases
+    )
+    if callee in {"icontract.require", "require", "icontract.ensure", "ensure"}:
+        kind = "require" if callee.endswith("require") else "ensure"
+        return kind, extract_icontract_cond_lambda(rhs, unit.bindings.dict_vars)
+    if callee in {"icontract.invariant", "invariant"}:
+        return "invariant", extract_icontract_cond_lambda(rhs, unit.bindings.dict_vars)
+    if callee in {"icontract.snapshot", "snapshot"}:
+        return "opaque", None
+    return None
+
+
+def _extract_wrapper_fn_contract(
+    fn_stmt: ast.FunctionDef, unit: SourceUnit
+) -> SharedContractSpec | None:
+    if (
+        len(fn_stmt.args.args) == 1
+        and len(fn_stmt.body) == 1
+        and isinstance(fn_stmt.body[0], ast.Return)
+        and isinstance(fn_stmt.body[0].value, ast.Call)
+    ):
+        outer = fn_stmt.body[0].value
+        if (
+            len(outer.args) == 1
+            and not outer.keywords
+            and isinstance(outer.args[0], ast.Name)
+            and outer.args[0].id == fn_stmt.args.args[0].arg
+        ):
+            spec = _extract_rhs_contract_spec(outer.func, unit)
+            if spec is not None:
+                return spec
+    has_ic = any(
+        isinstance(n, ast.Name)
+        and resolve_aliased_dotted_name(n, unit.bindings.sym_aliases).startswith("icontract")
+        for n in ast.walk(fn_stmt)
+    )
+    return ("opaque", None) if has_ic else None
+
+
+def _store_shared_spec(
+    out: dict[str, SharedContractSpec], unit: SourceUnit, name: str, spec: SharedContractSpec
+) -> None:
+    out[f"{unit.file_path}::{name}"] = spec
+    if unit.module_name:
+        out[f"{unit.module_name}.{name}"] = spec
+
+
+def _extract_top_assign_pair(stmt: ast.stmt) -> tuple[str, ast.expr] | None:
+    if (
+        isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(stmt.targets[0], ast.Name)
+    ):
+        return stmt.targets[0].id, stmt.value
+    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value:
+        return stmt.target.id, stmt.value
+    return None
+
+
+@jezz_callable
+def collect_unit_shared_contracts(
+    unit: GuardedSourceUnit,
+) -> Mapping[BoundedText, SharedContractSpec]:
+    """Extract reusable module-level ``icontract`` decorator bindings from ``unit``."""
+    out: dict[str, SharedContractSpec] = {}
+    rebinds: list[tuple[str, str]] = []
+    for stmt in unit.tree.body:
+        if isinstance(stmt, ast.FunctionDef):
+            fspec = _extract_wrapper_fn_contract(stmt, unit)
+            if fspec is not None:
+                _store_shared_spec(out, unit, stmt.name, fspec)
+            continue
+        pair = _extract_top_assign_pair(stmt)
+        if pair is None:
+            continue
+        spec = _extract_rhs_contract_spec(pair[1], unit)
+        if spec is not None:
+            _store_shared_spec(out, unit, pair[0], spec)
+        elif isinstance(pair[1], ast.Name):
+            rebinds.append((pair[0], pair[1].id))
+    for lhs, src in (*rebinds, *rebinds):
+        key = f"{unit.file_path}::{src}"
+        if key in out:
+            _store_shared_spec(out, unit, lhs, out[key])
+    return MappingProxyType(out)
+
+
+@jezz_callable
+def build_workspace_shared_contracts(
+    units: Annotated[Sequence[GuardedSourceUnit], Field(max_length=100_000)],
+) -> Mapping[BoundedText, SharedContractSpec]:
+    """Merge module-level shared ``icontract`` decorator bindings across ``units``."""
+    merged: dict[str, SharedContractSpec] = {}
+    for unit in units:
+        if not unit.is_test_file:
+            merged.update(collect_unit_shared_contracts(unit))
+    return MappingProxyType(merged)
+
+
+def _classify_single_py_decorator(
+    dec: ast.expr,
+    unit: SourceUnit,
+    shared_contracts: Mapping[str, SharedContractSpec],
+) -> SharedContractSpec | None:
+    target = dec.func if isinstance(dec, ast.Call) else dec
+    raw_name = dotted_expr_name(target)
+    dname = resolve_aliased_dotted_name(target, unit.bindings.sym_aliases)
+    dict_vars = unit.bindings.dict_vars
+    if dname in {"icontract.require", "require", "icontract.ensure", "ensure"}:
+        kind = "require" if dname.endswith("require") else "ensure"
+        return kind, extract_icontract_cond_lambda(dec, dict_vars)
+    if dname in {"icontract.invariant", "invariant"}:
+        return "invariant", extract_icontract_cond_lambda(dec, dict_vars)
+    if dname in {"icontract.snapshot", "snapshot"}:
+        return "opaque", None
+    shared = shared_contracts.get(dname) or shared_contracts.get(f"{unit.file_path}::{raw_name}")
+    if shared is not None:
+        return shared if not isinstance(dec, ast.Call) else ("opaque", None)
+    is_prop = isinstance(target, ast.Attribute) and target.attr in {"setter", "deleter", "getter"}
+    if is_prop or dname in TRANSPARENT_PY_DECORATORS:
+        return None
+    if raw_name in TRANSPARENT_PY_DECORATORS and "." not in dname:
+        return None
+    return "opaque", None
+
+
+def _is_property_decorator(dec: ast.expr, sym_aliases: Mapping[str, str]) -> bool:
+    target = dec.func if isinstance(dec, ast.Call) else dec
+    raw_tail = dotted_expr_name(target).rsplit(".", maxsplit=1)[-1]
+    res_tail = resolve_aliased_dotted_name(target, sym_aliases).rsplit(".", maxsplit=1)[-1]
+    return bool({raw_tail, res_tail} & {"property", "cached_property", "classmethod"})
+
+
+@jezz_callable
+def classify_py_decorators(
+    decorators: Annotated[
+        Sequence[Annotated[ast.expr, InstanceGuard(ast.expr)]], Field(max_length=128)
+    ],
+    unit: GuardedSourceUnit,
+    shared_contracts: Annotated[
+        Mapping[BoundedText, SharedContractSpec], Field(max_length=100_000)
+    ] = MappingProxyType({}),
+) -> tuple[SharedContractSpec, ...]:
+    """Classify Python decorators into ``('require'|'ensure'|'invariant'|'opaque', lambda)``."""
+    out: list[SharedContractSpec] = []
+    seen_contract = False
+    for dec in decorators:
+        if _is_property_decorator(dec, unit.bindings.sym_aliases):
+            if seen_contract:
+                return (("opaque", None),)
+            continue
+        spec = _classify_single_py_decorator(dec, unit, shared_contracts)
+        if spec is not None:
+            seen_contract = True
+            out.append(spec)
+    return tuple(out)
+
+
+__all__ = [
+    "LANGUAGE_DISPLAY_NAMES",
+    "SUPPORTED_SOURCE_EXTENSIONS",
+    "TRANSPARENT_PY_DECORATORS",
+    "EcosystemManifest",
+    "ExternalAttrMutations",
+    "GuardedTsLanguage",
+    "GuardedTsNode",
+    "PolyglotCallable",
+    "PolyglotImport",
+    "PolyglotUnit",
+    "SharedContractSpec",
+    "SupportedLanguage",
+    "UnicodeAlphabetMap",
+    "build_unicode_alphabet_map",
+    "build_workspace_shared_contracts",
+    "class_has_self_mutator",
+    "classify_py_decorators",
+    "collect_external_attr_mutations",
+    "collect_mutable_module_globals",
+    "collect_unit_shared_contracts",
+    "detect_language_for_path",
+    "extract_init_self_assigns",
+    "is_pure_total_uf_body",
+    "is_supported_source_path",
+]

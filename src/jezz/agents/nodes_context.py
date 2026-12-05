@@ -10,7 +10,12 @@ from pydantic import Field
 from pydantic_graph import GraphRunContext
 
 from jezz.agents.caching import CachedUserPrompt, partition_cached_user_prompt
-from jezz.agents.memory import format_memory_prompt_context, load_workspace_memory
+from jezz.agents.memory import (
+    format_memory_prompt_context,
+    format_self_healing_context,
+    load_workspace_learnings,
+    load_workspace_memory,
+)
 from jezz.agents.polyglot_prompts import (
     code_fence_for_path,
     detect_workspace_languages,
@@ -321,11 +326,13 @@ def format_deps_prompt(
     include_guidance: bool = False,
 ) -> SourceCodeText:
     """Render shared Mandate + inline workspace snapshot prompt text."""
+    learn_ctx = format_self_healing_context(load_workspace_learnings(deps.repo_root))
+    healing_block = f"\n{learn_ctx}" if learn_ctx else ""
     return _format_mandate_prompt(
         mandate,
         deps.sandbox,
         deps.remediation_guidance if include_guidance else "",
-        extra_context=f"{deps.memory_context}{deps.consultation_context}",
+        extra_context=f"{deps.memory_context}{healing_block}{deps.consultation_context}",
     )[:524_288]
 
 
@@ -368,6 +375,9 @@ def format_baseline_red_tags(report: InspectionReport) -> BoundedText:
 
 def _render_workspace_frame_context(deps: PceGraphDeps) -> str:
     mem_ctx = format_memory_prompt_context(load_workspace_memory(deps.repo_root))
+    learn_raw = format_self_healing_context(load_workspace_learnings(deps.repo_root))
+    if learn_raw:
+        mem_ctx = f"{mem_ctx}\n{learn_raw}"
     units = deps.sandbox.load_units()
     if not units:
         return mem_ctx

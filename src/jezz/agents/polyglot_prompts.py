@@ -79,8 +79,9 @@ JBC_TYPESCRIPT_BRIEF: Final[str] = (
     "deferred markers, or hardcoded OS paths (derive paths from dynamic root parameters). "
     "(4) Respect structural limits: <= 35 statements, <= 6 parameters, nesting <= 4, Cognitive "
     "Complexity <= 15, <= 1 'else if' per 'if' (use 'Record<K, V>' tables, 'switch', or early "
-    "returns), no 'else' after 'return'/'throw', and keep stateless helpers at module level "
-    "(LCOM4 <= 1)."
+    "returns), no 'else' after 'return'/'throw', keep stateless helpers at module level "
+    "(LCOM4 <= 1), and factor core numeric/boolean domain bounds into pure scalar helpers "
+    "so Z3 symbolic contract checks discharge postconditions deductively."
 )
 
 JBC_TYPESCRIPT_EXEMPLAR: Final[str] = (

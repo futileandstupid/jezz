@@ -2,7 +2,7 @@
 
 import ast
 from collections.abc import Sequence
-from typing import Final
+from typing import Annotated, Final
 
 from jezz.codes.ast_utils import (
     CallableContext,
@@ -17,7 +17,11 @@ from jezz.codes.ast_utils import (
     is_pydantic_model_class,
 )
 from jezz.codes.complexity import strip_leading_docstring
-from jezz.guards import jezz_callable
+from jezz.guards import InstanceGuard, jezz_callable
+
+type _GDiscList = Annotated[list[RawDiscrepancy], InstanceGuard(list)]
+_DIV_OP_TYPES: Final = (ast.Div, ast.FloorDiv, ast.Mod)
+_FN_DEF_TYPES: Final = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 _CONTRACT_DEC_NAMES: Final[frozenset[str]] = frozenset({"require", "ensure", "invariant"})
 _VALIDATOR_DEC_NAMES: Final[frozenset[str]] = frozenset({"field_validator", "model_validator"})
@@ -167,42 +171,55 @@ def _is_path_join_div(node: ast.BinOp) -> bool:
     )
 
 
+def _check_divisor_guards(unit: SourceUnit, ctx: CallableContext) -> list[RawDiscrepancy]:
+    div_ops = [
+        n
+        for n in ctx.local_nodes
+        if isinstance(n, ast.BinOp)
+        and isinstance(n.op, _DIV_OP_TYPES)
+        and isinstance(n.right, ast.Name)
+        and not _is_path_join_div(n)
+    ]
+    if not div_ops:
+        return []
+    param_names = _non_path_param_names(ctx.node)
+    guarded = _guarded_parameter_names(ctx)
+    out: list[RawDiscrepancy] = []
+    for node in div_ops:
+        if (
+            isinstance(node.right, ast.Name)
+            and node.right.id in param_names
+            and node.right.id not in guarded
+        ):
+            out.append(
+                RawDiscrepancy(
+                    code_id="JBC-DBC-001",
+                    location=SourceSpan(
+                        file_path=unit.file_path,
+                        line=node.lineno,
+                        column=node.col_offset,
+                        symbol=ctx.qualname,
+                    ),
+                    message=(
+                        f"Divisor parameter '{node.right.id}' in '{ctx.qualname}' lacks "
+                        "a precondition or zero-guard."
+                    ),
+                    remediation=(
+                        f"Add @icontract.require(lambda {node.right.id}: "
+                        f"{node.right.id} != 0) or an explicit zero-check."
+                    ),
+                )
+            )
+    return out
+
+
 @jezz_callable
-def check_dbc_001(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
+def check_dbc_001(unit: GuardedSourceUnit) -> _GDiscList:
     """Inspect ``unit`` for JBC-DBC-001 (preconditions, postconditions, & validators)."""
     discrepancies: list[RawDiscrepancy] = []
     for ctx in unit.callables:
         discrepancies.extend(_check_contract_decorators(unit, ctx))
-        param_names = _non_path_param_names(ctx.node)
-        guarded = _guarded_parameter_names(ctx)
-        for node in ctx.local_nodes:
-            if (
-                isinstance(node, ast.BinOp)
-                and isinstance(node.op, ast.Div | ast.FloorDiv | ast.Mod)
-                and not _is_path_join_div(node)
-                and isinstance(node.right, ast.Name)
-                and node.right.id in param_names
-                and node.right.id not in guarded
-            ):
-                discrepancies.append(
-                    RawDiscrepancy(
-                        code_id="JBC-DBC-001",
-                        location=SourceSpan(
-                            file_path=unit.file_path,
-                            line=node.lineno,
-                            column=node.col_offset,
-                            symbol=ctx.qualname,
-                        ),
-                        message=(
-                            f"Divisor parameter '{node.right.id}' in '{ctx.qualname}' lacks "
-                            "a precondition or zero-guard."
-                        ),
-                        remediation=(
-                            f"Add @icontract.require(lambda {node.right.id}: "
-                            f"{node.right.id} != 0) or an explicit zero-check."
-                        ),
-                    )
-                )
+        discrepancies.extend(_check_divisor_guards(unit, ctx))
     return discrepancies
 
 
@@ -274,7 +291,7 @@ def _check_callable_annotations(unit: SourceUnit, ctx: CallableContext) -> list[
 def _node_type_annotation(node: ast.AST) -> ast.expr | None:
     if isinstance(node, ast.arg):
         return node.annotation
-    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+    if isinstance(node, _FN_DEF_TYPES):
         return node.returns
     if isinstance(node, ast.AnnAssign):
         return node.annotation
@@ -282,7 +299,7 @@ def _node_type_annotation(node: ast.AST) -> ast.expr | None:
 
 
 @jezz_callable
-def check_dbc_002(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
+def check_dbc_002(unit: GuardedSourceUnit) -> _GDiscList:
     """Inspect ``unit`` for JBC-DBC-002 (100% callable annotations & zero Any erasure)."""
     discrepancies: list[RawDiscrepancy] = []
     for ctx in unit.callables:

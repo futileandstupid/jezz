@@ -12,17 +12,16 @@ from pydantic import BaseModel, Field
 from jezz.codes.ast_utils import (
     CallableContext,
     SourceUnit,
-    dotted_expr_name,
     is_type_checking_guard,
-    iter_local_scope_nodes,
 )
-from jezz.codes.dep_graph import match_known_module, resolve_polyglot_import_target
+from jezz.codes.dep_graph import resolve_polyglot_import_target
 from jezz.codes.polyglot_ir import InspectedUnit, PolyglotUnit, SupportedLanguage
 from jezz.guards import (
     STRICT_FROZEN_CONFIG,
     WIRE_TUPLE_VALIDATOR,
     BoundedText,
     IdentifierStr,
+    InstanceGuard,
     LineNumber,
     LoopBudget,
     NonNegativeInt,
@@ -188,12 +187,26 @@ def _start_line_with_decorators(
     return node.lineno
 
 
-def _collect_local_callees(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[str, ...]:
+def _fast_dotted_expr(expr: ast.expr, *, remaining_depth: int = 32) -> str:
+    if remaining_depth <= 0:
+        return ""
+    target = expr.value if isinstance(expr, ast.Subscript) else expr
+    if isinstance(target, ast.Call):
+        target = target.func
+    if isinstance(target, ast.Name):
+        return target.id
+    if isinstance(target, ast.Attribute):
+        prefix = _fast_dotted_expr(target.value, remaining_depth=remaining_depth - 1)
+        return f"{prefix}.{target.attr}" if prefix else target.attr
+    return ""
+
+
+def _collect_local_callees(ctx: CallableContext) -> tuple[str, ...]:
     seen: dict[str, None] = {}
-    for sub in iter_local_scope_nodes(fn_node):
+    for sub in ctx.local_nodes:
         if not isinstance(sub, ast.Call):
             continue
-        dotted = dotted_expr_name(sub.func)
+        dotted = _fast_dotted_expr(sub.func)
         if dotted and len(dotted) <= 256 and dotted not in seen:
             seen[dotted] = None
             if len(seen) >= _MAX_CALLEES_PER_SYMBOL:
@@ -244,49 +257,65 @@ def _format_class_signature(cls_node: ast.ClassDef) -> str:
     return f"class {cls_node.name}{base_str}{member_str}"[:512]
 
 
+def _safe_str(val: str, limit: int) -> str:
+    if not val.isascii():
+        try:
+            val.encode("utf-8")
+        except UnicodeEncodeError:
+            val = val.encode("utf-8", errors="backslashreplace").decode("utf-8")
+    return val[:limit]
+
+
 def _extract_python_unit_symbols(unit: SourceUnit) -> list[SymbolGraphEntry]:
     entries: list[SymbolGraphEntry] = []
+    mod = _safe_str(unit.module_name, 65_536)
+    fp = _safe_str(unit.file_path, 256)
     for cls_node in unit.classes:
-        start_ln = _start_line_with_decorators(cls_node)
+        start_ln = max(1, _start_line_with_decorators(cls_node))
         entries.append(
-            SymbolGraphEntry(
-                qualname=cls_node.name[:256],
-                module_name=unit.module_name,
-                file_path=unit.file_path,
+            SymbolGraphEntry.model_construct(
+                qualname=_safe_str(cls_node.name, 256),
+                module_name=mod,
+                file_path=fp,
                 kind=SymbolNodeKind.CLASS,
                 start_line=start_ln,
-                end_line=cls_node.end_lineno or start_ln,
-                signature_summary=_format_class_signature(cls_node),
+                end_line=max(start_ln, cls_node.end_lineno or start_ln),
+                signature_summary=_safe_str(_format_class_signature(cls_node), 512),
+                calls=(),
             )
         )
     for stmt in unit.tree.body:
         if isinstance(stmt, ast.TypeAlias):
+            start_ln = max(1, stmt.lineno)
             entries.append(
-                SymbolGraphEntry(
-                    qualname=stmt.name.id[:256],
-                    module_name=unit.module_name,
-                    file_path=unit.file_path,
+                SymbolGraphEntry.model_construct(
+                    qualname=_safe_str(stmt.name.id, 256),
+                    module_name=mod,
+                    file_path=fp,
                     kind=SymbolNodeKind.TYPE_ALIAS,
-                    start_line=stmt.lineno,
-                    end_line=stmt.end_lineno or stmt.lineno,
-                    signature_summary=f"type {stmt.name.id} = {ast.unparse(stmt.value)}"[:512],
+                    start_line=start_ln,
+                    end_line=max(start_ln, stmt.end_lineno or start_ln),
+                    signature_summary=_safe_str(
+                        f"type {stmt.name.id} = {ast.unparse(stmt.value)}", 512
+                    ),
+                    calls=(),
                 )
             )
     for ctx in unit.callables:
         if ctx.in_type_checking:
             continue
-        start_ln = _start_line_with_decorators(ctx.node)
+        start_ln = max(1, _start_line_with_decorators(ctx.node))
         kind = SymbolNodeKind.METHOD if ctx.enclosing_class is not None else SymbolNodeKind.FUNCTION
         entries.append(
-            SymbolGraphEntry(
-                qualname=ctx.qualname[:256],
-                module_name=unit.module_name,
-                file_path=unit.file_path,
+            SymbolGraphEntry.model_construct(
+                qualname=_safe_str(ctx.qualname, 256),
+                module_name=mod,
+                file_path=fp,
                 kind=kind,
                 start_line=start_ln,
-                end_line=ctx.node.end_lineno or start_ln,
-                signature_summary=_format_callable_signature(ctx),
-                calls=_collect_local_callees(ctx.node),
+                end_line=max(start_ln, ctx.node.end_lineno or start_ln),
+                signature_summary=_safe_str(_format_callable_signature(ctx), 512),
+                calls=tuple(_safe_str(c, 256) for c in _collect_local_callees(ctx)),
             )
         )
     return entries
@@ -417,6 +446,19 @@ def _record_edge(
         incoming[dst_key].add(src_key)
 
 
+def _match_prefix_fast(candidate: str, known_mods: frozenset[str]) -> str:
+    probe = candidate
+    for _ in range(32):
+        if not probe:
+            return ""
+        if probe in known_mods:
+            return probe
+        if "." not in probe:
+            return ""
+        probe = probe.rsplit(".", maxsplit=1)[0]
+    return ""
+
+
 def _record_python_unit_edges(
     unit: SourceUnit,
     py_known: frozenset[str],
@@ -427,7 +469,7 @@ def _record_python_unit_edges(
         return
     src_key = _unit_graph_key(unit)
     for raw in _iter_runtime_import_candidates(unit):
-        hit = match_known_module(raw, py_known)
+        hit = _match_prefix_fast(raw, py_known)
         if hit and hit != unit.module_name:
             _record_edge(outgoing, incoming, src_key, f"py:{hit}")
 
@@ -487,10 +529,26 @@ def _strip_lang_prefix(graph_key: str) -> str:
     return graph_key.split(":", maxsplit=1)[1] if ":" in graph_key else graph_key
 
 
+@jezz_callable
+def build_workspace_import_map(
+    units: Annotated[Sequence[InspectedUnit], InstanceGuard(Sequence)],
+) -> Annotated[dict[str, tuple[str, ...]], InstanceGuard(dict)]:
+    """Compute resolved intra-workspace module imports per ``file_path``."""
+    outgoing, _ = _build_import_edges(units)
+    return {
+        unit.file_path: tuple(
+            sorted(
+                {_strip_lang_prefix(k)[:256] for k in outgoing.get(_unit_graph_key(unit), set())}
+            )
+        )[:256]
+        for unit in units
+    }
+
+
 @icontract.ensure(lambda units, result: len(result.modules) == len(units))
 @jezz_callable
 def build_workspace_ast_graph(
-    units: Annotated[Sequence[InspectedUnit], Field(max_length=100_000)],
+    units: Annotated[Sequence[InspectedUnit], InstanceGuard(Sequence)],
 ) -> WorkspaceAstGraph:
     """Build a deterministic import, call, and topological-layer graph across ``units``."""
     outgoing, incoming = _build_import_edges(units)
@@ -510,17 +568,17 @@ def build_workspace_ast_graph(
         dep_names = sorted({_strip_lang_prefix(k)[:256] for k in outgoing.get(g_key, set())})
         rev_names = sorted({_strip_lang_prefix(k)[:256] for k in incoming.get(g_key, set())})
         module_entries.append(
-            ModuleGraphEntry(
-                file_path=unit.file_path,
-                module_name=unit.module_name,
+            ModuleGraphEntry.model_construct(
+                file_path=_safe_str(unit.file_path, 256),
+                module_name=_safe_str(unit.module_name, 65_536),
                 imports=tuple(dep_names)[:256],
                 imported_by=tuple(rev_names)[:256],
-                topological_layer=layers.get(g_key, 0),
+                topological_layer=max(0, layers.get(g_key, 0)),
                 public_symbols=pub_names[:512],
             )
         )
 
-    return WorkspaceAstGraph(
+    return WorkspaceAstGraph.model_construct(
         modules=tuple(module_entries),
         symbols=tuple(all_symbols[:_MAX_GRAPH_SYMBOLS]),
         has_import_cycles=has_cycles,

@@ -1,26 +1,39 @@
 """Pillar 3 (PCE): Anti-Agile, anti-theatre engineering mandates and disjoint write scopes."""
 
+import hashlib
+import hmac
+import json
+import os
 import re
-from collections.abc import Sequence
+import subprocess
+from collections.abc import Iterable, Sequence
 from enum import StrEnum
+from pathlib import Path, PurePosixPath
 from typing import Annotated, Final, Self
 
 import icontract
-from pydantic import AfterValidator, BaseModel, Field, model_validator
+from pydantic import AfterValidator, BaseModel, Field, TypeAdapter, model_validator
 
-from jezz.codes.polyglot_ir import SupportedLanguage
 from jezz.guards import (
     STRICT_FROZEN_CONFIG,
     WIRE_FROZENSET_VALIDATOR,
     WIRE_TUPLE_VALIDATOR,
+    BoundedText,
+    ContainedPath,
     IdentifierStr,
+    InstanceGuard,
     LoopBudget,
+    NonNegativeInt,
     ShortText,
+    SupportedLanguage,
+    is_supported_source_path,
     jezz_callable,
+    read_bounded_text,
 )
 
 METHODOLOGY_NAME: Final[str] = "Permit-and-Contract Engineering"
 METHODOLOGY_ACRONYM: Final[str] = "PCE"
+PERMIT_HMAC_ENV_VAR: Final[str] = "JEZZ_PERMIT_HMAC_KEY"
 
 _USER_STORY_THEATRE_RE: Final[re.Pattern[str]] = re.compile(
     r"\bas\s+an?\s+[^,\n]{1,60},\s*i\s+want\b",
@@ -460,3 +473,501 @@ class EngineeringMandate(BaseModel):
     ) -> Annotated[tuple[tuple[ModuleWriteScope, ...], ...], Field(min_length=1, max_length=64)]:
         """Return the validated topological execution waves across ``self.write_scopes``."""
         return compute_scope_execution_waves(self.write_scopes)
+
+
+ACTIVE_WORK_PERMIT_RELPATH: Final[str] = ".jezz/active_permit.json"
+_HEX40_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{40}$")
+
+type ImplDigestPair = Annotated[
+    tuple[IdentifierStr, IdentifierStr],
+    WIRE_TUPLE_VALIDATOR,
+]
+type ImplDigestPairs = Annotated[
+    tuple[ImplDigestPair, ...],
+    WIRE_TUPLE_VALIDATOR,
+    Field(max_length=256),
+]
+type Sha256DigestStr = Annotated[
+    str,
+    Field(min_length=71, max_length=71, pattern=r"^sha256:[0-9a-f]{64}$"),
+]
+type PermitSealStr = Annotated[
+    str,
+    Field(min_length=71, max_length=76, pattern=r"^(?:hmac-)?sha256:[0-9a-f]{64}$"),
+]
+type HookWireJson = Annotated[str, Field(min_length=2, max_length=4_194_304)]
+
+_RAW_HOOK_MAP_ADAPTER: Final[TypeAdapter[dict[BoundedText, object]]] = TypeAdapter(
+    dict[BoundedText, object]
+)
+
+
+class StopHookDecisionKind(StrEnum):
+    """Statutory decision emitted by an Antigravity ``Stop`` lifecycle hook."""
+
+    ALLOW = "allow"
+    CONTINUE = "continue"
+
+
+class PreToolDecisionKind(StrEnum):
+    """Statutory decision emitted by an Antigravity ``PreToolUse`` lifecycle hook."""
+
+    ALLOW = "allow"
+    DENY = "deny"
+    ASK = "ask"
+    FORCE_ASK = "force_ask"
+
+
+class PreToolEnforcementMode(StrEnum):
+    """Configured failure disposition when ``PreToolUse`` detects an unpermitted edit."""
+
+    DENY = "deny"
+    ASK = "ask"
+
+
+class StopHookInput(BaseModel):
+    """Canonical JBC-verified representation of an Antigravity ``Stop`` hook payload."""
+
+    model_config = STRICT_FROZEN_CONFIG
+
+    termination_reason: Annotated[str, Field(max_length=128)] = "NO_TOOL_CALL"
+    execution_num: NonNegativeInt = 0
+    continuation_active: bool = False
+    workspace_paths: Annotated[
+        tuple[BoundedText, ...], WIRE_TUPLE_VALIDATOR, Field(max_length=64)
+    ] = ()
+    cwd: BoundedText | None = None
+
+
+@jezz_callable
+def parse_stop_hook_json(raw_json: HookWireJson) -> StopHookInput:
+    """Project an Antigravity camelCase ``Stop`` JSON payload into a strict ``StopHookInput``."""
+    decoded = _RAW_HOOK_MAP_ADAPTER.validate_json(raw_json)
+    projected: dict[str, object] = {}
+    key_map = (
+        ("terminationReason", "termination_reason"),
+        ("termination_reason", "termination_reason"),
+        ("executionNum", "execution_num"),
+        ("execution_num", "execution_num"),
+        ("continuationActive", "continuation_active"),
+        ("continuation_active", "continuation_active"),
+        ("workspacePaths", "workspace_paths"),
+        ("workspace_paths", "workspace_paths"),
+        ("cwd", "cwd"),
+    )
+    for wire_key, field_name in key_map:
+        if wire_key in decoded and field_name not in projected:
+            projected[field_name] = decoded[wire_key]
+    return StopHookInput.model_validate(projected)
+
+
+class StopHookConfig(BaseModel):
+    """Configuration governing ``jezz hook stop`` statutory enforcement."""
+
+    model_config = STRICT_FROZEN_CONFIG
+
+    workspace_override: Path | None = None
+    max_continuations: Annotated[int, Field(ge=1, le=10)] = 3
+    require_jezz_marker: bool = False
+    permit_path: Path | None = None
+    as_of: IdentifierStr | None = None
+
+
+class StopHookOutput(BaseModel):
+    """Antigravity ``Stop`` hook stdout payload."""
+
+    model_config = STRICT_FROZEN_CONFIG
+
+    decision: StopHookDecisionKind
+    reason: BoundedText | None = None
+
+    @model_validator(mode="after")
+    def _enforce_continue_reason(self) -> Self:
+        if self.decision == StopHookDecisionKind.CONTINUE and not (
+            self.reason and self.reason.strip()
+        ):
+            msg = "StopHookOutput with decision='continue' requires a non-empty reason."
+            raise ValueError(msg)
+        return self
+
+    @jezz_callable
+    def to_wire_json(self) -> BoundedText:
+        """Serialize the hook decision to Antigravity's expected stdout JSON contract."""
+        if self.reason is None:
+            return json.dumps({"decision": str(self.decision)})
+        return json.dumps({"decision": str(self.decision), "reason": self.reason})
+
+
+class PreToolHookInput(BaseModel):
+    """Canonical representation of an Antigravity ``PreToolUse`` hook stdin payload."""
+
+    model_config = STRICT_FROZEN_CONFIG
+
+    tool_name: IdentifierStr
+    tool_args_json: BoundedText = "{}"
+    extracted_targets: Annotated[
+        tuple[BoundedText, ...], WIRE_TUPLE_VALIDATOR, Field(max_length=256)
+    ] = ()
+    command_line: BoundedText = ""
+    args_truncated: bool = False
+    conversation_id: BoundedText = ""
+    step_idx: NonNegativeInt = 0
+    workspace_paths: Annotated[
+        tuple[BoundedText, ...], WIRE_TUPLE_VALIDATOR, Field(max_length=64)
+    ] = ()
+    cwd: BoundedText | None = None
+
+
+class PreToolHookConfig(BaseModel):
+    """Configuration governing ``jezz hook pre-tool`` PCE WorkPermit enforcement."""
+
+    model_config = STRICT_FROZEN_CONFIG
+
+    workspace_override: Path | None = None
+    mode: PreToolEnforcementMode = PreToolEnforcementMode.DENY
+    require_jezz_marker: bool = True
+
+
+class PreToolHookOutput(BaseModel):
+    """Antigravity ``PreToolUse`` hook stdout payload."""
+
+    model_config = STRICT_FROZEN_CONFIG
+
+    decision: PreToolDecisionKind
+    reason: BoundedText | None = None
+
+    @jezz_callable
+    def to_wire_json(self) -> BoundedText:
+        """Serialize the ``PreToolUse`` decision to Antigravity's stdout JSON contract."""
+        if self.reason is None:
+            return json.dumps({"decision": str(self.decision)})
+        return json.dumps({"decision": str(self.decision), "reason": self.reason})
+
+
+class WorkPermitPhase(StrEnum):
+    """Stateful execution phase of an active workspace ``ActiveWorkPermit``."""
+
+    INSTRUMENT_RED = "instrument_red"
+    SYNTHESIZE_GREEN = "synthesize_green"
+
+
+def _canonical_sha256(payload: object) -> str:
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return f"sha256:{hashlib.sha256(raw).hexdigest()}"
+
+
+def _canonical_permit_seal(payload: object) -> PermitSealStr:
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    hmac_key = os.environ.get(PERMIT_HMAC_ENV_VAR, "").strip()
+    if hmac_key:
+        digest = hmac.new(hmac_key.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+        return f"hmac-sha256:{digest}"
+    return f"sha256:{hashlib.sha256(raw).hexdigest()}"
+
+
+def _is_test_relpath(rel_path: str) -> bool:
+    posix = PurePosixPath(rel_path.strip("/"))
+    if any(seg in {"tests", "test", "__tests__"} for seg in posix.parts[:-1]):
+        return True
+    if posix.parts and posix.parts[0] == "src":
+        return False
+    low = posix.name.lower()
+    if low.startswith("test_") or low.endswith(("_test.py", "_test.go", "_test.rs")):
+        return True
+    return ".test." in low or ".spec." in low
+
+
+@jezz_callable
+def partition_permit_paths(
+    paths: Annotated[Iterable[IdentifierStr], InstanceGuard(Iterable)],
+) -> tuple[frozenset[IdentifierStr], frozenset[IdentifierStr]]:
+    """Partition repository-relative paths into disjoint ``(test_files, impl_files)`` sets."""
+    tests: set[str] = set()
+    impls: set[str] = set()
+    for raw in paths:
+        norm = raw.strip().strip("/")
+        if norm:
+            (tests if _is_test_relpath(norm) else impls).add(norm)
+    return frozenset(tests), frozenset(impls)
+
+
+class WorkPermitSealSpec(BaseModel):
+    """Canonical field bundle hashed by ``compute_work_permit_seal``."""
+
+    model_config = STRICT_FROZEN_CONFIG
+
+    permit_id: IdentifierStr
+    mandate: EngineeringMandate
+    head_sha: IdentifierStr
+    conversation_id: BoundedText = ""
+    phase: WorkPermitPhase = WorkPermitPhase.INSTRUMENT_RED
+    require_red_first: bool = True
+    test_files: Annotated[
+        frozenset[IdentifierStr], WIRE_FROZENSET_VALIDATOR, Field(max_length=256)
+    ] = frozenset()
+    impl_files: Annotated[
+        frozenset[IdentifierStr], WIRE_FROZENSET_VALIDATOR, Field(max_length=256)
+    ] = frozenset()
+    preexisting_dirty_paths: Annotated[
+        frozenset[IdentifierStr], WIRE_FROZENSET_VALIDATOR, Field(max_length=512)
+    ] = frozenset()
+    baseline_impl_digests: ImplDigestPairs = ()
+    red_attestation_digest: BoundedText = ""
+    lot_line_disposition: IdentifierStr = "in_package"
+
+
+def _canonical_mandate_json(mandate: EngineeringMandate) -> dict[str, object]:
+    raw = mandate.model_dump(mode="json")
+    scopes = raw.get("write_scopes")
+    if isinstance(scopes, list):
+        for sc in scopes:
+            if isinstance(sc, dict):
+                if isinstance(sc.get("owned_files"), list):
+                    sc["owned_files"] = sorted(str(x) for x in sc["owned_files"])
+                if isinstance(sc.get("depends_on"), list):
+                    sc["depends_on"] = sorted(str(x) for x in sc["depends_on"])
+    return raw
+
+
+@jezz_callable
+def compute_work_permit_seal(spec: WorkPermitSealSpec) -> PermitSealStr:
+    """Compute SHA-256 integrity hash (or HMAC-SHA256 seal when JEZZ_PERMIT_HMAC_KEY is set)."""
+    return _canonical_permit_seal(
+        {
+            "permit_id": spec.permit_id,
+            "mandate": _canonical_mandate_json(spec.mandate),
+            "head_sha": spec.head_sha,
+            "conversation_id": spec.conversation_id,
+            "phase": str(spec.phase),
+            "require_red_first": spec.require_red_first,
+            "test_files": sorted(spec.test_files),
+            "impl_files": sorted(spec.impl_files),
+            "preexisting_dirty_paths": sorted(spec.preexisting_dirty_paths),
+            "baseline_impl_digests": [list(item) for item in sorted(spec.baseline_impl_digests)],
+            "red_attestation_digest": spec.red_attestation_digest,
+            "lot_line_disposition": spec.lot_line_disposition,
+        }
+    )
+
+
+def _validate_red_first_constraints(
+    require_red_first: bool,
+    phase: WorkPermitPhase,
+    test_files: frozenset[str],
+    impl_files: frozenset[str],
+    red_digest: str,
+) -> None:
+    prod_impls = sorted(rel for rel in impl_files if is_supported_source_path(rel))
+    if not require_red_first and prod_impls:
+        msg = (
+            "ActiveWorkPermit forbids require_red_first=False when impl_files contains "
+            f"production source modules {prod_impls[:5]}; RED test attestation is mandatory."
+        )
+        raise ValueError(msg)
+    if require_red_first and not test_files:
+        msg = "ActiveWorkPermit with require_red_first=True requires non-empty test_files."
+        raise ValueError(msg)
+    if (
+        require_red_first
+        and phase == WorkPermitPhase.SYNTHESIZE_GREEN
+        and not red_digest.startswith("sha256:")
+    ):
+        msg = (
+            "ActiveWorkPermit cannot enter SYNTHESIZE_GREEN with require_red_first=True "
+            "without a sha256 red_attestation_digest."
+        )
+        raise ValueError(msg)
+
+
+class ActiveWorkPermit(BaseModel):
+    """Integrity-hashed (or HMAC-sealed) Phase II-IV permit governing workspace mutations."""
+
+    model_config = STRICT_FROZEN_CONFIG
+
+    permit_id: Annotated[str, Field(min_length=5, max_length=80, pattern=r"^PRM-[A-Za-z0-9_-]+$")]
+    mandate: EngineeringMandate
+    head_sha: IdentifierStr
+    conversation_id: BoundedText = ""
+    phase: WorkPermitPhase = WorkPermitPhase.INSTRUMENT_RED
+    require_red_first: bool = True
+    test_files: Annotated[
+        frozenset[IdentifierStr], WIRE_FROZENSET_VALIDATOR, Field(max_length=256)
+    ] = frozenset()
+    impl_files: Annotated[
+        frozenset[IdentifierStr], WIRE_FROZENSET_VALIDATOR, Field(max_length=256)
+    ] = frozenset()
+    preexisting_dirty_paths: Annotated[
+        frozenset[IdentifierStr], WIRE_FROZENSET_VALIDATOR, Field(max_length=512)
+    ] = frozenset()
+    baseline_impl_digests: ImplDigestPairs = ()
+    red_attestation_digest: BoundedText = ""
+    lot_line_disposition: IdentifierStr = "in_package"
+    permit_seal: PermitSealStr
+
+    @model_validator(mode="after")
+    def _verify_permit_invariants(self) -> Self:
+        if self.test_files & self.impl_files:
+            msg = "ActiveWorkPermit test_files and impl_files must be pairwise disjoint."
+            raise ValueError(msg)
+        exp_tests, exp_impls = partition_permit_paths(self.mandate.authorized_files())
+        if self.test_files != exp_tests or self.impl_files != exp_impls:
+            msg = "ActiveWorkPermit (test_files, impl_files) does not match mandate write_scopes."
+            raise ValueError(msg)
+        _validate_red_first_constraints(
+            self.require_red_first,
+            self.phase,
+            self.test_files,
+            self.impl_files,
+            self.red_attestation_digest,
+        )
+        expected = compute_work_permit_seal(
+            WorkPermitSealSpec(
+                permit_id=self.permit_id,
+                mandate=self.mandate,
+                head_sha=self.head_sha,
+                conversation_id=self.conversation_id,
+                phase=self.phase,
+                require_red_first=self.require_red_first,
+                test_files=self.test_files,
+                impl_files=self.impl_files,
+                preexisting_dirty_paths=self.preexisting_dirty_paths,
+                baseline_impl_digests=self.baseline_impl_digests,
+                red_attestation_digest=self.red_attestation_digest,
+                lot_line_disposition=self.lot_line_disposition,
+            )
+        )
+        if not hmac.compare_digest(self.permit_seal, expected):
+            msg = (
+                f"ActiveWorkPermit seal mismatch: got '{self.permit_seal}', expected '{expected}'."
+            )
+            raise ValueError(msg)
+        return self
+
+    @jezz_callable
+    def all_authorized_paths(self) -> frozenset[IdentifierStr]:
+        """Return all repository-relative paths authorized by this permit."""
+        return (
+            self.test_files
+            | self.impl_files
+            | self.mandate.authorized_files()
+            | self.mandate.authorized_manifest_files()
+        )
+
+
+class PermitStatusReport(BaseModel):
+    """Snapshot of the workspace's active ``ActiveWorkPermit`` and Git ``HEAD`` alignment."""
+
+    model_config = STRICT_FROZEN_CONFIG
+
+    has_active_permit: bool
+    current_head_sha: IdentifierStr
+    head_matches: bool
+    permit: ActiveWorkPermit | None = None
+
+
+@jezz_callable
+def compute_permit_receipt_seal(
+    permit_id: IdentifierStr,
+    mandate_id: IdentifierStr,
+    head_sha: IdentifierStr,
+    red_digest: BoundedText,
+    green_digest: IdentifierStr,
+    artifact_digest: IdentifierStr,
+) -> Sha256DigestStr:
+    """Compute canonical SHA-256 tamper-evidence seal for a ``PermitSealReceipt``."""
+    return _canonical_sha256(
+        {
+            "permit_id": permit_id,
+            "mandate_id": mandate_id,
+            "head_sha": head_sha,
+            "red": red_digest,
+            "green": green_digest,
+            "art": artifact_digest,
+        }
+    )
+
+
+class PermitSealReceipt(BaseModel):
+    """Tamper-evident Phase V receipt archived to ``.jezz/dossiers/<permit_id>.json``."""
+
+    model_config = STRICT_FROZEN_CONFIG
+
+    permit_id: IdentifierStr
+    mandate_id: IdentifierStr
+    head_sha: IdentifierStr
+    red_attestation_digest: BoundedText
+    green_test_digest: Sha256DigestStr
+    artifact_digest: Sha256DigestStr
+    dossier_relpath: IdentifierStr
+    contract_obligations_checked: NonNegativeInt
+    sealed_at_iso: IdentifierStr
+    receipt_seal: Sha256DigestStr
+
+    @model_validator(mode="after")
+    def _verify_receipt_seal(self) -> Self:
+        expected = compute_permit_receipt_seal(
+            self.permit_id,
+            self.mandate_id,
+            self.head_sha,
+            self.red_attestation_digest,
+            self.green_test_digest,
+            self.artifact_digest,
+        )
+        if self.receipt_seal != expected:
+            msg = (
+                f"PermitSealReceipt seal mismatch: got '{self.receipt_seal}', "
+                f"expected '{expected}'."
+            )
+            raise ValueError(msg)
+        return self
+
+
+@jezz_callable
+def resolve_git_head_sha(repo_root: Path) -> IdentifierStr:
+    """Resolve 40-char Git ``HEAD`` SHA for ``repo_root``, or ``'UNBORN_HEAD'`` when absent."""
+    proc = subprocess.run(
+        ("git", "-C", str(repo_root.resolve()), "rev-parse", "--verify", "HEAD"),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=5,
+    )
+    candidate = proc.stdout.strip().lower()
+    if proc.returncode == 0 and _HEX40_RE.fullmatch(candidate) is not None:
+        return candidate
+    return "UNBORN_HEAD"
+
+
+@jezz_callable
+def load_active_work_permit(repo_root: Path) -> ActiveWorkPermit | None:
+    """Load and verify the integrity seal of ``.jezz/active_permit.json`` if present."""
+    target = ContainedPath.from_parts(repo_root.resolve(), ACTIVE_WORK_PERMIT_RELPATH)
+    if not target.resolved_path.is_file():
+        return None
+    return ActiveWorkPermit.model_validate_json(read_bounded_text(target, max_bytes=524_288))
+
+
+@jezz_callable
+def save_active_work_permit(repo_root: Path, permit: ActiveWorkPermit) -> ContainedPath:
+    """Persist ``permit`` atomically to ``.jezz/active_permit.json``."""
+    resolved = repo_root.resolve()
+    target = ContainedPath.from_parts(resolved, ACTIVE_WORK_PERMIT_RELPATH)
+    target.resolved_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_target = ContainedPath.from_parts(
+        resolved, f"{ACTIVE_WORK_PERMIT_RELPATH}.tmp.{os.getpid()}"
+    )
+    payload = (permit.model_dump_json(indent=2) + "\n").encode("utf-8")
+    with tmp_target.resolved_path.open("wb") as fh:
+        fh.write(payload)
+    os.replace(tmp_target.resolved_path, target.resolved_path)
+    return target
+
+
+@jezz_callable
+def clear_active_work_permit(repo_root: Path) -> bool:
+    """Remove ``.jezz/active_permit.json`` when present, returning True iff removed."""
+    target = ContainedPath.from_parts(repo_root.resolve(), ACTIVE_WORK_PERMIT_RELPATH)
+    if not target.resolved_path.is_file():
+        return False
+    target.resolved_path.unlink()
+    return True

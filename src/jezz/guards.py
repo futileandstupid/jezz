@@ -2,9 +2,10 @@
 
 import functools
 import inspect
-from collections.abc import Callable
-from pathlib import Path
-from types import TracebackType
+from collections.abc import Callable, Mapping
+from enum import StrEnum
+from pathlib import Path, PurePosixPath
+from types import MappingProxyType, TracebackType
 from typing import Annotated, Final, Self
 
 from pydantic import (
@@ -117,6 +118,55 @@ def jezz_callable[**P, R](func: Callable[P, R]) -> Callable[P, R]:
 def jezz_generator[**P, R](func: Callable[P, R]) -> Callable[P, R]:
     """Attach a strict runtime input breaker without consuming lazy generator returns."""
     return _build_lazy_breaker(func, check_return=False)
+
+
+class SupportedLanguage(StrEnum):
+    """Canonical source languages governed by the Polyglot JBC Inspector."""
+
+    PYTHON = "python"
+    TYPESCRIPT = "typescript"
+    RUST = "rust"
+    GO = "go"
+
+
+SUPPORTED_SOURCE_EXTENSIONS: Final[Mapping[str, SupportedLanguage]] = MappingProxyType(
+    {
+        ".py": SupportedLanguage.PYTHON,
+        ".ts": SupportedLanguage.TYPESCRIPT,
+        ".tsx": SupportedLanguage.TYPESCRIPT,
+        ".rs": SupportedLanguage.RUST,
+        ".go": SupportedLanguage.GO,
+    }
+)
+
+LANGUAGE_DISPLAY_NAMES: Final[Mapping[SupportedLanguage, str]] = MappingProxyType(
+    {
+        SupportedLanguage.PYTHON: "Python",
+        SupportedLanguage.TYPESCRIPT: "TypeScript",
+        SupportedLanguage.RUST: "Rust",
+        SupportedLanguage.GO: "Go",
+    }
+)
+
+
+@jezz_callable
+def detect_language_for_path(file_path: IdentifierStr) -> SupportedLanguage | None:
+    """Return the ``SupportedLanguage`` for ``file_path``, or ``None`` if unsupported."""
+    suffix = PurePosixPath(file_path).suffix.lower()
+    return SUPPORTED_SOURCE_EXTENSIONS.get(suffix)
+
+
+@jezz_callable
+def is_supported_source_path(
+    file_path: IdentifierStr,
+    *,
+    include_ambient_dts: bool = False,
+) -> bool:
+    """Return True iff ``file_path`` is an inspectable source module in a supported language."""
+    lowered = file_path.lower()
+    if not include_ambient_dts and lowered.endswith(".d.ts"):
+        return False
+    return detect_language_for_path(file_path) is not None
 
 
 type _TypeOrTypeTuple = (

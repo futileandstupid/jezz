@@ -16,15 +16,18 @@ Complete operational reference for `jezz` `v0.7.1`.
 | `jezz init [repo]` | Install Antigravity plugin bundle, `.git/hooks/pre-commit`, `jezz.toml` / `pyproject.toml` stanza, or materialize a starter (`--scaffold python\|typescript\|rust\|go`). | `0` = initialized |
 | `jezz run <repo>` | Execute greenfield 5-phase `PCE` synthesis (`pydantic-graph` EFSM over $F_8 = 21$ behaviors) from `--prompt`, `--mandate`, or `--resume-elicitation`. | `0` = `OCCUPANCY_CERTIFIED` / `PLAN_READY`; `1` = `ELICITATION_REQUIRED` / `FAILED_CLOSED` |
 | `jezz renovate <repo>` | Brownfield refactoring (`BHV-17 REFACTOR`) to `JBC` v1.3 occupancy across full repository or touched slice (`--ratchet`). | `0` = `OCCUPANCY_CERTIFIED`; `1` = `FAILED_CLOSED` |
-| `jezz benchmark <dir>` | Controlled `pydantic-evals` A/B trial (`Control: Prose SDD` vs. `Treatment: Jezz PCE`) across `python`, `typescript`, `rust`, `go`, or `all`. | `0` = completed |
-| `jezz mcp` | Launch read-only `stdio` MCP gate server (`14` tools) jailed inside `--root` with hot-reload supervision. | `0` = clean shutdown |
-| `jezz hook stop` | Antigravity `Stop` lifecycle hook blocking agent turn completion when modified files introduce unwaived `RED_TAG` findings. | `0` (`stdout` JSON decision) |
+| `jezz benchmark <dir>` | Controlled `pydantic-evals` A/B & 5-archetype matrix trial (`--matrix`, `--matrix-catalog`, `--rubric`, `--trials`, `--seed`, `--sdd-require-verify`, `--write-artifacts-dir`). | `0` = completed |
+| `jezz permit <action>` | Manage stateful `ActiveWorkPermit` leases (`status`, `open`, `verify-red`, `seal`) enforcing `RED -> GREEN` phase locks. | `0` = verified/sealed; `2` = error |
+| `jezz codes <action>` | List, fixture-verify, prompt-compile, or onboard custom building codes (`list`, `verify`, `create`, `onboard`) under `.jezz/codes/*.toml`. | `0` = passed; `1` = fixture failure |
+| `jezz learn <action>` | Record coordinator subagent observations, triage Tier-1 telemetry into `.jezz/learnings.json`, or export Tier-3 bundles (`record`, `triage`, `export`). | `0` = completed |
+| `jezz mcp` | Launch `stdio` MCP statutory gate server (`21` tools) jailed inside `--root` with hot-reload supervision. | `0` = clean shutdown |
+| `jezz hook {stop,pre-tool}` | Antigravity `PreToolUse` (`pre-tool`, hard-deny without active permit / `RED` baseline) and `Stop` (`stop`, differential `JBC` ratchet) lifecycle hooks. | `0` (`stdout` JSON decision) |
 
 ---
 
-## 2. Read-Only `stdio` MCP Server (`14` Tools)
+## 2. Workspace-Jailed `stdio` MCP Server (`21` Tools)
 
-Start via `jezz mcp --root <workspace>`. Every file operation is confined to `--root` via `ContainedPath` (`JBC-SEC-005`), and zero shell commands execute inside the MCP server:
+Start via `jezz mcp --root <workspace>`. Every file operation is confined to `--root` via `ContainedPath` (`JBC-SEC-005`):
 
 | MCP Tool | Phase / Role | Description |
 | :--- | :---: | :--- |
@@ -42,6 +45,13 @@ Start via `jezz mcp --root <workspace>`. Every file operation is confined to `--
 | `jbc_get_code` | II | Retrieve full normative rule, hazard, pass criteria, and ISO/IEEE/CWE/CERT/NASA lineage for a `JBC-*` ID. |
 | `jbc_verify_behavior_graph` | II | Verify a `BehaviorGraph` against the $F_8 = 21$ transition matrix and Kildall monotone dataflow fixed point. |
 | `jbc_audit_dossier` | V | Audit a 5-phase `EngineeringDossier` JSON against live workspace source units and SHA-256 + Z3 digests. |
+| `pce_permit_status` | II–V | Inspect active `.jezz/active_permit.json` lease status, Git `HEAD` alignment, and `RED -> GREEN` phase (`read_only_hint=True`). |
+| `pce_open_permit` | II | Validate `EngineeringMandate` lot lines and open a SHA-256-sealed `ActiveWorkPermit` lease (`INSTRUMENT_RED` or `SYNTHESIZE_GREEN`). |
+| `pce_verify_red_test` | III | Execute declared `test_files` against unmodified `src/` to attest failing `RED` baseline and unlock `SYNTHESIZE_GREEN`. |
+| `pce_seal_permit` | V | Verify `GREEN` tests, differential `JBC` occupancy, and Z3 proofs to archive a sealed `EngineeringDossier`. |
+| `jbc_verify_custom_code` | II | Verify a `.jezz/codes/*.toml` (or inline TOML/JSON) custom building code against its invalid and valid fixtures (`read_only_hint=True`). |
+| `jbc_onboard_custom_code` | I / II | Compile and fixture-verify enforceable custom building codes from `AGENTS.md` or prose conventions. |
+| `pce_record_observation` | I–V | Record sanitized subagent prompt drift, Z3 counterexamples, or reusable idioms into Tier-1/Tier-2 learning ledgers. |
 
 ---
 

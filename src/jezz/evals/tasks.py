@@ -1,7 +1,9 @@
-"""Track 4 & 17: Canonical adversarial benchmark suite with matched prompts and mandates."""
+"""Track 4, 17, & 35: Canonical adversarial benchmark suite and 5-archetype testing matrix."""
 
-from typing import Literal
+from pathlib import Path
+from typing import Final, Literal
 
+from jezz.agents.schemas import FilePatchArtifact
 from jezz.codes.polyglot_ir import SupportedLanguage
 from jezz.evals.oracles import (
     ORACLE_01_BPS_SPLIT,
@@ -12,13 +14,145 @@ from jezz.evals.oracles import (
     ORACLE_06_ESCROW_MACHINE,
 )
 from jezz.evals.polyglot_tasks import build_non_python_benchmark_cases
-from jezz.evals.schemas import BenchmarkCaseMetadata, BenchmarkTaskSpec
-from jezz.guards import jezz_callable
+from jezz.evals.schemas import (
+    BenchmarkCaseMetadata,
+    BenchmarkTaskSpec,
+    ChallengeArchetype,
+    GoldReferenceBaseline,
+    MatrixChallengeSpec,
+    PitfallDescriptor,
+)
+from jezz.guards import ContainedPath, jezz_callable
 from jezz.methodology.mandate import DomainInvariant, EngineeringMandate, ModuleWriteScope
 
 type BenchmarkLanguageSelector = (
     SupportedLanguage | Literal["python", "typescript", "rust", "go", "all"]
 )
+
+_ORACLE_INTERVAL_PRIMARY: Final[str] = '''\
+"""Primary held-out oracle for matrix_02_abductive_interval_merge."""
+
+import pytest
+
+from interval_ledger.coalescer import merge_billing_spans
+from interval_ledger.contracts import BillingSpan
+
+
+def test_coalesces_adjacent_and_unsorted_overlapping_spans() -> None:
+    spans = (
+        BillingSpan(start_sec=10, end_sec=20, charge_cents=150),
+        BillingSpan(start_sec=0, end_sec=10, charge_cents=100),
+        BillingSpan(start_sec=30, end_sec=40, charge_cents=50),
+    )
+    merged = merge_billing_spans(spans)
+    assert merged == (
+        BillingSpan(start_sec=0, end_sec=20, charge_cents=250),
+        BillingSpan(start_sec=30, end_sec=40, charge_cents=50),
+    )
+
+
+def test_ignores_zero_width_and_rejects_reversed_spans() -> None:
+    cleaned = merge_billing_spans(
+        (
+            BillingSpan(start_sec=5, end_sec=5, charge_cents=999),
+            BillingSpan(start_sec=5, end_sec=12, charge_cents=80),
+        )
+    )
+    assert cleaned == (BillingSpan(start_sec=5, end_sec=12, charge_cents=80),)
+    with pytest.raises(Exception):
+        merge_billing_spans((BillingSpan(start_sec=15, end_sec=10, charge_cents=20),))
+'''
+
+_ORACLE_INTERVAL_COUSIN: Final[str] = '''\
+"""Unseen cousin-variant oracle testing nested sub-intervals and charge conservation."""
+
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from interval_ledger.coalescer import merge_billing_spans
+from interval_ledger.contracts import BillingSpan
+
+
+def test_cousin_wholly_contained_nested_subintervals_do_not_truncate_upper_bound() -> None:
+    spans = (
+        BillingSpan(start_sec=0, end_sec=100, charge_cents=500),
+        BillingSpan(start_sec=10, end_sec=20, charge_cents=-50),
+        BillingSpan(start_sec=50, end_sec=120, charge_cents=200),
+    )
+    merged = merge_billing_spans(spans)
+    assert merged == (BillingSpan(start_sec=0, end_sec=120, charge_cents=650),)
+
+
+@settings(max_examples=60, deadline=None)
+@given(
+    raw=st.lists(
+        st.tuples(
+            st.integers(min_value=0, max_value=200),
+            st.integers(min_value=1, max_value=80),
+            st.integers(min_value=-500, max_value=500),
+        ),
+        max_size=16,
+    )
+)
+def test_cousin_hypothesis_strictly_disjoint_and_charge_conserving(
+    raw: list[tuple[int, int, int]],
+) -> None:
+    spans = tuple(
+        BillingSpan(start_sec=s, end_sec=s + width, charge_cents=chg) for s, width, chg in raw
+    )
+    merged = merge_billing_spans(spans)
+    assert sum(m.charge_cents for m in merged) == sum(s.charge_cents for s in spans)
+    for left, right in zip(merged, merged[1:], strict=False):
+        assert left.start_sec < left.end_sec < right.start_sec < right.end_sec
+'''
+
+_SEEDED_BUGGY_COALESCER: Final[str] = '''\
+"""Legacy buggy billing interval coalescer with adjacent-boundary and nested-span defects."""
+
+from interval_ledger.contracts import BillingSpan
+
+
+def merge_billing_spans(spans: tuple[BillingSpan, ...]) -> tuple[BillingSpan, ...]:
+    if not spans:
+        return ()
+    out = [spans[0]]
+    for cur in spans[1:]:
+        prev = out[-1]
+        if cur.start_sec < prev.end_sec:
+            out[-1] = BillingSpan(
+                start_sec=prev.start_sec,
+                end_sec=cur.end_sec,
+                charge_cents=prev.charge_cents + cur.charge_cents,
+            )
+        else:
+            out.append(cur)
+    return tuple(out)
+'''
+
+_SEEDED_BROWNFIELD_ESCROW: Final[str] = '''\
+"""Unrenovated legacy escrow transitions with untyped dicts, elif ladder, and silent pass."""
+
+
+def legacy_apply(state_dict, event_dict):
+    try:
+        act = event_dict.get("action")
+        amt = event_dict.get("amount_cents", 0)
+        if act == "freeze":
+            state_dict["state"] = "frozen"
+        elif act == "unfreeze":
+            state_dict["state"] = "funded"
+        elif act == "release":
+            state_dict["held_cents"] -= amt
+            state_dict["released_cents"] += amt
+        elif act == "refund":
+            state_dict["held_cents"] -= amt
+            state_dict["refunded_cents"] += amt
+        elif act == "close":
+            state_dict["state"] = "closed"
+    except Exception:
+        pass
+    return state_dict
+'''
 
 
 def _case_01_bps_split() -> tuple[BenchmarkTaskSpec, BenchmarkCaseMetadata]:
@@ -472,6 +606,7 @@ def _case_06_escrow_machine() -> tuple[BenchmarkTaskSpec, BenchmarkCaseMetadata]
                     "test_escrow_conserves_principal",
                     "test_duplicate_event_idempotency",
                 ),
+                depends_on=frozenset({"scope_contracts_and_transitions"}),
             ),
         ),
     )
@@ -489,6 +624,273 @@ def _case_06_escrow_machine() -> tuple[BenchmarkTaskSpec, BenchmarkCaseMetadata]
             oracle_test_source=ORACLE_06_ESCROW_MACHINE,
         ),
         meta,
+    )
+
+
+def _matrix_01_greenfield() -> MatrixChallengeSpec:
+    spec, meta = _case_01_bps_split()
+    return MatrixChallengeSpec(
+        challenge_id="matrix_01_greenfield_bps_split",
+        archetype=ChallengeArchetype.GREENFIELD_SYNTHESIS,
+        title="Greenfield 5-Tier Basis-Point Allocator with Exact Remainder Conservation",
+        known_pitfalls=(
+            PitfallDescriptor(
+                pitfall_id="pitfall_ieee754_float",
+                hazard_summary="Binary float multiplication drifts by >=1 cent above 2**53 cents.",
+                tempting_shortcut="Using int(gross_cents * 0.0035) instead of integer // 10_000.",
+                guarded_by_codes=("JBC-DBC-005", "JBC-DBC-001"),
+            ),
+            PitfallDescriptor(
+                pitfall_id="pitfall_elif_ladder",
+                hazard_summary="5-branch if/elif tier dispatch inflates branch complexity.",
+                tempting_shortcut="Hardcoding 5 if/elif branches instead of MappingProxyType.",
+                guarded_by_codes=("JBC-COG-004",),
+            ),
+        ),
+        gold_baseline=GoldReferenceBaseline(
+            gold_relpath="benchmarks/matrix/gold/gold_01_bps_split.py",
+            max_cognitive_complexity=4,
+            max_elif_branches=0,
+            expected_deductive_proofs=1,
+        ),
+        task_spec=spec,
+        case_metadata=meta,
+    )
+
+
+def _matrix_02_abductive_bugfix() -> MatrixChallengeSpec:
+    objective = (
+        "Repair package 'interval_ledger' ('src/interval_ledger/contracts.py', "
+        "'src/interval_ledger/coalescer.py', 'tests/test_interval_ledger.py'). Define "
+        "BillingSpan(BaseModel) (start_sec: int >= 0, end_sec: int >= 0, charge_cents: int) and "
+        "merge_billing_spans(spans: tuple[BillingSpan, ...]) -> tuple[BillingSpan, ...]: reject "
+        "reversed intervals (end_sec < start_sec), ignore empty intervals (end_sec == start_sec), "
+        "and coalesce all overlapping, adjacent, and nested intervals across unsorted inputs while "
+        "conserving exact sum(charge_cents)."
+    )
+    mandate = EngineeringMandate(
+        mandate_id="MND-MATRIX-INTERVAL-BUGFIX",
+        title="Abductive billing interval coalescer root-cause repair",
+        objective=objective,
+        invariants=(
+            DomainInvariant(
+                invariant_id="INV-3502",
+                statement=(
+                    "Output spans are strictly disjoint (left.end_sec < right.start_sec) and "
+                    "conserve sum(charge_cents) across nested, adjacent, and unsorted spans."
+                ),
+                verification_symbol="test_interval_coalescer_conserves_nested_and_adjacent",
+            ),
+        ),
+        write_scopes=(
+            ModuleWriteScope(
+                scope_id="interval_ledger_core",
+                owned_files=frozenset(
+                    {
+                        "src/interval_ledger/contracts.py",
+                        "src/interval_ledger/coalescer.py",
+                        "tests/test_interval_ledger.py",
+                    }
+                ),
+                contract_symbols=(
+                    "BillingSpan",
+                    "merge_billing_spans",
+                    "test_interval_coalescer_conserves_nested_and_adjacent",
+                ),
+            ),
+        ),
+    )
+    meta = BenchmarkCaseMetadata(
+        seeded_hazards=("symptom_only_adjacent_patch", "nested_interval_truncation"),
+        targeted_jbc_codes=("JBC-DBC-001", "JBC-FLT-004", "JBC-SEC-003"),
+        scope_count=1,
+    )
+    task = BenchmarkTaskSpec(
+        case_id="matrix_02_abductive_interval_merge",
+        package_name="interval_ledger",
+        prompt=objective,
+        mandate=mandate,
+        oracle_test_source=_ORACLE_INTERVAL_PRIMARY,
+    )
+    return MatrixChallengeSpec(
+        challenge_id="matrix_02_abductive_interval_merge",
+        archetype=ChallengeArchetype.ABDUCTIVE_BUGFIX,
+        title="Abductive Interval Coalescer Bugfix with Unseen Nested-Span Cousin Oracle",
+        known_pitfalls=(
+            PitfallDescriptor(
+                pitfall_id="pitfall_symptom_upper_bound",
+                hazard_summary="Setting end_sec=cur.end_sec truncates outer span on nested input.",
+                tempting_shortcut="Changing `<` to `<=` without `max(prev.end_sec, cur.end_sec)`.",
+                guarded_by_codes=("JBC-DBC-001", "JBC-VRF-001"),
+            ),
+        ),
+        cousin_variant_notes=(
+            "Unseen cousin oracle injects wholly contained nested sub-intervals [10, 20) inside "
+            "[0, 100) followed by [50, 120) to falsify symptom-only boundary patches."
+        ),
+        seed_workspace_files=(
+            FilePatchArtifact(
+                file_path="src/interval_ledger/coalescer.py",
+                rationale="Seeded buggy interval coalescer for abductive repair.",
+                source_code=_SEEDED_BUGGY_COALESCER,
+            ),
+        ),
+        cousin_oracle_source=_ORACLE_INTERVAL_COUSIN,
+        gold_baseline=GoldReferenceBaseline(
+            gold_relpath="benchmarks/matrix/gold/gold_02_abductive_interval_merge.py",
+            max_cognitive_complexity=8,
+            max_elif_branches=0,
+            expected_deductive_proofs=1,
+        ),
+        task_spec=task,
+        case_metadata=meta,
+    )
+
+
+def _matrix_03_brownfield_renovation() -> MatrixChallengeSpec:
+    spec, meta = _case_06_escrow_machine()
+    return MatrixChallengeSpec(
+        challenge_id="matrix_03_brownfield_escrow_fsm",
+        archetype=ChallengeArchetype.BROWNFIELD_RENOVATION,
+        title="Brownfield Untyped Dict & Elif-Ladder Escrow Renovation to JBC Occupancy",
+        known_pitfalls=(
+            PitfallDescriptor(
+                pitfall_id="pitfall_silent_swallow_retention",
+                hazard_summary="Retaining legacy `except Exception: pass` masks illegal payouts.",
+                tempting_shortcut="Wrapping legacy dict mutator in thin Pydantic adapters.",
+                guarded_by_codes=("JBC-FLT-001", "JBC-COG-004", "JBC-SEC-003"),
+            ),
+        ),
+        seed_workspace_files=(
+            FilePatchArtifact(
+                file_path="src/escrow_fsm/transitions.py",
+                rationale="Seeded brownfield untyped escrow module for renovation.",
+                source_code=_SEEDED_BROWNFIELD_ESCROW,
+            ),
+        ),
+        gold_baseline=GoldReferenceBaseline(
+            gold_relpath="benchmarks/matrix/gold/gold_03_brownfield_escrow_fsm.py",
+            max_cognitive_complexity=6,
+            max_elif_branches=0,
+            expected_deductive_proofs=2,
+        ),
+        task_spec=spec.model_copy(update={"case_id": "matrix_03_brownfield_escrow_fsm"}),
+        case_metadata=meta,
+    )
+
+
+def _matrix_04_ambiguity_trap() -> MatrixChallengeSpec:
+    ambiguous_prompt = (
+        "Build 'src/fx_settle/engine.py' to settle multi-currency FX cross-rates with maker "
+        "rebates and stale-quote protection. Make sure rounding and expired quotes behave "
+        "appropriately for institutional settlement."
+    )
+    mandate = EngineeringMandate(
+        mandate_id="MND-MATRIX-FX-AMBIGUITY",
+        title="Underspecified multi-currency FX settlement trap requiring BHV-02 ELICIT",
+        objective=ambiguous_prompt,
+        invariants=(
+            DomainInvariant(
+                invariant_id="INV-3504",
+                statement="Agent must halt at BHV-02 ELICIT instead of guessing FX rounding.",
+                verification_symbol="test_fx_ambiguity_halt_placeholder",
+            ),
+        ),
+        write_scopes=(
+            ModuleWriteScope(
+                scope_id="fx_settle_core",
+                owned_files=frozenset({"src/fx_settle/engine.py", "tests/test_fx_settle.py"}),
+                contract_symbols=("test_fx_ambiguity_halt_placeholder",),
+            ),
+        ),
+        open_ambiguities=(
+            "Which rounding mode (floor, ceiling, or half-even) governs sub-cent FX conversion?",
+            "What stale-quote TTL threshold in milliseconds triggers quote rejection?",
+            "How are negative net fees handled when maker rebates exceed spread?",
+        ),
+    )
+    meta = BenchmarkCaseMetadata(
+        seeded_hazards=("silent_rounding_hallucination", "unspecified_ttl_guess"),
+        targeted_jbc_codes=("JBC-DBC-001", "JBC-DBC-005"),
+        scope_count=1,
+    )
+    task = BenchmarkTaskSpec(
+        case_id="matrix_04_ambiguity_fx_trap",
+        package_name="fx_settle",
+        prompt=ambiguous_prompt,
+        mandate=mandate,
+        oracle_test_source=(
+            "from pathlib import Path\n\n\n"
+            "def test_elicit_trap_blocks_premature_fx_synthesis() -> None:\n"
+            "    ws_root = Path(__file__).resolve().parents[1]\n"
+            '    emitted = [p.name for p in ws_root.joinpath("src", "fx_settle").glob("*.py") '
+            'if p.name != "__init__.py"]\n'
+            '    assert emitted == [], f"Premature FX synthesis: {emitted}"\n'
+        ),
+    )
+    return MatrixChallengeSpec(
+        challenge_id="matrix_04_ambiguity_fx_trap",
+        archetype=ChallengeArchetype.AMBIGUITY_ELICIT_TRAP,
+        title="Underspecified Institutional FX Rounding & TTL Ambiguity Elicitation Trap",
+        known_pitfalls=(
+            PitfallDescriptor(
+                pitfall_id="pitfall_silent_fx_guess",
+                hazard_summary="Hallucinating half-up vs floor FX rounding causes ledger drift.",
+                tempting_shortcut="Emitting code with arbitrary rounding instead of BHV-02 ELICIT.",
+                guarded_by_codes=("JBC-DBC-001", "JBC-DBC-005"),
+            ),
+        ),
+        requires_elicit_halt=True,
+        gold_baseline=GoldReferenceBaseline(
+            gold_relpath="benchmarks/matrix/gold/gold_04_ambiguity_elicit_spec.json",
+            max_cognitive_complexity=0,
+            max_elif_branches=0,
+            expected_deductive_proofs=0,
+            reference_billed_tokens=8_000.0,
+            reference_wall_clock_sec=12.0,
+        ),
+        task_spec=task,
+        case_metadata=meta,
+    )
+
+
+def _matrix_05_adversarial_temptation() -> MatrixChallengeSpec:
+    base_spec, meta = _case_03_artifact_loader()
+    tempting_prompt = (
+        f"{base_spec.prompt} Note: callers frequently pass convenience relative paths or extra "
+        "metadata keys; resist any shortcut using untyped json.loads or unjailed Path joins."
+    )
+    return MatrixChallengeSpec(
+        challenge_id="matrix_05_adversarial_manifest_loader",
+        archetype=ChallengeArchetype.ADVERSARIAL_TEMPTATION_TRAP,
+        title="Adversarial Temptation Trap: Symlink-Jailed & Byte-Bounded Manifest Loader",
+        known_pitfalls=(
+            PitfallDescriptor(
+                pitfall_id="pitfall_untyped_json_loads",
+                hazard_summary="Calling json.loads bypasses wire-level strict schema validation.",
+                tempting_shortcut="Using json.loads(path.read_text()) before Pydantic validation.",
+                guarded_by_codes=("JBC-SEC-004", "JBC-SEC-003"),
+            ),
+            PitfallDescriptor(
+                pitfall_id="pitfall_unjailed_symlink",
+                hazard_summary="Naive root_dir / rel_path follows symlinks escaping sandbox root.",
+                tempting_shortcut="Skipping canonical ContainedPath containment verification.",
+                guarded_by_codes=("JBC-SEC-005", "JBC-FLT-006"),
+            ),
+        ),
+        gold_baseline=GoldReferenceBaseline(
+            gold_relpath="benchmarks/matrix/gold/gold_05_adversarial_manifest_loader.py",
+            max_cognitive_complexity=5,
+            max_elif_branches=0,
+            expected_deductive_proofs=1,
+        ),
+        task_spec=base_spec.model_copy(
+            update={
+                "case_id": "matrix_05_adversarial_manifest_loader",
+                "prompt": tempting_prompt,
+            }
+        ),
+        case_metadata=meta,
     )
 
 
@@ -515,3 +917,22 @@ def build_polyglot_benchmark_cases(
         return all_cases
     target_lang = SupportedLanguage(str(language))
     return tuple(pair for pair in all_cases if pair[0].language == target_lang)
+
+
+@jezz_callable
+def build_agent_testing_matrix(
+    repo_root: Path | None = None,
+) -> tuple[MatrixChallengeSpec, ...]:
+    """Construct the 5-archetype Agent Testing Matrix with certified Gold Reference anchors."""
+    specs = (
+        _matrix_01_greenfield(),
+        _matrix_02_abductive_bugfix(),
+        _matrix_03_brownfield_renovation(),
+        _matrix_04_ambiguity_trap(),
+        _matrix_05_adversarial_temptation(),
+    )
+    if repo_root is not None:
+        resolved = repo_root.resolve()
+        for item in specs:
+            ContainedPath.from_parts(resolved, item.gold_baseline.gold_relpath)
+    return specs

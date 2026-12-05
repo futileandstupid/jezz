@@ -181,6 +181,9 @@ def _is_valid_sdd_patch_path(raw_path: str, language: SupportedLanguage) -> bool
 
 def _make_sdd_bundle_validator(
     language: SupportedLanguage,
+    *,
+    require_verify: bool = False,
+    verify_counter: list[int] | None = None,
 ) -> object:
     lang_label = LANGUAGE_DISPLAY_NAMES[language]
 
@@ -191,6 +194,11 @@ def _make_sdd_bundle_validator(
                     f"Implementation file '{patch.file_path}' is not a valid relative "
                     f"{lang_label} source/test path."
                 )
+        if require_verify and verify_counter is not None and verify_counter[0] == 0:
+            raise ModelRetry(
+                "Call `verify_workspace_draft` on your candidate `patches` at least once "
+                "before returning the final `SddImplementationBundle`."
+            )
         return bundle
 
     return _validate
@@ -319,6 +327,33 @@ def _run_sdd_draft_verification(
     return "\n".join(lines)[:4096]
 
 
+def _render_sdd_verify_guidance(*, has_verify: bool, require_verify: bool) -> str:
+    if not has_verify:
+        return ""
+    if require_verify:
+        return (
+            " MANDATORY: You MUST call `verify_workspace_draft` on your candidate `patches` at "
+            "least once to execute the ecosystem static typechecker/compiler and unit test suite "
+            "before returning `SddImplementationBundle`; any submission returned without invoking "
+            "`verify_workspace_draft` will be rejected."
+        )
+    return (
+        " Call `verify_workspace_draft` on your candidate `patches` to execute the ecosystem "
+        "static typechecker/compiler and unit test suite, fix any reported errors, and return "
+        "the final `SddImplementationBundle` once checks pass."
+    )
+
+
+def _format_seeded_workspace_block(task: BenchmarkTaskSpec) -> str:
+    if not task.seed_workspace_files:
+        return ""
+    blocks = [
+        f"### `{patch.file_path}`\n```\n{patch.source_code.rstrip()}\n```"
+        for patch in task.seed_workspace_files
+    ]
+    return "\n\nExisting Workspace Files (Seeded Baseline):\n" + "\n\n".join(blocks)
+
+
 @jezz_callable
 def build_sdd_implement_agent(
     model: GuardedModel,
@@ -326,16 +361,13 @@ def build_sdd_implement_agent(
     language: SupportedLanguage = SupportedLanguage.PYTHON,
     ws_dir: Path | None = None,
     gate_runner: Annotated[DynamicGatePort, InstanceGuard(DynamicGatePort)] | None = None,
+    require_verify: bool = False,
 ) -> GuardedSddAgent[SddImplementationBundle]:
     """Build Stage 4 SDD implementation agent with optional ecosystem verify tool."""
     lang_label = LANGUAGE_DISPLAY_NAMES[language]
     has_verify = ws_dir is not None and gate_runner is not None
-    verify_guidance = (
-        " Call `verify_workspace_draft` on your candidate `patches` to execute the ecosystem "
-        "static typechecker/compiler and unit test suite, fix any reported errors, and return "
-        "the final `SddImplementationBundle` once checks pass."
-        if has_verify
-        else ""
+    verify_guidance = _render_sdd_verify_guidance(
+        has_verify=has_verify, require_verify=require_verify
     )
     agent = Agent[None, SddImplementationBundle](
         model,
@@ -355,6 +387,7 @@ def build_sdd_implement_agent(
             ),
         ),
     )
+    verify_counter = [0]
     if ws_dir is not None and gate_runner is not None:
         resolved_ws = ws_dir.resolve()
         draft_written: set[str] = set()
@@ -362,11 +395,16 @@ def build_sdd_implement_agent(
         @agent.tool_plain
         def verify_workspace_draft(patches: list[FilePatchArtifact]) -> str:
             """Write candidate patches and run ecosystem compiler/typecheck and unit tests."""
+            verify_counter[0] += 1
             return _run_sdd_draft_verification(
                 resolved_ws, language, gate_runner, draft_written, patches
             )
 
-    validator_fn = _make_sdd_bundle_validator(language)
+    validator_fn = _make_sdd_bundle_validator(
+        language,
+        require_verify=(require_verify and has_verify),
+        verify_counter=verify_counter,
+    )
     if callable(validator_fn):
         agent.output_validator(validator_fn)
     return agent
@@ -412,10 +450,11 @@ async def execute_sdd_prose_pipeline(
     lang = task.language
     spec_model = architect_model if architect_model is not None else model
     _write_contained_file(resolved_ws, "specs/constitution.md", render_sdd_constitution(lang))
+    seeded_block = _format_seeded_workspace_block(task)
 
     s1, u1 = await _run_sdd_stage(
         build_sdd_specify_agent(spec_model, language=lang),
-        f"Feature Request:\n{task.prompt}",
+        f"Feature Request:\n{task.prompt}{seeded_block}",
         config,
     )
     _write_contained_file(resolved_ws, "specs/spec.md", s1.spec_markdown)
@@ -437,7 +476,7 @@ async def execute_sdd_prose_pipeline(
     impl_prompt = (
         f"# spec.md\n{s1.spec_markdown}\n\n"
         f"# design.md\n{s2.design_markdown}\n\n"
-        f"# tasks.md\n{s3.tasks_markdown}"
+        f"# tasks.md\n{s3.tasks_markdown}{seeded_block}"
     )
     active_gate = gate_runner if config.sdd_enable_verify_tool else None
     s4, u4 = await _run_sdd_stage(
@@ -446,6 +485,7 @@ async def execute_sdd_prose_pipeline(
             language=lang,
             ws_dir=resolved_ws if active_gate is not None else None,
             gate_runner=active_gate,
+            require_verify=config.sdd_require_verify_tool,
         ),
         impl_prompt,
         config,

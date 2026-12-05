@@ -1,0 +1,243 @@
+{
+  "schema_version": 1,
+  "sealed_mandates": [
+    {
+      "mandate_id": "MND-CANONICAL-SEAL-AND-SKILL",
+      "title": "Enforce PYTHONHASHSEED-invariant WorkPermit seals and SKILL bifurcation sync",
+      "artifact_digest": "e4dc6c2bb942aca6c513ea248a1df87aed30490db57307e82dd0f016b13ac7f6",
+      "invariants": [
+        "INV-3299 (tests.test_methodology.test_track23_tdd_bifurcation_and_plugin_skill_sync): ActiveWorkPermit seals remain identical across distinct PYTHONHASHSEED subprocesses and SKILL.md retains Track 23 graph names."
+      ],
+      "contract_symbols": [
+        "jezz.methodology.mandate.compute_work_permit_seal",
+        "jezz.plugin.initialize_jezz_workspace",
+        "jezz.plugin.initialize_jezz_workspace",
+        "tests.test_track32_pretool_permit_gate.test_redteam_pretool_64kb_truncation_tamper_and_vacuous_red"
+      ]
+    },
+    {
+      "mandate_id": "MND-TRACK35-PREFLIGHT-HARNESS",
+      "title": "Pre-flight Track 35 matrix harness symmetry, elicit-trap oracle, and suite rubric output",
+      "artifact_digest": "06e058a2989840cf37479709f0f0096cd71e1a8fc8ecc21e8cc7007f80191699",
+      "invariants": [
+        "INV-3510 (test_preflight_matrix_harness_seed_visibility_elicit_and_suite_rubric): Control SDD Stages 1 and 4 receive seeded workspace files whenever task.seed_workspace_files is non-empty so abductive bugfix and brownfield renovation runs are unconfounded.",
+        "INV-3511 (test_preflight_matrix_harness_seed_visibility_elicit_and_suite_rubric): matrix_04_ambiguity_fx_trap oracle rejects unauthorized src/fx_settle/*.py synthesis and certifies clean zero-code BHV-02 ELICIT halts across summary and rubric tables."
+      ],
+      "contract_symbols": [
+        "execute_sdd_prose_pipeline",
+        "refresh_local_workspace_roots",
+        "build_agent_testing_matrix",
+        "test_preflight_matrix_harness_seed_visibility_elicit_and_suite_rubric"
+      ]
+    },
+    {
+      "mandate_id": "MND-TRACK35-WAVE35A-DOSSIER",
+      "title": "Persist Wave 35A live 5-archetype matrix benchmark artifacts, learnings, and audit suite",
+      "artifact_digest": "b14cb48f7190dc8ecd545a206778d79171881801cfba220f9c1c396ac89df906",
+      "invariants": [
+        "INV-3520 (test_wave35a_live_matrix_claims_and_transcript_sha256_digests): All 20 Wave 35A ArmRunOutcomes match their persisted transcript.json SHA-256 digests with zero host-path leakage and reproduce 10/10 GOLD JEZZ_PCE vs 0/10 GOLD/SILVER SDD_PROSE grade cards."
+      ],
+      "contract_symbols": [
+        "is_governed_workspace_path",
+        "test_wave35a_live_matrix_claims_and_transcript_sha256_digests"
+      ]
+    },
+    {
+      "mandate_id": "MND-TRACK32-RUFF-DOT-GUARD",
+      "title": "Preserve whole-repo '.' denial on subcommand mutators while permitting explicit ungoverned paths",
+      "artifact_digest": "2561298f198a5f777ef8108769d79a9ad0e856e21b9e21830a31d70c64ac438e",
+      "invariants": [
+        "INV-3210 (test_redteam_pretool_64kb_truncation_tamper_and_vacuous_red): ruff format . and git reset --hard are rejected as unscoped while explicit ungoverned artifact targets are permitted."
+      ],
+      "contract_symbols": [
+        "evaluate_pretool_hook",
+        "test_redteam_pretool_64kb_truncation_tamper_and_vacuous_red"
+      ]
+    },
+    {
+      "mandate_id": "MND-R5-SEC001-ALLOWLIST",
+      "title": "Whole-Class Polyglot JBC-SEC-001 Fail-Closed Subprocess Allowlist and Container Scoping",
+      "artifact_digest": "5c2294b321b0c4582ea800fb34abc83a290ea1631e747539fc57a603c20dce7a",
+      "invariants": [
+        "INV-0501 (test_r5_01_unresolved_and_dynamic_argv_fails_closed_across_four_languages): Every non-test subprocess or exec call across Python, TypeScript, Go, and Rust fails closed under JBC-SEC-001 whenever argv or argv[0] cannot be statically resolved to a non-shell executable.",
+        "INV-0502 (test_r5_02_wrappers_privilege_switchers_and_unnamed_gtfobins_fail_closed): Wrapper, privilege-switcher, text-processor, and runtime invocations fail closed on unresolved pre-target flags, inline-eval modes, su/awk/sed/expect/osascript stems, and non-allowlisted parameterized binaries.",
+        "INV-0503 (test_r5_03_python_list_insert_and_per_callable_lexical_scoping): Python container binding resolution models list.insert at its exact constant index and scopes local bindings per callable so cross-function variable reuse never masks hazards or poisons safe siblings.",
+        "INV-0504 (test_r5_04_ffi_timeit_compile_and_dynamic_module_families_fail_closed): Dynamic execution, FFI, and code-compilation families (ctypes, cffi, timeit, compile, codeop, dynamic import_module attribute calls, TS vm/dynamic import, Go plugin/syscall, Rust libloading/libc) trigger JBC-SEC-001."
+      ],
+      "contract_symbols": [
+        "has_shell_exec_vector",
+        "collect_python_container_bindings",
+        "check_sec_001",
+        "scan_typescript_cst_hazards",
+        "scan_go_cst_hazards",
+        "scan_rust_cst_hazards"
+      ]
+    },
+    {
+      "mandate_id": "MND-R5-SMT-EXTERNAL-INV",
+      "title": "Close External Attribute and Reflective Mutation Gap on icontract Invariant Classes",
+      "artifact_digest": "55d4c93d5d700ae9fa8a8cac46ba3b8b9a9806315f5bf8ced0ca8002e5057114",
+      "invariants": [
+        "INV-0505 (test_r5_05_external_field_and_reflective_mutations_downgrade_invariant_proof): Any external attribute assignment, augmented assignment, deletion, setattr/delattr, object.__setattr__, __dict__, vars(), or subclass mutator targeting an @icontract.invariant class field downgrades the class obligation from PROVED_DEDUCTIVE to UNPROVED_OPAQUE while preserving PROVED_DEDUCTIVE on unmutated invariant classes."
+      ],
+      "contract_symbols": [
+        "collect_external_attr_mutations",
+        "extract_workspace_obligations",
+        "prove_workspace_contracts"
+      ]
+    },
+    {
+      "mandate_id": "MND-R5-PRETOOL-ALLOWLIST",
+      "title": "Enforce fail-closed PreToolUse allowlists, tamper guards, NUL safety, and honest seal framing",
+      "artifact_digest": "472605a0bde1382477a842bb9afcc2fee63ac6c469b481f51096df2e1dba013b",
+      "invariants": [
+        "INV-0506 (tests.test_fifth_review_remediation.test_r5_06_pretool_default_deny_readonly_allowlist): evaluate_pretool_hook enforces default-deny read-only allowlists over tools and quote-tokenized shell pipelines, denying unlisted mutating commands and tools without an ActiveWorkPermit.",
+        "INV-0507 (tests.test_fifth_review_remediation.test_r5_07_pretool_venv_tamper_nul_safety_and_isolated_startup): PreToolUse protects .venv and .git under TAMPER_GUARD, run_pretool_hook_stdio and run_stop_hook_stdio emit valid JSON decisions with exit 0 on embedded NUL bytes or malformed inputs, and isolated python -m jezz.hooks pre-tool startup imports zero jezz.codes or jezz.agents modules.",
+        "INV-0508 (tests.test_fifth_review_remediation.test_r5_08_production_red_first_lock_hmac_key_and_honest_framing): open_work_permit and ActiveWorkPermit reject require_red_first=False when impl_files contains production source modules, compute_work_permit_seal enforces HMAC-SHA256 when JEZZ_PERMIT_HMAC_KEY is set, and documentation states the cooperative guardrail boundary without claiming unkeyed hashes are cryptographic signatures."
+      ],
+      "contract_symbols": [
+        "jezz.hooks.evaluate_pretool_hook",
+        "jezz.hooks.run_pretool_hook_stdio",
+        "jezz.hooks.run_stop_hook_stdio",
+        "jezz.mcp_charter.open_work_permit",
+        "jezz.methodology.mandate.compute_work_permit_seal"
+      ]
+    },
+    {
+      "mandate_id": "MND-W35-SELF-HEALING",
+      "title": "Incorporate Wave 35A promoted Z3 kernel and topological scope learnings",
+      "artifact_digest": "298aa0bee0fc64f866c71b05ca8c3d9d7064032028e02ebbecc362672eadc485",
+      "invariants": [
+        "INV-3511 (tests.test_track35_testing_matrix_and_rubric.test_inv_3511_lrn_z3_kernel_preview_and_prompt_guidance): _tool_preview_rough_in rejects vacuous preconditions and falsified postconditions as RED_TAG, reports deductive Z3 proof counts on non-test previews, and specialist prompts instruct factoring pure decidable scalar int/bool contract kernels.",
+        "INV-3512 (tests.test_track35_testing_matrix_and_rubric.test_inv_3512_lrn_brownfield_scope_depends_on_waves): _case_06_escrow_machine and matrix_03_brownfield_escrow_fsm declare depends_on={'scope_contracts_and_transitions'} on scope_reconciler_and_tests producing two topological execution waves, and scoped Phase III/IV validation honors cross-scope local imports."
+      ],
+      "contract_symbols": [
+        "jezz.agents.overlay_staging.preview_unit_smt_contracts",
+        "jezz.agents.specialist_board.JBC_STATUTORY_BRIEF",
+        "jezz.evals.tasks.build_agent_testing_matrix"
+      ]
+    },
+    {
+      "mandate_id": "MND-R5-RT-CODES-AND-SMT",
+      "title": "Close Round-5 red-team JBC-SEC-001 polyglot container/scope/wrapper and Z3 invariant bypasses",
+      "artifact_digest": "6932a8a7747ec7ed36ff49e2f04616ac3b24d28fd8a9e9471601bcb1e50fd624",
+      "invariants": [
+        "INV-0509 (tests.test_fifth_review_redteam.test_rt_01_python_sec001_rebind_aliasing_scope_and_helpers): Python JBC-SEC-001 invalidates multi-bound, chained-assign, unpacked, subscript-mutated, aliased, and lambda-shadowed containers/strings, scopes sym_aliases lexically without sibling-function poisoning, chains nested closures, and resolves helper defaults/kwargs in callee scope.",
+        "INV-0510 (tests.test_fifth_review_redteam.test_rt_02_polyglot_sec001_wrappers_and_ts_go_rust_containers): Polyglot JBC-SEC-001 kernel and TS/Go/Rust scanners block npx/bunx/pipx language runtimes, multi-S and bundled -iS env flags, sudo/doas shell flags, taskset --cpu-list=, node --test dynamic flags and attached -e/-p/-r, git clone -u, and cross-scope parameter/rebind/index-write/Cmd.Path/<Command>::new/&mut split-chain bypasses.",
+        "INV-0511 (tests.test_fifth_review_redteam.test_rt_03_smt_invariant_walrus_unbound_reexport_and_reflection): Z3 @icontract.invariant proofs fail closed (UNPROVED_OPAQUE) on walrus mutations in leading __init__ guards, unbound class-method escapes, cross-module ImportFrom subclass re-exports, unresolved-base mutators, bound 2-arg __setattr__, getattr('__dict__'), builtins.setattr attribute escapes, and parameter-shadowed setattr keys."
+      ],
+      "contract_symbols": [
+        "jezz.codes.rules_sec_obs.check_sec_001",
+        "jezz.codes.dep_graph.has_shell_exec_vector",
+        "jezz.codes.cohesion.collect_external_attr_mutations",
+        "jezz.codes.smt.prove_workspace_contracts"
+      ]
+    },
+    {
+      "mandate_id": "MND-R5-RT-PRETOOL-HARDEN",
+      "title": "Close Round-5 red-team PreToolUse lexer, truncation, flag, patch-header, and phase-lock bypasses",
+      "artifact_digest": "a8c2706306e6c663c86e4d703ead58a017c71089d49539b83f552282583d2990",
+      "invariants": [
+        "INV-0512 (tests.test_fifth_review_redteam.test_rt_04_pretool_shell_lexer_truncation_and_flag_hardening): classify_shell_command and evaluate_pretool_hook fail closed on adjacent shlex punctuation (true;>file), zsh clobber redirects (>!, >>!, &>! ), ANSI-C $'...' and $VAR/${VAR} expansions, >64 pipeline segments, args_truncated payloads, cp -t / mv source unlink, xxd / rg --pre, mutating ruff/pytest/go/cargo/tsc/vitest/git flags, and dangerous env vars (PATH, PYTEST_ADDOPTS, RUSTC_WRAPPER, GIT_DIR, GIT_INDEX_FILE, GIT_WORK_TREE).",
+        "INV-0513 (tests.test_fifth_review_redteam.test_rt_05_patch_headers_exempt_depth_and_test_relpath_lock): evaluate_pretool_hook, is_governed_workspace_path, and partition_permit_paths fail closed on C-quoted, rename-only, binary, headerless, and >1MB apply_patch payloads and >64-item multi_edit lists, govern src/**/target/** paths without depth-unbounded exemption, classify src/**/test_*.py into impl_files (locked during INSTRUMENT_RED), and pass -- separator in _default_ecosystem_test_cmd."
+      ],
+      "contract_symbols": [
+        "jezz.plugin.classify_shell_command",
+        "jezz.hooks.evaluate_pretool_hook",
+        "jezz.hooks.is_governed_workspace_path",
+        "jezz.methodology.mandate.partition_permit_paths"
+      ]
+    },
+    {
+      "mandate_id": "MND-R5-MYPY-AND-WAVE-EXEMPT",
+      "title": "Fix mypy --strict AnnAssign typing in smt/__init__.py and benchmarks/results/wave_*_artifacts exemption",
+      "artifact_digest": "5f4fd98d65d1df45c1f6a7098ff1b63d9a8c1459063d642e1a55cedcec85bffd",
+      "invariants": [
+        "INV-0514 (tests.test_fifth_review_redteam.test_rt_05_patch_headers_exempt_depth_and_test_relpath_lock): is_governed_workspace_path exempts benchmarks/results/wave_35a_artifacts/** while governing src/jezz/wave_35a_artifacts/** and src/jezz/target/**, and _extract_stmt_cls_alias_specs satisfies mypy --strict."
+      ],
+      "contract_symbols": [
+        "jezz.hooks.is_governed_workspace_path",
+        "jezz.codes.smt.prove_workspace_contracts"
+      ]
+    },
+    {
+      "mandate_id": "MND-R5-INSPECT-PERF",
+      "title": "Eliminate O(N) Pydantic sequence-copy overhead in AST rough-in hot loops",
+      "artifact_digest": "8d96ec504e21426ecb1d6ec45908a1cecc667361f45f21aa2f339ea834b1bbbf",
+      "invariants": [
+        "INV-0515 (tests.test_fifth_review_redteam.test_rt_06_tracemalloc_codes_inspection_within_watchdog_budget): Inspecting all src/jezz/codes/*.py modules under tracemalloc completes in under 5,000 ms with zero JBC violations, and full-repo self-audit completes within the 60,000 ms JBC-VRF-006 watchdog."
+      ],
+      "contract_symbols": [
+        "jezz.codes.complexity.collect_python_container_bindings",
+        "jezz.codes.ast_utils.parse_source_unit",
+        "jezz.codes.dep_graph.collect_sql_vars",
+        "jezz.codes.rules_sec_obs.check_sec_001"
+      ]
+    },
+    {
+      "mandate_id": "MND-R5-VITEST-BIN-DIR",
+      "title": "Preserve node_modules/.bin directory when resolving symlinked vitest/tsc shims",
+      "artifact_digest": "c568e8186fed115bfdcd4a30a22e7ae7993bb91efd80544c5ac4b9a12f766e94",
+      "invariants": [
+        "INV-0516 (tests.test_fifth_review_redteam.test_rt_07_ts_gate_runner_resolves_symlinked_node_modules_bin_vitest): TypeScriptSubprocessGateRunner resolves symlinked node_modules/.bin/vitest -> ../vitest/vitest.mjs shims via node_modules/.bin rather than the symlink target parent directory."
+      ],
+      "contract_symbols": [
+        "jezz.agents.polyglot_gates.TypeScriptSubprocessGateRunner"
+      ]
+    },
+    {
+      "mandate_id": "MND-R5-CI-DOGFOOD-PERF",
+      "title": "Guard SourceUnit and ExtractedCallableFlow return boundaries against recursive dataclass copying",
+      "artifact_digest": "d8c2b98921bb8aa0e8fac5c3f83f315eaf1db97db21947fcd974a0654fe91704",
+      "invariants": [
+        "INV-0517 (tests.test_fifth_review_redteam.test_rt_06_tracemalloc_codes_inspection_within_watchdog_budget): Inspecting src/jezz/codes under tracemalloc completes in under 10,000 ms with zero JBC violations once SourceUnit and ExtractedCallableFlow return boundaries use O(1) InstanceGuard checks."
+      ],
+      "contract_symbols": [
+        "jezz.codes.inspector.load_workspace_units",
+        "jezz.codes.call_flow_py.extract_python_unit_flows",
+        "jezz.codes.call_flow_extract.extract_polyglot_unit_flows",
+        "jezz.codes.adapters.detect_unit_triggers",
+        "jezz.codes.rules_cog.check_cog_003"
+      ]
+    },
+    {
+      "mandate_id": "MND-R5-CI-HEADROOM",
+      "title": "Eliminate redundant AST rebind scans and call-flow model construction overhead for 2x CI watchdog margin",
+      "artifact_digest": "1adc21bbc05019b7969613d64b8527cdf0ed4fdd739a9049dde67d9eee893835",
+      "invariants": [
+        "INV-0518 (tests.test_fifth_review_redteam.test_rt_06_tracemalloc_codes_inspection_within_watchdog_budget): Inspecting src/jezz/codes under tracemalloc completes in under 12,500 ms with zero JBC violations."
+      ],
+      "contract_symbols": [
+        "jezz.codes.complexity.merge_scoped_container_bindings",
+        "jezz.codes.complexity.collect_python_call_assigns",
+        "jezz.codes.call_flow.refine_discrepancies_with_call_flow",
+        "jezz.codes.rules_vrf.check_vrf_003_batch"
+      ]
+    },
+    {
+      "mandate_id": "MND-R5-GH-SQUASH-MERGE",
+      "title": "Allow non-admin gh pr squash merge in PreToolUse gate and codify PR CI monitoring + squash-merge workflow",
+      "artifact_digest": "afc94fff776c3ffa8b40d610a2e61b7a1a4ab71cd15729c1ec966e1963dbc053",
+      "invariants": [
+        "INV-0519 (tests.test_fifth_review_redteam.test_rt_08_pretool_gate_allows_gh_pr_squash_merge_and_blocks_unsafe_flags): classify_shell_command permits 'gh pr merge <pr> --squash [--auto]' without mutating workspace files while blocking '--admin', '-d'/'--delete-branch', and non-squash merge flags."
+      ],
+      "contract_symbols": [
+        "jezz.plugin.classify_shell_command"
+      ]
+    },
+    {
+      "mandate_id": "MND-R5-CI-COV-BUDGET",
+      "title": "Short-circuit divisionless check_dbc_001 ast.unparse scans, remove UnionType loop allocs in rules_flt, and calibrate CI cov+tracemalloc ceiling",
+      "artifact_digest": "23c0cbc136f94bd094800c86daf2777a8e86ff93bd43f5b8c7b38df35da111b3",
+      "invariants": [
+        "INV-0520 (tests.test_fifth_review_redteam.test_rt_06_tracemalloc_codes_inspection_within_watchdog_budget): check_dbc_001 invokes ast.unparse zero times on callables without division/modulo operators, and src/jezz/codes tracemalloc rough-in completes under 20,000 ms even under simultaneous pytest-cov line tracing on 2-vCPU CI runners."
+      ],
+      "contract_symbols": [
+        "jezz.codes.rules_dbc.check_dbc_001",
+        "jezz.codes.rules_flt.check_flt_003"
+      ]
+    }
+  ],
+  "architectural_notes": [],
+  "falsified_paths": []
+}

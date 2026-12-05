@@ -4,8 +4,10 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import os
 import tempfile
 from collections.abc import AsyncIterator, Sequence
+from pathlib import Path
 from typing import Annotated, Final, Protocol, runtime_checkable
 
 import icontract
@@ -183,14 +185,12 @@ def _decode_agy_stdout(raw_stdout: str, raw_stderr: str, model_slug: str) -> Agy
     )
 
 
-def _build_agy_command(
-    binary_name: str,
+def _build_agy_flags(
     agy_model: str,
     prompt: str,
     conversation_id: str | None,
 ) -> tuple[str, ...]:
     base = [
-        binary_name,
         "--model",
         agy_model,
         "--disable-slash-commands",
@@ -214,11 +214,16 @@ class SubprocessAntigravityRunner:
     """Async subprocess adapter invoking ``agy --print --output-format json`` in an empty dir."""
 
     @jezz_callable
-    def __init__(self, *, binary_name: IdentifierStr = "agy") -> None:
-        if _has_unsafe_model_chars(binary_name):
-            msg = f"Invalid Antigravity CLI binary name '{binary_name}'."
+    def __init__(
+        self,
+        *,
+        binary_name: IdentifierStr = "agy",
+        search_dir: Path | None = None,
+    ) -> None:
+        if binary_name != "agy" or _has_unsafe_model_chars(binary_name):
+            msg = f"Invalid Antigravity CLI binary name '{binary_name}'; expected 'agy'."
             raise ValueError(msg)
-        self._binary_name = binary_name
+        self._search_dir = search_dir
 
     @jezz_callable
     async def run_turn(
@@ -230,20 +235,27 @@ class SubprocessAntigravityRunner:
         timeout_sec: Annotated[float, Field(gt=0.0, le=900.0, allow_inf_nan=False)] = 240.0,
     ) -> AgyTurnResult:
         """Run one isolated ``agy`` turn with async watchdog protection."""
-        cmd = _build_agy_command(self._binary_name, agy_model, prompt, conversation_id)
+        flags = _build_agy_flags(agy_model, prompt, conversation_id)
+        child_env = (
+            {**os.environ, "PATH": f"{self._search_dir.resolve()}{os.pathsep}{os.defpath}"}
+            if self._search_dir is not None
+            else None
+        )
         proc: asyncio.subprocess.Process | None = None
         with tempfile.TemporaryDirectory() as isolated_cwd:
             try:
                 async with asyncio.timeout(timeout_sec):
                     proc = await asyncio.create_subprocess_exec(
-                        *cmd,
+                        "agy",
+                        *flags,
                         cwd=isolated_cwd,
+                        env=child_env,
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,
                     )
                     out_bytes, err_bytes = await proc.communicate()
             except FileNotFoundError as exc:
-                msg = f"Antigravity CLI executable '{self._binary_name}' was not found on PATH."
+                msg = "Antigravity CLI executable 'agy' was not found on PATH."
                 raise UserError(msg) from exc
             except TimeoutError as exc:
                 await _terminate_timed_out_proc(proc)

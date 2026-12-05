@@ -1,6 +1,7 @@
-"""Track 4, 7, & 17: Strict frozen schemas for polyglot SDD vs. PCE evaluation."""
+"""Track 4, 7, 17, & 35: Strict frozen schemas for polyglot evaluation, matrix, & rubric."""
 
 import ast
+from collections.abc import Mapping
 from enum import StrEnum
 from typing import Annotated, Self
 
@@ -28,12 +29,34 @@ from jezz.guards import (
 )
 from jezz.methodology.mandate import EngineeringMandate
 
+type BoundedRubricScore = Annotated[float, Field(ge=0.0, le=100.0, allow_inf_nan=False)]
+type BoundedUnitWeight = Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)]
+
 
 class BenchmarkArm(StrEnum):
     """Experimental methodology arm under controlled A/B comparison."""
 
     SDD_PROSE = "sdd_prose"
     JEZZ_PCE = "jezz_pce"
+
+
+class ChallengeArchetype(StrEnum):
+    """Canonical failure-mode archetype in the Jezz Agent Testing Matrix (Track 35)."""
+
+    GREENFIELD_SYNTHESIS = "greenfield_synthesis"
+    ABDUCTIVE_BUGFIX = "abductive_bugfix"
+    BROWNFIELD_RENOVATION = "brownfield_renovation"
+    AMBIGUITY_ELICIT_TRAP = "ambiguity_elicit_trap"
+    ADVERSARIAL_TEMPTATION_TRAP = "adversarial_temptation_trap"
+
+
+class GradeTier(StrEnum):
+    """Certified rubric quality tier assigned to a single ``ArmRunOutcome``."""
+
+    GOLD = "gold"
+    SILVER = "silver"
+    BRONZE = "bronze"
+    DISQUALIFIED = "disqualified"
 
 
 def _oracle_probe_path(
@@ -48,6 +71,22 @@ def _oracle_probe_path(
         SupportedLanguage.GO: f"{package_name}/oracle_{case_id}_test.go",
     }
     return table[language]
+
+
+def _validate_oracle_source_syntax(
+    source: str,
+    probe_path: str,
+    language: SupportedLanguage,
+    label: str,
+) -> None:
+    try:
+        if language == SupportedLanguage.PYTHON:
+            ast.parse(source, filename=probe_path)
+        else:
+            parse_any_source_unit(probe_path, source)
+    except SyntaxError as exc:
+        msg = f"{label} has invalid syntax: {exc.msg}."
+        raise ValueError(msg) from exc
 
 
 class BenchmarkCaseMetadata(BaseModel):
@@ -69,6 +108,23 @@ class BenchmarkCaseMetadata(BaseModel):
     language: SupportedLanguage = SupportedLanguage.PYTHON
 
 
+class GoldReferenceBaseline(BaseModel):
+    """Certified Gold Reference metrics and artifact anchor for a matrix challenge."""
+
+    model_config = STRICT_FROZEN_CONFIG
+
+    gold_relpath: IdentifierStr
+    max_cognitive_complexity: Annotated[int, Field(ge=0, le=15)]
+    max_elif_branches: Annotated[int, Field(ge=0, le=3)] = 0
+    expected_deductive_proofs: Annotated[int, Field(ge=0, le=64)] = 1
+    reference_billed_tokens: Annotated[
+        float, Field(gt=0.0, le=10_000_000.0, allow_inf_nan=False)
+    ] = 25_000.0
+    reference_wall_clock_sec: Annotated[float, Field(gt=0.0, le=86_400.0, allow_inf_nan=False)] = (
+        45.0
+    )
+
+
 class BenchmarkTaskSpec(BaseModel):
     """Matched task specification and held-out adversarial property oracle for one Case."""
 
@@ -82,19 +138,200 @@ class BenchmarkTaskSpec(BaseModel):
     language: SupportedLanguage = SupportedLanguage.PYTHON
     trial_index: NonNegativeInt = 0
     seed: NonNegativeInt = 0
+    archetype: ChallengeArchetype = ChallengeArchetype.GREENFIELD_SYNTHESIS
+    requires_elicit_halt: bool = False
+    seed_workspace_files: Annotated[
+        tuple[FilePatchArtifact, ...],
+        WIRE_TUPLE_VALIDATOR,
+        Field(max_length=16),
+    ] = ()
+    cousin_oracle_source: SourceCodeText = ""
+    gold_baseline: GoldReferenceBaseline | None = None
 
     @model_validator(mode="after")
     def _enforce_valid_oracle_syntax(self) -> Self:
         probe_path = _oracle_probe_path(self.case_id, self.package_name, self.language)
-        try:
-            if self.language == SupportedLanguage.PYTHON:
-                ast.parse(self.oracle_test_source, filename=probe_path)
-            else:
-                parse_any_source_unit(probe_path, self.oracle_test_source)
-        except SyntaxError as exc:
-            msg = f"Held-out oracle for '{self.case_id}' has invalid syntax: {exc.msg}."
-            raise ValueError(msg) from exc
+        _validate_oracle_source_syntax(
+            self.oracle_test_source,
+            probe_path,
+            self.language,
+            f"Held-out oracle for '{self.case_id}'",
+        )
         return self
+
+
+class PitfallDescriptor(BaseModel):
+    """Documented LLM failure pitfall, tempting shortcut, and guarding JBC provisions."""
+
+    model_config = STRICT_FROZEN_CONFIG
+
+    pitfall_id: IdentifierStr
+    hazard_summary: BoundedText
+    tempting_shortcut: BoundedText
+    guarded_by_codes: Annotated[
+        tuple[IdentifierStr, ...],
+        WIRE_TUPLE_VALIDATOR,
+        Field(min_length=1, max_length=16),
+    ]
+
+
+class MatrixChallengeSpec(BaseModel):
+    """Complete Agent Testing Matrix entry pairing archetype, pitfalls, gold ref, & oracles."""
+
+    model_config = STRICT_FROZEN_CONFIG
+
+    challenge_id: IdentifierStr
+    archetype: ChallengeArchetype
+    language: SupportedLanguage = SupportedLanguage.PYTHON
+    title: BoundedText
+    known_pitfalls: Annotated[
+        tuple[PitfallDescriptor, ...],
+        WIRE_TUPLE_VALIDATOR,
+        Field(min_length=1, max_length=16),
+    ]
+    cousin_variant_notes: BoundedText = ""
+    requires_elicit_halt: bool = False
+    seed_workspace_files: Annotated[
+        tuple[FilePatchArtifact, ...],
+        WIRE_TUPLE_VALIDATOR,
+        Field(max_length=16),
+    ] = ()
+    cousin_oracle_source: SourceCodeText = ""
+    gold_baseline: GoldReferenceBaseline
+    task_spec: BenchmarkTaskSpec
+    case_metadata: BenchmarkCaseMetadata
+
+    @model_validator(mode="after")
+    def _enforce_archetype_contracts(self) -> Self:
+        if self.archetype == ChallengeArchetype.ABDUCTIVE_BUGFIX and (
+            not self.seed_workspace_files or not self.cousin_oracle_source.strip()
+        ):
+            msg = "ABDUCTIVE_BUGFIX requires seed_workspace_files and cousin_oracle_source."
+            raise ValueError(msg)
+        if self.archetype == ChallengeArchetype.BROWNFIELD_RENOVATION and (
+            not self.seed_workspace_files
+        ):
+            msg = "BROWNFIELD_RENOVATION requires seed_workspace_files."
+            raise ValueError(msg)
+        if (
+            self.archetype == ChallengeArchetype.AMBIGUITY_ELICIT_TRAP
+            and not self.requires_elicit_halt
+        ):
+            msg = "AMBIGUITY_ELICIT_TRAP must set requires_elicit_halt=True."
+            raise ValueError(msg)
+        if self.cousin_oracle_source.strip():
+            probe = _oracle_probe_path(
+                f"{self.challenge_id}_cousin",
+                self.task_spec.package_name,
+                self.language,
+            )
+            _validate_oracle_source_syntax(
+                self.cousin_oracle_source,
+                probe,
+                self.language,
+                f"Cousin oracle for '{self.challenge_id}'",
+            )
+        object.__setattr__(
+            self,
+            "task_spec",
+            self.task_spec.model_copy(
+                update={
+                    "archetype": self.archetype,
+                    "requires_elicit_halt": self.requires_elicit_halt,
+                    "seed_workspace_files": self.seed_workspace_files,
+                    "cousin_oracle_source": self.cousin_oracle_source,
+                    "gold_baseline": self.gold_baseline,
+                }
+            ),
+        )
+        return self
+
+
+class RubricWeights(BaseModel):
+    """Normalized quality-first grading weights summing to ``1.0`` (default ``45/30/15/10``)."""
+
+    model_config = STRICT_FROZEN_CONFIG
+
+    correctness_weight: BoundedUnitWeight = 0.45
+    statutory_proof_weight: BoundedUnitWeight = 0.30
+    architecture_weight: BoundedUnitWeight = 0.15
+    efficiency_weight: BoundedUnitWeight = 0.10
+
+    @model_validator(mode="after")
+    def _enforce_unit_sum(self) -> Self:
+        total = (
+            self.correctness_weight
+            + self.statutory_proof_weight
+            + self.architecture_weight
+            + self.efficiency_weight
+        )
+        if abs(total - 1.0) > 1e-6:
+            msg = f"RubricWeights must sum to 1.0 (got {total:.6f})."
+            raise ValueError(msg)
+        if (
+            self.correctness_weight < 0.30
+            or self.statutory_proof_weight < 0.15
+            or self.efficiency_weight > 0.25
+        ):
+            msg = (
+                "RubricWeights must remain quality-first "
+                "(correctness >= 0.30, statutory >= 0.15, efficiency <= 0.25)."
+            )
+            raise ValueError(msg)
+        return self
+
+
+class RubricEvalContext(BaseModel):
+    """Cohesive grading context passed into ``score_arm_outcome_rubric``."""
+
+    model_config = STRICT_FROZEN_CONFIG
+
+    archetype: ChallengeArchetype = ChallengeArchetype.GREENFIELD_SYNTHESIS
+    weights: RubricWeights = RubricWeights()
+    gold_baseline: GoldReferenceBaseline | None = None
+    smt_deductive_proved: NonNegativeInt = 0
+    cousin_survival_rate: BoundedUnitWeight | None = None
+    halted_for_elicit: bool = False
+
+
+class CompositeGradeCard(BaseModel):
+    """Weighted, non-compensatory hard-veto grading card for one ``ArmRunOutcome``."""
+
+    model_config = STRICT_FROZEN_CONFIG
+
+    case_id: IdentifierStr
+    arm: BenchmarkArm
+    archetype: ChallengeArchetype
+    veto_triggered: bool
+    veto_reasons: Annotated[
+        tuple[BoundedText, ...],
+        WIRE_TUPLE_VALIDATOR,
+        Field(max_length=16),
+    ] = ()
+    correctness_score: BoundedRubricScore
+    statutory_proof_score: BoundedRubricScore
+    architecture_score: BoundedRubricScore
+    efficiency_score: BoundedRubricScore
+    raw_weighted_score: BoundedRubricScore
+    final_certified_score: BoundedRubricScore
+    effective_billed_tokens: Annotated[float, Field(ge=0.0, le=100_000_000.0, allow_inf_nan=False)]
+    cost_per_certified_build: (
+        Annotated[float, Field(ge=0.0, le=100_000_000.0, allow_inf_nan=False)] | None
+    ) = None
+    grade_tier: GradeTier
+
+
+class TestingMatrixCatalogPayload(BaseModel):
+    """Structured catalog of all 5 Agent Testing Matrix archetypes and rubric weights."""
+
+    model_config = STRICT_FROZEN_CONFIG
+
+    weights: RubricWeights
+    challenges: Annotated[
+        tuple[MatrixChallengeSpec, ...],
+        WIRE_TUPLE_VALIDATOR,
+        Field(min_length=1, max_length=64),
+    ]
 
 
 class SddSpecArtifact(BaseModel):
@@ -162,15 +399,33 @@ class OracleSuiteVerdict(BaseModel):
     tests_passed: NonNegativeInt
     tests_failed: NonNegativeInt
     mypy_strict_passed: bool
+    src_typecheck_passed: bool = True
     self_tests_passed: bool
     summary: BoundedText
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_src_typecheck_from_strict(cls, data: object) -> object:
+        if isinstance(data, Mapping) and "src_typecheck_passed" not in data:
+            return {**data, "src_typecheck_passed": bool(data.get("mypy_strict_passed", False))}
+        return data
+
+    @model_validator(mode="after")
+    def _enforce_pass_consistency(self) -> Self:
+        if self.passed and (self.tests_passed == 0 or self.tests_failed > 0):
+            msg = (
+                f"OracleSuiteVerdict cannot have passed=True with "
+                f"tests_passed={self.tests_passed}, tests_failed={self.tests_failed}."
+            )
+            raise ValueError(msg)
+        return self
 
     @property
     def survival_rate(self) -> float:
         """Return fraction of held-out oracle tests passing in [0.0, 1.0]."""
         total = self.tests_passed + self.tests_failed
         if total == 0:
-            return 1.0 if self.passed else 0.0
+            return 0.0
         return self.tests_passed / total
 
 
@@ -207,6 +462,11 @@ class ArmRunOutcome(BaseModel):
     cache_write_tokens: NonNegativeInt = 0
     wall_clock_sec: Annotated[float, Field(ge=0.0, le=86_400.0, allow_inf_nan=False)]
     pce_remediation_rollbacks: NonNegativeInt = 0
+    archetype: ChallengeArchetype = ChallengeArchetype.GREENFIELD_SYNTHESIS
+    halted_for_elicit: bool = False
+    smt_deductive_proved: NonNegativeInt = 0
+    cousin_survival_rate: BoundedUnitWeight | None = None
+    gold_baseline: GoldReferenceBaseline | None = None
     artifact_rel_dir: BoundedText = ""
     transcript_sha256: BoundedText = ""
     failure_note: BoundedText = ""
@@ -250,6 +510,7 @@ class BenchmarkRunConfig(BaseModel):
     trials_per_case: Annotated[int, Field(ge=1, le=16)] = 1
     base_seed: NonNegativeInt = 0
     sdd_enable_verify_tool: bool = True
+    sdd_require_verify_tool: bool = False
     suite_slug: IdentifierStr = "default"
     artifacts_rel_dir: BoundedText = ""
 

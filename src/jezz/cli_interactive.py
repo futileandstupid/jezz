@@ -1,21 +1,55 @@
-"""Interactive CLI callbacks, live PCE progress emitters, and init/hook/charter subcommands."""
+"""Interactive CLI callbacks, live PCE progress emitters, and governance subcommand handlers."""
 
 import argparse
 import io
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Annotated, Final
 
-from pydantic import Field
+from pydantic import BaseModel, Field
 
-from jezz.agents.nodes import ElicitationCallback, PceInteractionHooks, ProgressCallback
+from jezz.agents import (
+    ElicitationCallback,
+    PceInteractionHooks,
+    ProgressCallback,
+)
 from jezz.behaviors.taxonomy import BEHAVIOR_BASIS, BehaviorKind
+from jezz.codes.adapters import verify_custom_code_fixtures
 from jezz.codes.complexity import PermitProfile
-from jezz.codes.discovery import discover_workspace_units, read_contained_json
+from jezz.codes.discovery import (
+    compile_prompt_to_custom_code,
+    discover_workspace_units,
+    load_workspace_custom_registry,
+    onboard_conventions_from_file,
+    onboard_conventions_from_text,
+    parse_custom_code_toml,
+    read_contained_json,
+    save_custom_code_toml,
+)
 from jezz.codes.inspector import BuildingInspector
-from jezz.guards import ContainedPath, InstanceGuard, LoopBudget, jezz_callable
-from jezz.hooks import StopHookConfig, run_stop_hook_stdio
+from jezz.codes.taxonomy import CodeSeverity, CustomBuildingCodeSpec
+from jezz.guards import (
+    ContainedPath,
+    InstanceGuard,
+    LoopBudget,
+    jezz_callable,
+    read_bounded_text,
+)
+from jezz.hooks import (
+    PreToolEnforcementMode,
+    PreToolHookConfig,
+    StopHookConfig,
+    run_pretool_hook_stdio,
+    run_stop_hook_stdio,
+)
+from jezz.mcp_charter import (
+    get_work_permit_status,
+    open_work_permit,
+    seal_active_work_permit,
+    verify_permit_red_baseline,
+)
 from jezz.methodology.charter import (
     AUTHORIZED_URI_SCHEMES,
     AxisResolution,
@@ -67,6 +101,27 @@ def _stream_is_tty(stream: io.TextIOBase) -> bool:
         return bool(stream.isatty())
     except OSError, ValueError:
         return False
+
+
+def _resolve_cli_repo_dir(raw_repo: Path | None) -> Path:
+    target = raw_repo if isinstance(raw_repo, Path) else Path.cwd()
+    resolved = target.resolve()
+    if not resolved.is_dir():
+        msg = f"Workspace directory does not exist: '{target}'."
+        raise FileNotFoundError(msg)
+    return resolved
+
+
+def _emit_model_output(
+    streams: CliIoStreams,
+    model: BaseModel,
+    output_format: str,
+    markdown_fn: Callable[[], str] | None = None,
+) -> None:
+    if output_format == "json" or markdown_fn is None:
+        _write_stream_line(streams.stdout, model.model_dump_json(indent=2))
+        return
+    _write_stream_line(streams.stdout, markdown_fn())
 
 
 @jezz_callable
@@ -303,7 +358,7 @@ def register_init_parser(p_init: GuardedArgParser) -> None:
 
 @jezz_callable
 def register_hook_parser(p_hook: GuardedArgParser) -> None:
-    """Configure CLI flags on the ``jezz hook`` subparser."""
+    """Configure CLI flags on the ``jezz hook`` subparser (``stop`` & ``pre-tool``)."""
     hook_sub = p_hook.add_subparsers(dest="hook_event", required=True)
     p_stop = hook_sub.add_parser(
         "stop",
@@ -332,6 +387,32 @@ def register_hook_parser(p_hook: GuardedArgParser) -> None:
     )
     p_stop.add_argument("--permit", type=Path, default=None, help="Optional CodePermit JSON file.")
     p_stop.add_argument("--as-of", dest="as_of", default=None, help="ISO-8601 date (YYYY-MM-DD).")
+
+    p_pre = hook_sub.add_parser(
+        "pre-tool",
+        help="Enforce ActiveWorkPermit & RED->GREEN phase locks on PreToolUse mutations.",
+    )
+    p_pre.add_argument(
+        "--root",
+        dest="workspace_root",
+        type=Path,
+        default=None,
+        help="Explicit workspace root overriding hook stdin workspacePaths.",
+    )
+    p_pre.add_argument(
+        "--mode",
+        dest="enforcement_mode",
+        choices=tuple(m.value for m in PreToolEnforcementMode),
+        default=PreToolEnforcementMode.DENY.value,
+        help="Permission decision on unpermitted/out-of-phase mutations (default: deny).",
+    )
+    p_pre.add_argument(
+        "--require-marker",
+        dest="require_marker",
+        action="store_true",
+        default=False,
+        help="Only enforce on workspaces with a local jezz plugin or [tool.jezz] config.",
+    )
 
 
 def _add_charter_intake_flags(p_chr: argparse.ArgumentParser) -> None:
@@ -459,12 +540,7 @@ def handle_init_command(
         bootstrap_pyproject=not bool(ns.no_pyproject),
     )
     report = initialize_jezz_workspace(spec)
-    rendered = (
-        report.model_dump_json(indent=2)
-        if str(ns.output_format) == "json"
-        else report.to_markdown()
-    )
-    _write_stream_line(streams.stdout, rendered)
+    _emit_model_output(streams, report, str(ns.output_format), report.to_markdown)
     return 0
 
 
@@ -473,7 +549,15 @@ def handle_hook_command(
     ns: Annotated[argparse.Namespace, InstanceGuard(argparse.Namespace)],
     streams: Annotated[CliIoStreams, InstanceGuard(CliIoStreams)],
 ) -> CliExitCode:
-    """Execute ``jezz hook stop`` reading stdin JSON and emitting stdout decision JSON."""
+    """Execute ``jezz hook {stop,pre-tool}`` over stdin/stdout JSON."""
+    if str(ns.hook_event) == "pre-tool":
+        pre_cfg = PreToolHookConfig(
+            workspace_override=ns.workspace_root,
+            mode=PreToolEnforcementMode(str(ns.enforcement_mode)),
+            require_jezz_marker=bool(ns.require_marker),
+        )
+        run_pretool_hook_stdio(streams.stdin, streams.stdout, config=pre_cfg)
+        return 0
     cfg = StopHookConfig(
         workspace_override=ns.workspace_root,
         max_continuations=int(ns.max_continuations),
@@ -595,11 +679,7 @@ def handle_charter_command(
     streams: Annotated[CliIoStreams, InstanceGuard(CliIoStreams)],
 ) -> CliExitCode:
     """Execute ``jezz charter`` Phase 0/I reality probe, 3-axis intake, and charter sealing."""
-    raw_repo = ns.repo_path if isinstance(ns.repo_path, Path) else Path.cwd()
-    resolved_repo = raw_repo.resolve()
-    if not resolved_repo.is_dir():
-        msg = f"Workspace directory does not exist: '{raw_repo}'."
-        raise FileNotFoundError(msg)
+    resolved_repo = _resolve_cli_repo_dir(ns.repo_path)
     probe = probe_workspace_reality(
         resolved_repo,
         candidate_binaries=tuple(str(b) for b in (ns.probe_bins or ())),
@@ -616,19 +696,202 @@ def handle_charter_command(
     if isinstance(ns.write_intake, Path):
         _write_contained_json_text(resolved_repo, ns.write_intake, intake.model_dump_json(indent=2))
     if bool(ns.intake_only):
-        out_text = (
-            intake.model_dump_json(indent=2)
-            if str(ns.output_format) == "json"
-            else intake.to_markdown()
-        )
-        _write_stream_line(streams.stdout, out_text)
+        _emit_model_output(streams, intake, str(ns.output_format), intake.to_markdown)
         return 0
     charter = _seal_cli_charter(resolved_repo, ns, intake, streams)
     _persist_charter_outputs(resolved_repo, ns, charter)
-    rendered = (
-        charter.model_dump_json(indent=2)
-        if str(ns.output_format) == "json"
-        else charter.to_markdown()
-    )
-    _write_stream_line(streams.stdout, rendered)
+    _emit_model_output(streams, charter, str(ns.output_format), charter.to_markdown)
     return 0
+
+
+def _permit_status_sub(ns: argparse.Namespace, streams: CliIoStreams) -> CliExitCode:
+    repo = _resolve_cli_repo_dir(ns.repo_path)
+    status = get_work_permit_status(repo)
+    _emit_model_output(
+        streams,
+        status,
+        str(ns.output_format),
+        lambda: (
+            f"# PCE WorkPermit Status\n- **Active:** `{status.has_active_permit}`\n"
+            f"- **HEAD Matches:** `{status.head_matches}` (`{status.current_head_sha[:12]}`)"
+        ),
+    )
+    return 0
+
+
+def _permit_open_sub(ns: argparse.Namespace, streams: CliIoStreams) -> CliExitCode:
+    repo = _resolve_cli_repo_dir(ns.repo_path)
+    mandates = _load_cli_mandates(repo, (ns.mandate,))
+    permit = open_work_permit(
+        repo,
+        mandates[0],
+        require_red_first=not bool(ns.no_red_first),
+        permit_id=str(ns.permit_id) if ns.permit_id is not None else None,
+    )
+    _emit_model_output(
+        streams,
+        permit,
+        str(ns.output_format),
+        lambda: f"# Opened WorkPermit `{permit.permit_id}`\n- **Phase:** `{permit.phase}`",
+    )
+    return 0
+
+
+def _permit_verify_red_sub(ns: argparse.Namespace, streams: CliIoStreams) -> CliExitCode:
+    repo = _resolve_cli_repo_dir(ns.repo_path)
+    permit = verify_permit_red_baseline(repo, timeout_sec=int(ns.timeout_sec))
+    _emit_model_output(
+        streams,
+        permit,
+        str(ns.output_format),
+        lambda: f"# Verified RED Baseline (`{permit.permit_id}`)\n- **Phase:** `{permit.phase}`",
+    )
+    return 0
+
+
+def _permit_seal_sub(ns: argparse.Namespace, streams: CliIoStreams) -> CliExitCode:
+    repo = _resolve_cli_repo_dir(ns.repo_path)
+    receipt = seal_active_work_permit(
+        repo,
+        timeout_sec=int(ns.timeout_sec),
+        permit_path=ns.permit,
+    )
+    _emit_model_output(
+        streams,
+        receipt,
+        str(ns.output_format),
+        lambda: (
+            f"# Sealed WorkPermit `{receipt.permit_id}`\n- **Dossier:** `{receipt.dossier_relpath}`"
+        ),
+    )
+    return 0
+
+
+_PERMIT_SUB_DISPATCH: Final[
+    Mapping[str, Callable[[argparse.Namespace, CliIoStreams], CliExitCode]]
+] = MappingProxyType(
+    {
+        "status": _permit_status_sub,
+        "open": _permit_open_sub,
+        "verify-red": _permit_verify_red_sub,
+        "seal": _permit_seal_sub,
+    }
+)
+
+
+@jezz_callable
+def handle_permit_command(
+    ns: Annotated[argparse.Namespace, InstanceGuard(argparse.Namespace)],
+    streams: Annotated[CliIoStreams, InstanceGuard(CliIoStreams)],
+) -> CliExitCode:
+    """Execute ``jezz permit {status,open,verify-red,seal}``."""
+    return _PERMIT_SUB_DISPATCH[str(ns.permit_action)](ns, streams)
+
+
+def _codes_list_sub(ns: argparse.Namespace, streams: CliIoStreams) -> CliExitCode:
+    repo = _resolve_cli_repo_dir(ns.repo_path)
+    reg = load_workspace_custom_registry(
+        repo,
+        allow_custom_plugins=True if bool(ns.allow_custom_plugins) else None,
+    )
+    _emit_model_output(
+        streams,
+        reg,
+        str(ns.output_format),
+        lambda: (
+            f"# Workspace Custom Building Codes (`{len(reg.codes)}` loaded)\n"
+            + "\n".join(f"- `{c.definition.code_id}`: {c.definition.title}" for c in reg.codes)
+        ),
+    )
+    return 0
+
+
+def _codes_verify_sub(ns: argparse.Namespace, streams: CliIoStreams) -> CliExitCode:
+    repo = _resolve_cli_repo_dir(ns.repo_path)
+    code_file: Path = ns.code_path
+    target = (
+        ContainedPath.from_parts(repo, code_file.as_posix())
+        if not code_file.is_absolute()
+        else ContainedPath.from_parts(code_file.resolve().parent, code_file.name)
+    )
+    raw = read_bounded_text(target, max_bytes=524_288)
+    spec = (
+        CustomBuildingCodeSpec.model_validate_json(raw)
+        if target.relative_posix.lower().endswith(".json")
+        else parse_custom_code_toml(raw)
+    )
+    verdict = verify_custom_code_fixtures(spec, workspace_root=repo)
+    _emit_model_output(
+        streams,
+        verdict,
+        str(ns.output_format),
+        lambda: f"# Custom Code Verification (`{verdict.code_id}`): `passed={verdict.passed}`",
+    )
+    return 0 if verdict.passed else 1
+
+
+def _codes_create_sub(ns: argparse.Namespace, streams: CliIoStreams) -> CliExitCode:
+    repo = _resolve_cli_repo_dir(ns.repo_path)
+    spec = compile_prompt_to_custom_code(
+        str(ns.prompt),
+        code_id=str(ns.code_id),
+        severity=CodeSeverity(str(ns.severity)),
+        remediation=str(ns.remediation) if ns.remediation is not None else None,
+    )
+    verdict = verify_custom_code_fixtures(spec, workspace_root=repo)
+    if verdict.passed and bool(ns.write):
+        save_custom_code_toml(repo, spec)
+    _emit_model_output(
+        streams,
+        verdict,
+        str(ns.output_format),
+        lambda: f"# Created Custom Code `{verdict.code_id}` (`passed={verdict.passed}`)",
+    )
+    return 0 if verdict.passed else 1
+
+
+def _codes_onboard_sub(ns: argparse.Namespace, streams: CliIoStreams) -> CliExitCode:
+    repo = _resolve_cli_repo_dir(ns.repo_path)
+    report = (
+        onboard_conventions_from_file(
+            repo,
+            str(ns.from_file),
+            prefix=str(ns.prefix),
+            write_to_workspace=bool(ns.write),
+        )
+        if ns.from_file is not None
+        else onboard_conventions_from_text(
+            repo,
+            str(ns.prose_text),
+            prefix=str(ns.prefix),
+            write_to_workspace=bool(ns.write),
+        )
+    )
+    _emit_model_output(
+        streams,
+        report,
+        str(ns.output_format),
+        lambda: f"# Onboarded `{len(report.compiled_codes)}` Custom Building Code(s)",
+    )
+    return 0
+
+
+_CODES_SUB_DISPATCH: Final[
+    Mapping[str, Callable[[argparse.Namespace, CliIoStreams], CliExitCode]]
+] = MappingProxyType(
+    {
+        "list": _codes_list_sub,
+        "verify": _codes_verify_sub,
+        "create": _codes_create_sub,
+        "onboard": _codes_onboard_sub,
+    }
+)
+
+
+@jezz_callable
+def handle_codes_command(
+    ns: Annotated[argparse.Namespace, InstanceGuard(argparse.Namespace)],
+    streams: Annotated[CliIoStreams, InstanceGuard(CliIoStreams)],
+) -> CliExitCode:
+    """Execute ``jezz codes {list,verify,create,onboard}``."""
+    return _CODES_SUB_DISPATCH[str(ns.codes_action)](ns, streams)

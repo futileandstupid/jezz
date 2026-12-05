@@ -19,8 +19,10 @@ from jezz.agents.schemas import PceRunStatus, PceRuntimeBudget
 from jezz.agents.specialists import GuardedModel, PceModelSuite, uniform_model_suite
 from jezz.agents.workspace import DynamicGatePort, InProcessGateRunner
 from jezz.behaviors.taxonomy import BehaviorKind
+from jezz.codes.discovery import discover_workspace_units
 from jezz.codes.inspector import BuildingInspector, ManifestDependencies
 from jezz.codes.polyglot_ir import EcosystemManifest, PolyglotManifest, SupportedLanguage
+from jezz.codes.smt import prove_workspace_contracts
 from jezz.evals.evaluators import (
     ArtifactBundleRequest,
     GuardedDataset,
@@ -28,6 +30,7 @@ from jezz.evals.evaluators import (
     build_track4_dataset,
     expand_dataset_for_trials,
     persist_arm_run_bundle,
+    summarize_transcript_turns,
     wrap_model_with_transcript,
 )
 from jezz.evals.schemas import (
@@ -55,6 +58,7 @@ from jezz.guards import (
     InstanceGuard,
     LoopBudget,
     jezz_callable,
+    read_bounded_text,
 )
 
 _RECOVERABLE_ARM_ERRORS = (
@@ -90,21 +94,34 @@ def _extract_recoverable_group_note(group: ExceptionGroup[Exception]) -> str | N
     return f"ExceptionGroup({type(first).__name__}): {str(first)[:260]}"
 
 
+def _count_disk_sdd_spec_lines(ws_root: Path) -> int:
+    total = 0
+    for rel in ("specs/spec.md", "specs/design.md", "specs/tasks.md"):
+        cand = ContainedPath.from_parts(ws_root, rel)
+        if cand.resolved_path.is_file():
+            total += len(read_bounded_text(cand).splitlines())
+    return total
+
+
 def _failed_arm_metrics(
     arm: BenchmarkArm,
     spec_lines: int,
     elapsed: float,
     note: str,
+    sink: TranscriptSink,
 ) -> ArmExecutionMetrics:
+    reqs, tcalls, in_tok, out_tok, cr_tok, cw_tok = summarize_transcript_turns(sink.turns)
     return ArmExecutionMetrics(
         arm=arm,
         completed_cleanly=False,
         sdd_markdown_valid=False,
         spec_review_lines=spec_lines,
-        requests=0,
-        tool_calls=0,
-        input_tokens=0,
-        output_tokens=0,
+        requests=reqs,
+        tool_calls=tcalls,
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        cache_read_tokens=cr_tok,
+        cache_write_tokens=cw_tok,
         wall_clock_sec=elapsed,
         failure_note=note[:320],
     )
@@ -213,9 +230,9 @@ def _maybe_persist_bundle(
     arm: BenchmarkArm,
     task: BenchmarkTaskSpec,
     ws_path: Path,
-    sink: TranscriptSink | None,
+    sink: TranscriptSink,
 ) -> tuple[str, str]:
-    if deps.artifacts_dir is None or sink is None:
+    if deps.artifacts_dir is None:
         return "", ""
     req = ArtifactBundleRequest(
         artifacts_root=deps.artifacts_dir,
@@ -251,6 +268,61 @@ def _wrap_pce_suite_transcript(suite: PceModelSuite, sink: TranscriptSink) -> Pc
     )
 
 
+def _seed_challenge_workspace(ws_path: Path, task: BenchmarkTaskSpec) -> None:
+    for patch in task.seed_workspace_files:
+        target = ContainedPath.from_parts(ws_path, patch.file_path)
+        target.resolved_path.parent.mkdir(parents=True, exist_ok=True)
+        target.resolved_path.write_text(patch.source_code, encoding="utf-8")
+
+
+def _enrich_matrix_outcome(
+    ws_path: Path,
+    task: BenchmarkTaskSpec,
+    outcome: ArmRunOutcome,
+    verifier: WorkspaceVerifierPort,
+    halted_for_elicit: bool,
+) -> ArmRunOutcome:
+    if task.requires_elicit_halt and halted_for_elicit and outcome.emitted_code_lines == 0:
+        cert_verdict = outcome.oracle_verdict.model_copy(
+            update={
+                "mypy_strict_passed": outcome.oracle_verdict.passed,
+                "src_typecheck_passed": outcome.oracle_verdict.passed,
+                "self_tests_passed": outcome.oracle_verdict.passed,
+            }
+        )
+        return outcome.model_copy(
+            update={
+                "completed_cleanly": True,
+                "jbc_occupiable": True,
+                "life_safety_violations": 0,
+                "structural_violations": 0,
+                "maintainability_violations": 0,
+                "total_jbc_violations": 0,
+                "violated_code_ids": (),
+                "oracle_verdict": cert_verdict,
+                "archetype": task.archetype,
+                "halted_for_elicit": True,
+                "gold_baseline": task.gold_baseline,
+                "failure_note": "",
+            }
+        )
+    prod_units = tuple(u for u in discover_workspace_units(ws_path) if not u.is_test_file)
+    smt_proved = prove_workspace_contracts(prod_units).proved_deductive_count if prod_units else 0
+    cousin_rate: float | None = None
+    if task.cousin_oracle_source.strip() and outcome.emitted_code_lines > 0:
+        cousin_task = task.model_copy(update={"oracle_test_source": task.cousin_oracle_source})
+        cousin_rate = round(verifier.verify_workspace(ws_path, cousin_task).survival_rate, 4)
+    return outcome.model_copy(
+        update={
+            "archetype": task.archetype,
+            "halted_for_elicit": halted_for_elicit,
+            "smt_deductive_proved": smt_proved,
+            "cousin_survival_rate": cousin_rate,
+            "gold_baseline": task.gold_baseline,
+        }
+    )
+
+
 @jezz_callable
 async def run_sdd_control_case(
     task: BenchmarkTaskSpec,
@@ -266,11 +338,11 @@ async def run_sdd_control_case(
         sync_venv=deps.config.sync_workspace_venv,
         language=task.language,
     )
+    _seed_challenge_workspace(ws.resolved_path, task)
     arch_model, impl_model = _resolve_sdd_arm_models(model, deps)
-    sink = TranscriptSink() if deps.artifacts_dir is not None else None
-    if sink is not None:
-        arch_model = wrap_model_with_transcript(arch_model, sink)
-        impl_model = wrap_model_with_transcript(impl_model, sink)
+    sink = TranscriptSink()
+    arch_model = wrap_model_with_transcript(arch_model, sink)
+    impl_model = wrap_model_with_transcript(impl_model, sink)
     t0 = time.perf_counter()
     try:
         tel = await execute_sdd_prose_pipeline(
@@ -299,20 +371,28 @@ async def run_sdd_control_case(
         elapsed = time.perf_counter() - t0
         metrics = _failed_arm_metrics(
             BenchmarkArm.SDD_PROSE,
-            0,
+            _count_disk_sdd_spec_lines(ws.resolved_path),
             elapsed,
             f"{type(exc).__name__}: {str(exc)[:300]}",
+            sink,
         )
     except ExceptionGroup as group_exc:
         note = _extract_recoverable_group_note(group_exc)
         if note is None:
             raise
         elapsed = time.perf_counter() - t0
-        metrics = _failed_arm_metrics(BenchmarkArm.SDD_PROSE, 0, elapsed, note)
+        metrics = _failed_arm_metrics(
+            BenchmarkArm.SDD_PROSE,
+            _count_disk_sdd_spec_lines(ws.resolved_path),
+            elapsed,
+            note,
+            sink,
+        )
     art_dir, sha = _maybe_persist_bundle(deps, BenchmarkArm.SDD_PROSE, task, ws.resolved_path, sink)
     if art_dir or sha:
         metrics = metrics.model_copy(update={"artifact_rel_dir": art_dir, "transcript_sha256": sha})
-    outcome = grade_workspace_artifacts(ws.resolved_path, task, metrics, deps.verifier)
+    raw_outcome = grade_workspace_artifacts(ws.resolved_path, task, metrics, deps.verifier)
+    outcome = _enrich_matrix_outcome(ws.resolved_path, task, raw_outcome, deps.verifier, False)
     _record_outcome_telemetry(outcome)
     return outcome
 
@@ -338,7 +418,11 @@ def _build_pce_inspector(
             dev_roots=base.manifest.dev_roots,
             workspace_roots=frozenset(base.manifest.workspace_roots | {package_name, "tests"}),
         )
-        return BuildingInspector(manifest=manifest)
+        return BuildingInspector(
+            manifest=manifest,
+            custom_registry=base.custom_registry,
+            workspace_root=base.workspace_root,
+        )
     poly = base.polyglot_manifest
     enriched = PolyglotManifest(
         python=poly.python,
@@ -358,7 +442,12 @@ def _build_pce_inspector(
             else poly.go
         ),
     )
-    return BuildingInspector(manifest=base.manifest, polyglot_manifest=enriched)
+    return BuildingInspector(
+        manifest=base.manifest,
+        polyglot_manifest=enriched,
+        custom_registry=base.custom_registry,
+        workspace_root=base.workspace_root,
+    )
 
 
 def _build_isolated_model_suite(
@@ -400,6 +489,8 @@ async def run_pce_treatment_case(
         sync_venv=deps.config.sync_workspace_venv,
         language=task.language,
     )
+    _seed_challenge_workspace(ws.resolved_path, task)
+    halted_for_elicit = False
     mandate_lines = len(task.mandate.model_dump_json(indent=2).splitlines())
     synth_cap = (
         min(64, max(deps.config.request_limit_per_step, 36))
@@ -420,9 +511,8 @@ async def run_pce_treatment_case(
         },
     )
     suite = _build_isolated_model_suite(model, deps)
-    sink = TranscriptSink() if deps.artifacts_dir is not None else None
-    if sink is not None:
-        suite = _wrap_pce_suite_transcript(suite, sink)
+    sink = TranscriptSink()
+    suite = _wrap_pce_suite_transcript(suite, sink)
     orchestrator = PceWorkflowOrchestrator(
         suite,
         inspector=_build_pce_inspector(ws.resolved_path, task.package_name, task.language),
@@ -431,14 +521,20 @@ async def run_pce_treatment_case(
     )
     t0 = time.perf_counter()
     try:
-        res = await orchestrator.execute_mandate(ws.resolved_path, task.mandate)
+        res = (
+            await orchestrator.execute_prompt(ws.resolved_path, task.prompt)
+            if task.requires_elicit_halt
+            else await orchestrator.execute_mandate(ws.resolved_path, task.mandate)
+        )
         elapsed = time.perf_counter() - t0
+        halted_for_elicit = res.status == PceRunStatus.HALTED_FOR_ELICITATION
         certified = res.status == PceRunStatus.OCCUPANCY_CERTIFIED
+        framed_lines = len(res.mandate.model_dump_json(indent=2).splitlines())
         metrics = ArmExecutionMetrics(
             arm=BenchmarkArm.JEZZ_PCE,
             completed_cleanly=certified,
             sdd_markdown_valid=False,
-            spec_review_lines=mandate_lines,
+            spec_review_lines=framed_lines,
             requests=sum(t.requests for t in res.telemetry),
             tool_calls=sum(t.tool_calls for t in res.telemetry),
             input_tokens=sum(t.input_tokens for t in res.telemetry),
@@ -456,17 +552,27 @@ async def run_pce_treatment_case(
             mandate_lines,
             elapsed,
             f"{type(exc).__name__}: {str(exc)[:300]}",
+            sink,
         )
     except ExceptionGroup as group_exc:
         note = _extract_recoverable_group_note(group_exc)
         if note is None:
             raise
         elapsed = time.perf_counter() - t0
-        metrics = _failed_arm_metrics(BenchmarkArm.JEZZ_PCE, mandate_lines, elapsed, note)
+        metrics = _failed_arm_metrics(
+            BenchmarkArm.JEZZ_PCE,
+            mandate_lines,
+            elapsed,
+            note,
+            sink,
+        )
     art_dir, sha = _maybe_persist_bundle(deps, BenchmarkArm.JEZZ_PCE, task, ws.resolved_path, sink)
     if art_dir or sha:
         metrics = metrics.model_copy(update={"artifact_rel_dir": art_dir, "transcript_sha256": sha})
-    outcome = grade_workspace_artifacts(ws.resolved_path, task, metrics, deps.verifier)
+    raw_outcome = grade_workspace_artifacts(ws.resolved_path, task, metrics, deps.verifier)
+    outcome = _enrich_matrix_outcome(
+        ws.resolved_path, task, raw_outcome, deps.verifier, halted_for_elicit
+    )
     _record_outcome_telemetry(outcome)
     return outcome
 
@@ -619,9 +725,24 @@ def _metric_row(label: str, ctrl_val: str, treat_val: str) -> str:
     return f"| {label} | {ctrl_val} | {treat_val} |"
 
 
-def _build_neutral_summary_lines(c: ArmAggregateSummary, t: ArmAggregateSummary) -> list[str]:
+def _build_neutral_summary_lines(
+    c: ArmAggregateSummary,
+    t: ArmAggregateSummary,
+    c_outs: Sequence[ArmRunOutcome] = (),
+    t_outs: Sequence[ArmRunOutcome] = (),
+) -> list[str]:
     c_orc = f"`{c.cases_oracle_passed}/{c.cases_total}` (`{c.mean_oracle_survival_rate:.1%}`)"
     t_orc = f"`{t.cases_oracle_passed}/{t.cases_total}` (`{t.mean_oracle_survival_rate:.1%}`)"
+    c_src = (
+        sum(1 for o in c_outs if o.oracle_verdict.src_typecheck_passed)
+        if c_outs
+        else c.cases_mypy_strict_passed
+    )
+    t_src = (
+        sum(1 for o in t_outs if o.oracle_verdict.src_typecheck_passed)
+        if t_outs
+        else t.cases_mypy_strict_passed
+    )
     c_tok = f"`{c.total_input_tokens:,}` / `{c.total_output_tokens:,}`"
     t_tok = f"`{t.total_input_tokens:,}` / `{t.total_output_tokens:,}`"
     c_cache = (
@@ -639,7 +760,12 @@ def _build_neutral_summary_lines(c: ArmAggregateSummary, t: ArmAggregateSummary)
         "| :--- | :---: | :---: |",
         _metric_row("Held-Out Property Oracle Pass Rate", c_orc, t_orc),
         _metric_row(
-            "Static Typecheck / Compiler Pass Rate",
+            "Static Typecheck (`src/` only)",
+            f"`{c_src}/{c.cases_total}`",
+            f"`{t_src}/{t.cases_total}`",
+        ),
+        _metric_row(
+            "Static Typecheck (`src/` + `tests/`)",
             f"`{c.cases_mypy_strict_passed}/{c.cases_total}`",
             f"`{t.cases_mypy_strict_passed}/{t.cases_total}`",
         ),
@@ -702,7 +828,9 @@ def format_ab_benchmark_markdown(comparison: AbBenchmarkComparison) -> BoundedTe
         "",
         "## Aggregate Comparison (`Control: Prose SDD` vs. `Treatment: Jezz PCE`)",
         "",
-        *_build_neutral_summary_lines(c, t),
+        *_build_neutral_summary_lines(
+            c, t, comparison.control_outcomes, comparison.treatment_outcomes
+        ),
         "",
         *_build_statutory_summary_lines(c, t),
         "",

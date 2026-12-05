@@ -191,7 +191,7 @@ Edition `1.3` codifies **32 machine-checkable provisions** (`30` static AST/CST/
 - **Triggers:** `external_boundary`, `universal` | **Enforced At:** `verify_static`
 - **Normative Rule:** Source artifacts SHALL NOT invoke eval, exec, unsafe deserializers (pickle, marshal, unsafe yaml.load), shell=True subprocesses, or string-interpolated SQL execution sinks.
 - **Prevented Hazard:** Arbitrary code execution (RCE), OS command injection, and SQL injection across untrusted data boundaries.
-- **Objective Pass Criteria:** Zero calls to banned dynamic execution/deserialization primitives, zero shell=True invocations, and zero interpolated/concatenated SQL execute queries.
+- **Objective Pass Criteria:** Zero statically resolvable calls (across direct/aliased/re-exported bindings, wrapper/interpreter/$SHELL argv vectors, mutated **kwargs, functools.partial, getattr/import_module/sys.modules, and workspace call_flow) to banned dynamic execution/deserialization primitives, shell subprocesses, or unparameterized SQL queries (opaque runtime higher-order callable indirection is outside static AST scope).
 - **Authoritative Standards Lineage:**
   - `MITRE CWE` (CWE-89): Neutralize SQL injection via parameterized queries.
   - `OWASP ASVS` (V5.3.4): Parameterized database queries prevent injection.

@@ -197,7 +197,7 @@ def _validate_specify_output(
     runtime_err = verify_runtime_importable_patches(
         ctx.deps.sandbox,
         bundle.contract_patches,
-        ignore_missing_local_imports=False,
+        ignore_missing_local_imports=(ctx.deps.active_scope is not None),
     )
     if runtime_err is not None:
         raise ModelRetry(f"Phase III contracts failed runtime import gate: {runtime_err}")

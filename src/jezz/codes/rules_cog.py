@@ -3,13 +3,15 @@
 import ast
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
-from typing import Final
+from typing import Annotated, Final
 
 from jezz.codes.ast_utils import (
+    CallableContext,
     GuardedSourceUnit,
     RawDiscrepancy,
     SourceSpan,
     SourceUnit,
+    dotted_expr_name,
     is_type_checking_guard,
 )
 from jezz.codes.cohesion import (
@@ -21,14 +23,96 @@ from jezz.codes.cohesion import (
     compute_class_cohesion,
 )
 from jezz.codes.complexity import (
+    CallableMetrics,
     ResolvedComplexityLimits,
     compute_callable_metrics,
 )
 from jezz.codes.dep_graph import find_tarjan_cycles
-from jezz.guards import IdentifierStr, LoopBudget, RecursionBudget, jezz_callable
+from jezz.guards import IdentifierStr, InstanceGuard, LoopBudget, RecursionBudget, jezz_callable
 
 _MAX_ELIF_BRANCHES: Final[int] = 1
 _DEFAULT_LIMITS: Final[ResolvedComplexityLimits] = ResolvedComplexityLimits()
+
+
+def _cog_001_finding(
+    unit: SourceUnit, ctx: CallableContext, m: CallableMetrics, lim: int
+) -> RawDiscrepancy:
+    return RawDiscrepancy(
+        code_id="JBC-COG-001",
+        location=SourceSpan(
+            file_path=unit.file_path, line=m.line, column=ctx.node.col_offset, symbol=ctx.qualname
+        ),
+        message=(
+            f"Callable '{ctx.qualname}' has Cognitive Complexity "
+            f"{m.cognitive_complexity} (limit {lim})."
+        ),
+        remediation="Decompose nested branches/loops into focused helper functions.",
+    )
+
+
+def _cog_002_findings(
+    unit: SourceUnit, ctx: CallableContext, m: CallableMetrics, eff: ResolvedComplexityLimits
+) -> list[RawDiscrepancy]:
+    out: list[RawDiscrepancy] = []
+    loc = SourceSpan(
+        file_path=unit.file_path, line=m.line, column=ctx.node.col_offset, symbol=ctx.qualname
+    )
+    if m.max_nesting_depth > eff.max_nesting_depth:
+        out.append(
+            RawDiscrepancy(
+                code_id="JBC-COG-002",
+                location=loc,
+                message=(
+                    f"Callable '{ctx.qualname}' has control-flow nesting depth "
+                    f"{m.max_nesting_depth} (limit {eff.max_nesting_depth})."
+                ),
+                remediation="Use early guard clauses or extract nested control blocks.",
+            )
+        )
+    if m.parameter_count > eff.max_parameter_count:
+        out.append(
+            RawDiscrepancy(
+                code_id="JBC-COG-002",
+                location=loc,
+                message=(
+                    f"Callable '{ctx.qualname}' takes {m.parameter_count} parameters "
+                    f"(limit {eff.max_parameter_count})."
+                ),
+                remediation="Group cohesive parameters into a frozen Pydantic model.",
+            )
+        )
+    if m.statement_count > eff.max_statement_count:
+        out.append(
+            RawDiscrepancy(
+                code_id="JBC-COG-002",
+                location=loc,
+                message=(
+                    f"Callable '{ctx.qualname}' spans {m.statement_count} AST statements "
+                    f"(limit {eff.max_statement_count})."
+                ),
+                remediation="Split multi-step procedure into single-purpose helpers.",
+            )
+        )
+    return out
+
+
+@jezz_callable
+def check_cog_001_and_002(
+    unit: GuardedSourceUnit,
+    *,
+    limits: ResolvedComplexityLimits | None = None,
+) -> Annotated[list[RawDiscrepancy], InstanceGuard(list)]:
+    """Inspect ``unit`` for both JBC-COG-001 and JBC-COG-002 in a single AST pass."""
+    eff = limits or _DEFAULT_LIMITS
+    out: list[RawDiscrepancy] = []
+    for ctx in unit.callables:
+        m = compute_callable_metrics(
+            ctx.node, qualname=ctx.qualname, is_method=ctx.enclosing_class is not None
+        )
+        if m.cognitive_complexity > eff.max_cognitive_complexity:
+            out.append(_cog_001_finding(unit, ctx, m, eff.max_cognitive_complexity))
+        out.extend(_cog_002_findings(unit, ctx, m, eff))
+    return out
 
 
 @jezz_callable
@@ -36,34 +120,17 @@ def check_cog_001(
     unit: GuardedSourceUnit,
     *,
     limits: ResolvedComplexityLimits | None = None,
-) -> list[RawDiscrepancy]:
+) -> Annotated[list[RawDiscrepancy], InstanceGuard(list)]:
     """Inspect ``unit`` for JBC-COG-001 (Cognitive Complexity ceiling)."""
     eff = limits or _DEFAULT_LIMITS
     cc_limit = eff.max_cognitive_complexity
     discrepancies: list[RawDiscrepancy] = []
     for ctx in unit.callables:
-        metrics = compute_callable_metrics(
-            ctx.node,
-            qualname=ctx.qualname,
-            is_method=ctx.enclosing_class is not None,
+        m = compute_callable_metrics(
+            ctx.node, qualname=ctx.qualname, is_method=ctx.enclosing_class is not None
         )
-        if metrics.cognitive_complexity > cc_limit:
-            discrepancies.append(
-                RawDiscrepancy(
-                    code_id="JBC-COG-001",
-                    location=SourceSpan(
-                        file_path=unit.file_path,
-                        line=metrics.line,
-                        column=ctx.node.col_offset,
-                        symbol=ctx.qualname,
-                    ),
-                    message=(
-                        f"Callable '{ctx.qualname}' has Cognitive Complexity "
-                        f"{metrics.cognitive_complexity} (limit {cc_limit})."
-                    ),
-                    remediation="Decompose nested branches/loops into focused helper functions.",
-                )
-            )
+        if m.cognitive_complexity > cc_limit:
+            discrepancies.append(_cog_001_finding(unit, ctx, m, cc_limit))
     return discrepancies
 
 
@@ -72,67 +139,15 @@ def check_cog_002(
     unit: GuardedSourceUnit,
     *,
     limits: ResolvedComplexityLimits | None = None,
-) -> list[RawDiscrepancy]:
+) -> Annotated[list[RawDiscrepancy], InstanceGuard(list)]:
     """Inspect ``unit`` for JBC-COG-002 (nesting, parameter arity, and statement span)."""
     eff = limits or _DEFAULT_LIMITS
     discrepancies: list[RawDiscrepancy] = []
     for ctx in unit.callables:
         m = compute_callable_metrics(
-            ctx.node,
-            qualname=ctx.qualname,
-            is_method=ctx.enclosing_class is not None,
+            ctx.node, qualname=ctx.qualname, is_method=ctx.enclosing_class is not None
         )
-        if m.max_nesting_depth > eff.max_nesting_depth:
-            discrepancies.append(
-                RawDiscrepancy(
-                    code_id="JBC-COG-002",
-                    location=SourceSpan(
-                        file_path=unit.file_path,
-                        line=m.line,
-                        column=ctx.node.col_offset,
-                        symbol=ctx.qualname,
-                    ),
-                    message=(
-                        f"Callable '{ctx.qualname}' has control-flow nesting depth "
-                        f"{m.max_nesting_depth} (limit {eff.max_nesting_depth})."
-                    ),
-                    remediation="Use early guard clauses or extract nested control blocks.",
-                )
-            )
-        if m.parameter_count > eff.max_parameter_count:
-            discrepancies.append(
-                RawDiscrepancy(
-                    code_id="JBC-COG-002",
-                    location=SourceSpan(
-                        file_path=unit.file_path,
-                        line=m.line,
-                        column=ctx.node.col_offset,
-                        symbol=ctx.qualname,
-                    ),
-                    message=(
-                        f"Callable '{ctx.qualname}' takes {m.parameter_count} parameters "
-                        f"(limit {eff.max_parameter_count})."
-                    ),
-                    remediation="Group cohesive parameters into a frozen Pydantic model.",
-                )
-            )
-        if m.statement_count > eff.max_statement_count:
-            discrepancies.append(
-                RawDiscrepancy(
-                    code_id="JBC-COG-002",
-                    location=SourceSpan(
-                        file_path=unit.file_path,
-                        line=m.line,
-                        column=ctx.node.col_offset,
-                        symbol=ctx.qualname,
-                    ),
-                    message=(
-                        f"Callable '{ctx.qualname}' spans {m.statement_count} AST statements "
-                        f"(limit {eff.max_statement_count})."
-                    ),
-                    remediation="Split multi-step procedure into single-purpose helpers.",
-                )
-            )
+        discrepancies.extend(_cog_002_findings(unit, ctx, m, eff))
     return discrepancies
 
 
@@ -270,7 +285,9 @@ def _scan_cog_003_units(
 
 
 @jezz_callable
-def check_cog_003(units: Sequence[GuardedSourceUnit]) -> list[RawDiscrepancy]:
+def check_cog_003(
+    units: Annotated[Sequence[GuardedSourceUnit], InstanceGuard(Sequence)],
+) -> Annotated[list[RawDiscrepancy], InstanceGuard(list)]:
     """Inspect ``units`` for JBC-COG-003 (acyclic graph, no wildcards, no _private imports)."""
     discrepancies, units_by_mod, graph = _scan_cog_003_units(units)
     for cycle in find_tarjan_cycles(graph):
@@ -289,9 +306,9 @@ def check_cog_003(units: Sequence[GuardedSourceUnit]) -> list[RawDiscrepancy]:
 
 @jezz_callable
 def check_cog_003_for_paths(
-    units: Sequence[GuardedSourceUnit],
-    target_paths: AbstractSet[IdentifierStr],
-) -> list[RawDiscrepancy]:
+    units: Annotated[Sequence[GuardedSourceUnit], InstanceGuard(Sequence)],
+    target_paths: Annotated[AbstractSet[IdentifierStr], InstanceGuard(AbstractSet)],
+) -> Annotated[list[RawDiscrepancy], InstanceGuard(list)]:
     """Run whole-graph JBC-COG-003 over ``units`` and filter findings touching ``target_paths``."""
     per_unit, units_by_mod, graph = _scan_cog_003_units(units)
     discrepancies = [d for d in per_unit if d.location.file_path in target_paths]
@@ -487,4 +504,67 @@ def check_cog_005(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
             continue
         metrics = compute_class_cohesion(cls_node)
         discrepancies.extend(_evaluate_class_metrics(unit.file_path, cls_node.col_offset, metrics))
+    return discrepancies
+
+
+_UNBOUNDED_READ_METHODS: Final[frozenset[str]] = frozenset({"fetchall", "read_text", "read_bytes"})
+
+
+def _is_unbounded_cache_decorator(dec: ast.expr) -> bool:
+    tail = dotted_expr_name(dec).rsplit(".", maxsplit=1)[-1]
+    if tail == "cache":
+        return True
+    if tail != "lru_cache" or not isinstance(dec, ast.Call):
+        return False
+    if dec.args and isinstance(dec.args[0], ast.Constant) and dec.args[0].value is None:
+        return True
+    return any(
+        kw.arg == "maxsize" and isinstance(kw.value, ast.Constant) and kw.value.value is None
+        for kw in dec.keywords
+    )
+
+
+def _is_unbounded_stream_slurp(call: ast.Call) -> bool:
+    if not isinstance(call.func, ast.Attribute):
+        return False
+    m = call.func.attr
+    return m in _UNBOUNDED_READ_METHODS or (
+        m in {"read", "readlines"} and not (call.args or call.keywords)
+    )
+
+
+@jezz_callable
+def check_flt_006(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
+    """Inspect ``unit`` for JBC-FLT-006 (bounded caches & capped stream/file/DB reads)."""
+    discrepancies = [
+        RawDiscrepancy(
+            code_id="JBC-FLT-006",
+            location=SourceSpan(
+                file_path=unit.file_path,
+                line=dec.lineno,
+                column=dec.col_offset,
+                symbol=ctx.qualname,
+            ),
+            message=f"Unbounded memoization cache on '{ctx.qualname}' leaks memory.",
+            remediation="Use @functools.lru_cache(maxsize=N) with a finite integer N.",
+        )
+        for ctx in unit.callables
+        for dec in ctx.node.decorator_list
+        if _is_unbounded_cache_decorator(dec)
+    ]
+    if unit.is_test_file:
+        return discrepancies
+    for node in unit.calls:
+        if _is_unbounded_stream_slurp(node):
+            method = node.func.attr if isinstance(node.func, ast.Attribute) else "read"
+            discrepancies.append(
+                RawDiscrepancy(
+                    code_id="JBC-FLT-006",
+                    location=SourceSpan(
+                        file_path=unit.file_path, line=node.lineno, column=node.col_offset
+                    ),
+                    message=f"Unbounded '.{method}()' call risks memory exhaustion (OOM).",
+                    remediation="Use read_bounded_text(), read(max_bytes), or fetchmany(limit).",
+                )
+            )
     return discrepancies

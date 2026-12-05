@@ -3,7 +3,7 @@
 import ast
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Final
+from typing import Annotated, Final
 
 from jezz.codes.ast_utils import (
     CallableContext,
@@ -20,7 +20,7 @@ from jezz.codes.call_flow_extract import (
     sink_param_indices,
 )
 from jezz.codes.polyglot_ir import SupportedLanguage
-from jezz.guards import jezz_callable
+from jezz.guards import InstanceGuard, jezz_callable
 
 _PY_SQL_METHODS: Final[frozenset[str]] = frozenset(
     {"execute", "executemany", "executescript", "raw"}
@@ -164,17 +164,23 @@ def _py_assign_target_and_value(node: ast.AST) -> tuple[str, ast.expr | None]:
     return "", None
 
 
-def _step_py_alias_pair(lhs: str, rhs: ast.expr, state: MutableAliasState) -> None:
-    refs = _py_names(rhs)
+def _step_py_alias_pair(
+    lhs: str,
+    refs: set[str],
+    is_sql: bool,
+    is_san: bool,
+    is_wrap: bool,
+    state: MutableAliasState,
+) -> None:
     mapped = {idx for r in refs for idx in state.var_params.get(r, ())}
     if mapped:
         state.var_params.setdefault(lhs, set()).update(mapped)
-    if _is_py_dynamic_sql(rhs) or bool(refs & state.sql_vars):
+    if is_sql or bool(refs & state.sql_vars):
         state.sql_vars.add(lhs)
-    if _is_py_sanitizer(rhs):
+    if is_san:
         return
     has_untrusted = bool(mapped & state.untrusted_indices) or bool(refs & state.uncontained_vars)
-    if has_untrusted and (_is_py_path_wrap(rhs) or isinstance(rhs, ast.Name)):
+    if has_untrusted and is_wrap:
         state.uncontained_vars.add(lhs)
 
 
@@ -192,13 +198,19 @@ def _build_py_flow_scope(
         untrusted_indices=untrusted_indices,
     )
     pairs = [
-        (lhs, rhs)
+        (
+            lhs,
+            _py_names(rhs),
+            _is_py_dynamic_sql(rhs),
+            _is_py_sanitizer(rhs),
+            _is_py_path_wrap(rhs) or isinstance(rhs, ast.Name),
+        )
         for n in local_nodes
         if (rhs := (pair := _py_assign_target_and_value(n))[1]) is not None and (lhs := pair[0])
     ]
     for _ in range(4):
-        for lhs, rhs in pairs:
-            _step_py_alias_pair(lhs, rhs, state)
+        for lhs, refs, is_sql, is_san, is_wrap in pairs:
+            _step_py_alias_pair(lhs, refs, is_sql, is_san, is_wrap, state)
     if has_containment:
         state.uncontained_vars.clear()
     entry_ids = frozenset(
@@ -354,8 +366,12 @@ def _extract_py_callable_flow(
         and isinstance(rhs := pair[1], ast.Call)
     )
     ret_dyn_sql, ret_uncontained, return_calls = _scan_py_returns(local_nodes, scope)
-    sql_sink_params, path_sink_params = sink_param_indices(
-        call_sites, has_containment=has_containment, is_test_file=unit.is_test_file
+    sql_sink_params, path_sink_params = (
+        sink_param_indices(
+            call_sites, has_containment=has_containment, is_test_file=unit.is_test_file
+        )
+        if call_sites
+        else (frozenset(), frozenset())
     )
     return ExtractedCallableFlow(
         file_path=unit.file_path,
@@ -389,7 +405,9 @@ def _extract_py_callable_flow(
 
 
 @jezz_callable
-def extract_python_unit_flows(unit: GuardedSourceUnit) -> tuple[ExtractedCallableFlow, ...]:
+def extract_python_unit_flows(
+    unit: GuardedSourceUnit,
+) -> Annotated[tuple[ExtractedCallableFlow, ...], InstanceGuard(tuple)]:
     """Extract per-callable inter-procedural flow seeds from a Python ``SourceUnit``."""
     aliases = _extract_py_import_aliases(unit)
     return tuple(_extract_py_callable_flow(unit, ctx, aliases) for ctx in unit.callables)
