@@ -70,32 +70,21 @@ def resolve_complexity_limits(
     overrides: CodeThresholdOverrides | None = None,
 ) -> ResolvedComplexityLimits:
     """Resolve effective JBC-COG-001/002 thresholds from ``profile`` and ``overrides``."""
-    base_cc = (
-        STRICT_COGNITIVE_COMPLEXITY_LIMIT
-        if profile == PermitProfile.STRICT_INTERNAL
-        else COGNITIVE_COMPLEXITY_LIMIT
-    )
-    base_stmts = (
-        STRICT_STATEMENT_COUNT_LIMIT
-        if profile == PermitProfile.STRICT_INTERNAL
-        else MAX_STATEMENT_COUNT_LIMIT
-    )
-    eff = overrides or CodeThresholdOverrides()
+    is_strict = profile == PermitProfile.STRICT_INTERNAL
+    base_cc = STRICT_COGNITIVE_COMPLEXITY_LIMIT if is_strict else COGNITIVE_COMPLEXITY_LIMIT
+    base_st = STRICT_STATEMENT_COUNT_LIMIT if is_strict else MAX_STATEMENT_COUNT_LIMIT
+    e = overrides or CodeThresholdOverrides()
     return ResolvedComplexityLimits(
-        max_cognitive_complexity=(
-            eff.max_cognitive_complexity if eff.max_cognitive_complexity is not None else base_cc
-        ),
-        max_nesting_depth=(
-            eff.max_nesting_depth if eff.max_nesting_depth is not None else MAX_NESTING_DEPTH_LIMIT
-        ),
-        max_parameter_count=(
-            eff.max_parameter_count
-            if eff.max_parameter_count is not None
-            else MAX_PARAMETER_COUNT_LIMIT
-        ),
-        max_statement_count=(
-            eff.max_statement_count if eff.max_statement_count is not None else base_stmts
-        ),
+        max_cognitive_complexity=base_cc
+        if e.max_cognitive_complexity is None
+        else e.max_cognitive_complexity,
+        max_nesting_depth=MAX_NESTING_DEPTH_LIMIT
+        if e.max_nesting_depth is None
+        else e.max_nesting_depth,
+        max_parameter_count=MAX_PARAMETER_COUNT_LIMIT
+        if e.max_parameter_count is None
+        else e.max_parameter_count,
+        max_statement_count=base_st if e.max_statement_count is None else e.max_statement_count,
     )
 
 
@@ -243,19 +232,16 @@ def strip_leading_docstring(
 
 def _count_local_statements(stmts: Sequence[ast.stmt]) -> int:
     """Count executable AST statements in ``stmts`` without descending into nested defs."""
-    total = 0
-    stack: list[ast.AST] = list(_strip_docstring_fast(stmts))
+    total, stack = 0, list[ast.AST](_strip_docstring_fast(stmts))
+    nested = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    stmt_like = (ast.stmt, ast.ExceptHandler, ast.match_case)
     for _ in range(_MAX_AST_STATEMENT_WALK):
         if not stack:
             return total
         current = stack.pop()
         total += int(isinstance(current, ast.stmt))
-        if not isinstance(current, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
-            stack.extend(
-                c
-                for c in ast.iter_child_nodes(current)
-                if isinstance(c, ast.stmt | ast.ExceptHandler | ast.match_case)
-            )
+        if not isinstance(current, nested):
+            stack.extend(c for c in ast.iter_child_nodes(current) if isinstance(c, stmt_like))
     raise BudgetExceededError(f"Statement walk exceeded {_MAX_AST_STATEMENT_WALK} steps.")
 
 
@@ -462,27 +448,21 @@ def _resolve_dict_source(
 
 
 def _extract_list_or_tuple_elts(
-    rhs: ast.List | ast.Tuple,
-    seq_lists: Mapping[str, Sequence[ast.expr]],
+    rhs: ast.List | ast.Tuple, seq_lists: Mapping[str, Sequence[ast.expr]]
 ) -> list[ast.expr]:
     out: list[ast.expr] = []
     for elt in rhs.elts[:64]:
-        if isinstance(elt, ast.Starred):
-            if isinstance(elt.value, ast.Name) and elt.value.id in seq_lists:
-                out.extend(seq_lists[elt.value.id][:64])
-            elif isinstance(elt.value, ast.Name):
-                out.append(elt)
-            else:
-                out.append(ast.Name(id="__dyn__", ctx=ast.Load()))
-        else:
+        if not isinstance(elt, ast.Starred):
             out.append(elt)
+        elif isinstance(elt.value, ast.Name) and elt.value.id in seq_lists:
+            out.extend(seq_lists[elt.value.id][:64])
+        else:
+            out.append(elt if isinstance(elt.value, ast.Name) else ast.Name("__dyn__", ast.Load()))
     return out[:64]
 
 
 def _extract_seq_ctor_call(
-    call: ast.Call,
-    seq_lists: Mapping[str, Sequence[ast.expr]],
-    remaining_depth: int,
+    call: ast.Call, seq_lists: Mapping[str, Sequence[ast.expr]], remaining_depth: int
 ) -> list[ast.expr] | None:
     if not (
         isinstance(call.func, ast.Name) and call.func.id in {"list", "tuple"} and not call.keywords
@@ -490,9 +470,11 @@ def _extract_seq_ctor_call(
         return None
     if not call.args:
         return []
-    if len(call.args) == 1:
-        return _extract_seq_expr_elts(call.args[0], seq_lists, remaining_depth=remaining_depth - 1)
-    return None
+    return (
+        _extract_seq_expr_elts(call.args[0], seq_lists, remaining_depth=remaining_depth - 1)
+        if len(call.args) == 1
+        else None
+    )
 
 
 def _extract_seq_expr_elts(
@@ -560,19 +542,16 @@ def _extract_assign_rebinds(node: ast.AST) -> list[tuple[str, ast.expr]]:
 def _record_container_init(lhs: str, rhs: ast.expr, acc: _ContainerAccum) -> None:
     if lhs in acc.ambiguous or not (1 <= len(lhs) <= 256):
         return
-    folded = _eval_const_str_bounded(rhs, acc.str_vars, remaining_depth=16)
-    if folded is not None:
+    if (folded := _eval_const_str_bounded(rhs, acc.str_vars, remaining_depth=16)) is not None:
         _store_or_invalidate_str(lhs, folded, acc)
         return
-    seq_elts = _extract_seq_expr_elts(rhs, acc.seq_lists)
-    if seq_elts is not None:
+    if (seq_elts := _extract_seq_expr_elts(rhs, acc.seq_lists)) is not None:
         if lhs in acc.seq_lists:
             _invalidate_binding(lhs, acc)
         else:
             acc.seq_lists[lhs] = seq_elts
         return
-    d_entries = _extract_dict_entries_raw(rhs, acc.dict_vars)
-    if d_entries is not None:
+    if (d_entries := _extract_dict_entries_raw(rhs, acc.dict_vars)) is not None:
         if lhs in acc.dict_vars:
             _invalidate_binding(lhs, acc)
         else:
@@ -708,21 +687,24 @@ def _collect_mutated_or_rebound(
     )
     counts: dict[str, int] = {}
     mut = _extract_scope_param_names(nodes[0]) if nodes else set()
+    exc_match = (ast.ExceptHandler, ast.MatchAs)
+    glob_types = (ast.Global, ast.Nonlocal)
     for n in nodes:
+        if isinstance(n, ast.Name):
+            if not isinstance(n.ctx, ast.Load) and id(n) not in aug_ids:
+                counts[n.id] = counts.get(n.id, 0) + 1
+            continue
         if isinstance(n, ast.Lambda):
             mut.update(_extract_scope_param_names(n))
-        if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load) and id(n) not in aug_ids:
-            counts[n.id] = counts.get(n.id, 0) + 1
-        if isinstance(n, ast.ExceptHandler | ast.MatchAs) and n.name:
+        elif isinstance(n, exc_match) and n.name:
             mut.add(n.name)
-        if isinstance(n, ast.Global | ast.Nonlocal):
+        if isinstance(n, glob_types):
             mut.update(n.names)
     mut.update(k for k, c in counts.items() if c > 1)
     return frozenset(mut)
 
 
-def _collect_str_pass(nodes: Sequence[ast.AST], acc: _ContainerAccum) -> None:
-    pairs = [p for n in nodes for p in _extract_assign_rebinds(n)]
+def _collect_str_pass(pairs: Sequence[tuple[str, ast.expr]], acc: _ContainerAccum) -> None:
     for _ in range(3):
         for lhs, rhs in pairs:
             if lhs in acc.ambiguous or not (1 <= len(lhs) <= 256):
@@ -752,27 +734,34 @@ def _step_container_rebind(lhs: str, src_name: str, acc: _ContainerAccum) -> Non
 
 
 def _build_rebind_peers(
-    nodes: Sequence[ast.AST],
+    pairs: Sequence[tuple[str, ast.expr]],
 ) -> tuple[list[tuple[str, str]], dict[str, set[str]]]:
     rebinds: list[tuple[str, str]] = []
     peers: dict[str, set[str]] = {}
-    for node in nodes:
-        for lhs, rhs in _extract_assign_rebinds(node):
-            if isinstance(rhs, ast.Name):
-                rebinds.append((lhs, rhs.id))
-                peers.setdefault(lhs, set()).add(rhs.id)
-                peers.setdefault(rhs.id, set()).add(lhs)
+    for lhs, rhs in pairs:
+        if isinstance(rhs, ast.Name):
+            rebinds.append((lhs, rhs.id))
+            peers.setdefault(lhs, set()).add(rhs.id)
+            peers.setdefault(rhs.id, set()).add(lhs)
     return rebinds, peers
 
 
 def _step_container_node(
     node: ast.AST, acc: _ContainerAccum, peers: Mapping[str, set[str]], handled_subs: set[int]
 ) -> None:
-    for lhs, rhs in _extract_assign_rebinds(node):
-        if not isinstance(rhs, ast.Name):
-            _record_container_init(lhs, rhs, acc)
-    if (dict_sub := _try_dict_key_assign(node, acc, peers)) is not None:
-        handled_subs.add(dict_sub)
+    if isinstance(node, (ast.Assign, ast.AnnAssign)):
+        for lhs, rhs in _extract_assign_rebinds(node):
+            if not isinstance(rhs, ast.Name):
+                _record_container_init(lhs, rhs, acc)
+        if (dict_sub := _try_dict_key_assign(node, acc, peers)) is not None:
+            handled_subs.add(dict_sub)
+        return
+    if isinstance(node, ast.Call):
+        _apply_call_mutation(node, acc, peers)
+        return
+    if isinstance(node, ast.AugAssign):
+        _apply_aug_mutation(node, acc, peers)
+        return
     if (
         isinstance(node, ast.Subscript)
         and not isinstance(node.ctx, ast.Load)
@@ -780,10 +769,6 @@ def _step_container_node(
         and isinstance(node.value, ast.Name)
     ):
         _invalidate_with_peers(node.value.id, acc, peers)
-    if isinstance(node, ast.AugAssign):
-        _apply_aug_mutation(node, acc, peers)
-    if isinstance(node, ast.Call):
-        _apply_call_mutation(node, acc, peers)
 
 
 def _collect_container_from_acc(
@@ -791,18 +776,23 @@ def _collect_container_from_acc(
 ) -> ContainerBindingSnapshot:
     for k in _collect_mutated_or_rebound(nodes, include_aug_assign=False):
         _invalidate_binding(k, acc)
-    _collect_str_pass(nodes, acc)
-    rebinds, peers = _build_rebind_peers(nodes)
+    assign_types = (ast.Assign, ast.AnnAssign)
+    pairs = [p for n in nodes if isinstance(n, assign_types) for p in _extract_assign_rebinds(n)]
+    _collect_str_pass(pairs, acc)
+    rebinds, peers = _build_rebind_peers(pairs)
     handled_subs: set[int] = set()
+    step_types = (ast.Assign, ast.AnnAssign, ast.Subscript, ast.AugAssign, ast.Call)
     for node in nodes:
-        _step_container_node(node, acc, peers, handled_subs)
+        if isinstance(node, step_types):
+            _step_container_node(node, acc, peers, handled_subs)
     for _ in range(3):
         for lhs, src_name in rebinds:
             _step_container_rebind(lhs, src_name, acc)
+    mp = MappingProxyType
     return ContainerBindingSnapshot(
-        str_vars=MappingProxyType(acc.str_vars),
-        dict_vars=MappingProxyType({k: MappingProxyType(v) for k, v in acc.dict_vars.items()}),
-        seq_vars=MappingProxyType({k: tuple(v) for k, v in acc.seq_lists.items()}),
+        mp(acc.str_vars),
+        mp({k: mp(v) for k, v in acc.dict_vars.items()}),
+        mp({k: tuple(v) for k, v in acc.seq_lists.items()}),
     )
 
 
@@ -819,19 +809,28 @@ def collect_python_container_bindings(
 
 def _collect_local_shadowed_raw(scope_root: ast.AST, scope_nodes: Sequence[ast.AST]) -> set[str]:
     shadowed = _extract_scope_param_names(scope_root)
+    store_del = (ast.Store, ast.Del)
+    exc_match, glob_t, imp_t = (
+        (ast.ExceptHandler, ast.MatchAs),
+        (ast.Global, ast.Nonlocal),
+        (ast.Import, ast.ImportFrom),
+    )
     for node in scope_nodes:
-        if isinstance(node, ast.Lambda):
-            shadowed.update(_extract_scope_param_names(node))
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store | ast.Del):
-            shadowed.add(node.id)
-        if isinstance(node, ast.ExceptHandler | ast.MatchAs) and node.name:
-            shadowed.add(node.name)
-        if isinstance(node, ast.Global | ast.Nonlocal):
-            shadowed.update(node.names)
-        if isinstance(node, ast.Import | ast.ImportFrom):
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, store_del):
+                shadowed.add(node.id)
+            continue
+        if isinstance(node, imp_t):
             shadowed.update(
                 it.asname or it.name.partition(".")[0] for it in node.names if it.name != "*"
             )
+            continue
+        if isinstance(node, ast.Lambda):
+            shadowed.update(_extract_scope_param_names(node))
+        elif isinstance(node, exc_match) and node.name:
+            shadowed.add(node.name)
+        if isinstance(node, glob_t):
+            shadowed.update(node.names)
     return shadowed
 
 
@@ -849,16 +848,18 @@ def iter_python_scope_nodes(
     root: Annotated[ast.AST, InstanceGuard(ast.AST)],
 ) -> Annotated[tuple[ast.AST, ...], InstanceGuard(tuple)]:
     """Return AST nodes in ``root`` without descending into nested function definitions."""
-    stack: list[ast.AST] = [root]
-    out: list[ast.AST] = []
+    stack, out = [root], list[ast.AST]()
+    fn_types = (ast.FunctionDef, ast.AsyncFunctionDef)
     budget = LoopBudget(max_steps=200_000)
     while stack:
         budget.tick()
         curr = stack.pop()
         out.append(curr)
-        if curr is not root and isinstance(curr, ast.FunctionDef | ast.AsyncFunctionDef):
+        if curr is not root and isinstance(curr, fn_types):
             continue
-        stack.extend(reversed(list(ast.iter_child_nodes(curr))))
+        children = list(ast.iter_child_nodes(curr))
+        children.reverse()
+        stack.extend(children)
     return tuple(out)
 
 
@@ -867,13 +868,15 @@ def merge_scoped_container_bindings(
     outer: _GuardedSnap,
     scope_root: Annotated[ast.AST, InstanceGuard(ast.AST)],
     scope_nodes: Annotated[Sequence[ast.AST], InstanceGuard(Sequence)],
+    *,
+    shadowed: Annotated[set[str] | None, InstanceGuard((set, type(None)))] = None,
 ) -> _GuardedSnap:
     """Fold ``scope_nodes`` bindings over unshadowed ``outer`` module constants."""
-    shadowed = _collect_local_shadowed_raw(scope_root, scope_nodes)
+    sh = _collect_local_shadowed_raw(scope_root, scope_nodes) if shadowed is None else shadowed
     acc = _ContainerAccum(
-        str_vars={k: v for k, v in outer.str_vars.items() if k not in shadowed},
-        dict_vars={k: dict(v) for k, v in outer.dict_vars.items() if k not in shadowed},
-        seq_lists={k: list(v) for k, v in outer.seq_vars.items() if k not in shadowed},
+        str_vars={k: v for k, v in outer.str_vars.items() if k not in sh},
+        dict_vars={k: dict(v) for k, v in outer.dict_vars.items() if k not in sh},
+        seq_lists={k: list(v) for k, v in outer.seq_vars.items() if k not in sh},
         ambiguous=set(),
     )
     return _collect_container_from_acc(scope_nodes, acc)
@@ -945,35 +948,31 @@ def collect_python_mutated_names(
 
 
 def _record_call_assign_tgt(
-    tgt: ast.expr,
-    call: ast.Call,
-    mutated: frozenset[str],
-    out: dict[str, tuple[ast.Call, int | None]],
+    tgt: ast.expr, call: ast.Call, mut: frozenset[str], out: dict[str, tuple[ast.Call, int | None]]
 ) -> None:
-    if isinstance(tgt, ast.Name) and tgt.id not in mutated:
+    if isinstance(tgt, ast.Name) and tgt.id not in mut:
         out[tgt.id] = (call, None)
-    if isinstance(tgt, ast.Tuple):
-        out.update(
-            (e.id, (call, i))
-            for i, e in enumerate(tgt.elts)
-            if isinstance(e, ast.Name) and e.id not in mutated
-        )
+    elif isinstance(tgt, ast.Tuple):
+        for i, e in enumerate(tgt.elts):
+            if isinstance(e, ast.Name) and e.id not in mut:
+                out[e.id] = (call, i)
+
+
+type _GOptFrozenset = Annotated[frozenset[str] | None, InstanceGuard((frozenset, type(None)))]
 
 
 @jezz_callable
 def collect_python_call_assigns(
     scope_nodes: Annotated[Sequence[ast.AST], InstanceGuard(Sequence)],
+    *,
+    mutated: _GOptFrozenset = None,
 ) -> Annotated[Mapping[str, tuple[ast.Call, int | None]], InstanceGuard(Mapping)]:
     """Map single-assignment local identifiers to their RHS ``(ast.Call, tuple_index)``."""
-    mutated = _collect_mutated_names_raw(scope_nodes)
+    eff_mut = _collect_mutated_names_raw(scope_nodes) if mutated is None else mutated
     out: dict[str, tuple[ast.Call, int | None]] = {}
-    for node in scope_nodes:
-        if (
-            isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.value, ast.Call)
-        ):
-            _record_call_assign_tgt(node.targets[0], node.value, mutated, out)
+    for n in scope_nodes:
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.value, ast.Call):
+            _record_call_assign_tgt(n.targets[0], n.value, eff_mut, out)
     return MappingProxyType(out)
 
 

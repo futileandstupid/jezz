@@ -5,7 +5,7 @@ import re
 import sys
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
-from typing import Final
+from typing import Annotated, Final
 
 from jezz.codes.ast_utils import (
     CallableContext,
@@ -20,7 +20,10 @@ from jezz.codes.ast_utils import (
 from jezz.codes.complexity import strip_leading_docstring
 from jezz.codes.permits import GateAttestation, GateKind
 from jezz.codes.polyglot_cst import HARDCODED_FS_PATH_RE
-from jezz.guards import IdentifierStr, jezz_callable
+from jezz.guards import IdentifierStr, InstanceGuard, jezz_callable
+
+type _GDiscList = Annotated[list[RawDiscrepancy], InstanceGuard(list)]
+type _GRootSet = Annotated[AbstractSet[IdentifierStr], InstanceGuard(AbstractSet)]
 
 UNANCHORED_PATH_CTORS: Final[frozenset[str]] = frozenset(
     {
@@ -244,12 +247,12 @@ def check_vrf_003(
 
 @jezz_callable
 def check_vrf_003_batch(
-    units: Sequence[GuardedSourceUnit],
+    units: Annotated[Sequence[SourceUnit], InstanceGuard(Sequence)],
     *,
-    runtime_roots: AbstractSet[IdentifierStr],
-    dev_roots: AbstractSet[IdentifierStr],
-    workspace_roots: AbstractSet[IdentifierStr],
-) -> list[RawDiscrepancy]:
+    runtime_roots: _GRootSet,
+    dev_roots: _GRootSet,
+    workspace_roots: _GRootSet,
+) -> _GDiscList:
     """Inspect a batch of Python ``units`` for JBC-VRF-003 with precomputed root sets."""
     prod_allowed = sys.stdlib_module_names | set(workspace_roots) | set(runtime_roots)
     test_allowed = prod_allowed | set(dev_roots)
@@ -717,14 +720,9 @@ def check_sec_005(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
 
 def _docstring_constant_ids(nodes: Sequence[ast.AST]) -> set[int]:
     doc_ids: set[int] = set()
+    doc_scopes = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
     for node in nodes:
-        if (
-            isinstance(
-                node,
-                ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef,
-            )
-            and node.body
-        ):
+        if isinstance(node, doc_scopes) and node.body:
             first_stmt = node.body[0]
             if (
                 isinstance(first_stmt, ast.Expr)
@@ -782,9 +780,11 @@ def _inspect_sec_006_call(
 
 
 @jezz_callable
-def check_sec_006(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
+def check_sec_006(unit: GuardedSourceUnit) -> _GDiscList:
     """Inspect ``unit`` for JBC-SEC-006 (dynamic path anchoring & hardcoded path prohibition)."""
-    skip_ids = _docstring_constant_ids(unit.all_nodes)
+    skip_ids = _docstring_constant_ids(
+        (unit.tree, *unit.classes, *(c.node for c in unit.callables))
+    )
     discrepancies: list[RawDiscrepancy] = []
     for call_node in unit.calls:
         finding, consumed_id = _inspect_sec_006_call(unit, call_node)

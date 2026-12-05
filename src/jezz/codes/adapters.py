@@ -17,6 +17,7 @@ from pydantic import Field
 
 from jezz.codes.ast_utils import (
     CallableContext,
+    GuardedSourceUnit,
     RawDiscrepancy,
     SourceSpan,
     SourceUnit,
@@ -27,6 +28,7 @@ from jezz.codes.ast_utils import (
 from jezz.codes.polyglot_cst import extract_cst_comments, iter_cst_nodes, node_span, node_text
 from jezz.codes.polyglot_go import parse_go_unit
 from jezz.codes.polyglot_ir import (
+    GuardedPolyglotUnit,
     InspectedUnit,
     PolyglotUnit,
     SupportedLanguage,
@@ -133,13 +135,13 @@ def _detect_python_unit_triggers(unit: SourceUnit) -> frozenset[CodeTrigger]:
     triggers: set[CodeTrigger] = {CodeTrigger.UNIVERSAL}
     if unit.is_test_file:
         triggers.add(CodeTrigger.VERIFICATION_SUITE)
-    if unit.classes:
+    if unit.calls:
+        triggers.add(CodeTrigger.EXTERNAL_BOUNDARY)
+    if unit.classes or any(
+        isinstance(n, ast.BinOp) and isinstance(n.op, ast.Div | ast.FloorDiv | ast.Mod)
+        for n in unit.all_nodes
+    ):
         triggers.add(CodeTrigger.CONSTRAINED_DOMAIN)
-    for node in ast.walk(unit.tree):
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div | ast.FloorDiv | ast.Mod):
-            triggers.add(CodeTrigger.CONSTRAINED_DOMAIN)
-        if isinstance(node, ast.Call):
-            triggers.add(CodeTrigger.EXTERNAL_BOUNDARY)
     return frozenset(triggers)
 
 
@@ -175,7 +177,7 @@ class PythonLanguageAdapter:
         return self._extensions[1]
 
     @jezz_callable
-    def parse_unit(self, file_path: IdentifierStr, source: SourceCodeText) -> SourceUnit:
+    def parse_unit(self, file_path: IdentifierStr, source: SourceCodeText) -> GuardedSourceUnit:
         """Parse Python ``source`` via stdlib ``ast`` + ``tokenize``."""
         if self._extensions[0] != SupportedLanguage.PYTHON:
             msg = f"Unexpected adapter state: {self._extensions[0]}"
@@ -218,7 +220,7 @@ class TreeSitterLanguageAdapter:
         return self._spec.extensions
 
     @jezz_callable
-    def parse_unit(self, file_path: IdentifierStr, source: SourceCodeText) -> PolyglotUnit:
+    def parse_unit(self, file_path: IdentifierStr, source: SourceCodeText) -> GuardedPolyglotUnit:
         """Parse ``source`` into a normalized ``PolyglotUnit``."""
         return self._spec.parser_fn(file_path, source)
 
@@ -293,7 +295,9 @@ def parse_any_source_unit(file_path: IdentifierStr, source: SourceCodeText) -> I
 
 
 @jezz_callable
-def detect_unit_triggers(unit: InspectedUnit) -> frozenset[CodeTrigger]:
+def detect_unit_triggers(
+    unit: InspectedUnit,
+) -> Annotated[frozenset[CodeTrigger], InstanceGuard(frozenset)]:
     """Detect statutory ``CodeTrigger`` categories across any ``InspectedUnit``."""
     if isinstance(unit, SourceUnit):
         return _detect_python_unit_triggers(unit)
@@ -924,12 +928,12 @@ def evaluate_custom_code_spec(
 
 @jezz_callable
 def evaluate_custom_registry(
-    registry: WorkspaceCustomCodeRegistry,
-    units: Annotated[Sequence[InspectedUnit], Field(max_length=100_000)],
-    active_code_ids: Annotated[frozenset[IdentifierStr], Field(max_length=256)],
+    registry: Annotated[WorkspaceCustomCodeRegistry, InstanceGuard(WorkspaceCustomCodeRegistry)],
+    units: Annotated[Sequence[InspectedUnit], InstanceGuard(Sequence)],
+    active_code_ids: Annotated[frozenset[IdentifierStr], InstanceGuard(frozenset)],
     *,
     workspace_root: Path | None = None,
-) -> list[RawDiscrepancy]:
+) -> Annotated[list[RawDiscrepancy], InstanceGuard(list)]:
     """Evaluate all active custom codes in ``registry`` across ``units``."""
     if not registry.codes or not units:
         return []

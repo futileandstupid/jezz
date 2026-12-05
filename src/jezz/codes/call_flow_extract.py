@@ -125,7 +125,7 @@ def sink_param_indices(
     *,
     has_containment: bool,
     is_test_file: bool,
-) -> tuple[frozenset[int], frozenset[int]]:
+) -> Annotated[tuple[frozenset[int], frozenset[int]], InstanceGuard(tuple)]:
     """Collect parameter indices reaching direct SQL or uncontained filesystem/URL sinks."""
     sql_params = frozenset(
         p_idx
@@ -637,7 +637,9 @@ def _extract_poly_callable_flow(
 
 
 @jezz_callable
-def extract_polyglot_unit_flows(unit: GuardedPolyglotUnit) -> tuple[ExtractedCallableFlow, ...]:
+def extract_polyglot_unit_flows(
+    unit: GuardedPolyglotUnit,
+) -> Annotated[tuple[ExtractedCallableFlow, ...], InstanceGuard(tuple)]:
     """Extract per-callable inter-procedural flow seeds from a TypeScript, Rust, or Go unit."""
     if not unit.callables:
         return ()

@@ -50,6 +50,7 @@ from jezz.codes.polyglot_manifests import (
 from jezz.codes.polyglot_rules import check_polyglot_cog_003, check_polyglot_unit_code
 from jezz.codes.rules_cog import (
     check_cog_001,
+    check_cog_001_and_002,
     check_cog_002,
     check_cog_003,
     check_cog_004,
@@ -348,7 +349,7 @@ def load_workspace_units(
     repo_root: Path,
     *,
     target_dirs: Annotated[Sequence[IdentifierStr], Field(max_length=64)] = ("src", "tests"),
-) -> tuple[SourceUnit, ...]:
+) -> Annotated[tuple[SourceUnit, ...], InstanceGuard(tuple)]:
     """Load and parse all Python ``.py`` files under ``target_dirs`` inside ``repo_root``."""
     resolved_root = repo_root.resolve()
     units: list[SourceUnit] = []
@@ -380,15 +381,19 @@ def compute_units_digest(
     return hasher.hexdigest()
 
 
-@jezz_callable
-def detect_hazard_triggers(
-    units: Annotated[Sequence[InspectedUnit], Field(max_length=100_000)],
-) -> frozenset[CodeTrigger]:
-    """Auto-detect occupancy/hazard triggers across ``units`` so hazards cannot go unbound."""
+def _detect_triggers_raw(units: Sequence[InspectedUnit]) -> frozenset[CodeTrigger]:
     detected: set[CodeTrigger] = {CodeTrigger.UNIVERSAL}
     for unit in units:
         detected |= detect_unit_triggers(unit)
     return frozenset(detected)
+
+
+@jezz_callable
+def detect_hazard_triggers(
+    units: Annotated[Sequence[InspectedUnit], InstanceGuard(Sequence)],
+) -> Annotated[frozenset[CodeTrigger], InstanceGuard(frozenset)]:
+    """Auto-detect occupancy/hazard triggers across ``units`` so hazards cannot go unbound."""
+    return _detect_triggers_raw(units)
 
 
 def _format_expired_variance_message(base_message: str, expired_var: CodeVariance) -> str:
@@ -558,13 +563,13 @@ def _assemble_report_internal(
 
 @jezz_callable
 def assemble_inspection_report(
-    permit: CodePermit,
-    detected_triggers: frozenset[CodeTrigger],
-    effective_ids: frozenset[IdentifierStr],
+    permit: Annotated[CodePermit, InstanceGuard(CodePermit)],
+    detected_triggers: Annotated[frozenset[CodeTrigger], InstanceGuard(frozenset)],
+    effective_ids: Annotated[frozenset[IdentifierStr], InstanceGuard(frozenset)],
     raw_discrepancies: Annotated[Sequence[RawDiscrepancy], InstanceGuard(Sequence)],
     unit_count: NonNegativeInt,
     reference_date: date,
-) -> InspectionReport:
+) -> Annotated[InspectionReport, InstanceGuard(InspectionReport)]:
     """Apply active/expired variances and assemble a canonical ``InspectionReport``."""
     ctx = _ReportAssemblyCtx(
         detected_triggers=detected_triggers,
@@ -644,25 +649,44 @@ def _run_polyglot_per_unit_code(
     ]
 
 
-@jezz_callable
-def collect_per_unit_discrepancies(
+def _collect_per_unit_raw(
     manifest: ManifestDependencies,
-    units: Annotated[Sequence[InspectedUnit], Field(max_length=100_000)],
-    active_code_ids: AbstractSet[IdentifierStr],
-    *,
+    py_units: Sequence[SourceUnit],
+    poly_units: Sequence[PolyglotUnit],
+    active_code_ids: AbstractSet[str],
     polyglot_manifest: PolyglotManifest | None = None,
     limits: ResolvedComplexityLimits | None = None,
 ) -> list[RawDiscrepancy]:
-    """Run all per-unit static AST/CST/lexical/cohesion codes across ``units``."""
-    py_units, poly_units = _partition_inspected_units(units)
     eff_poly = polyglot_manifest or PolyglotManifest()
     discrepancies: list[RawDiscrepancy] = []
+    both_cog = "JBC-COG-001" in active_code_ids and "JBC-COG-002" in active_code_ids
     for code_id in sorted(active_code_ids):
         if py_units:
-            discrepancies.extend(_run_python_per_unit_code(manifest, code_id, py_units, limits))
+            if both_cog and code_id == "JBC-COG-001":
+                discrepancies.extend(
+                    item for u in py_units for item in check_cog_001_and_002(u, limits=limits)
+                )
+            elif not (both_cog and code_id == "JBC-COG-002"):
+                discrepancies.extend(_run_python_per_unit_code(manifest, code_id, py_units, limits))
         if poly_units:
             discrepancies.extend(_run_polyglot_per_unit_code(eff_poly, code_id, poly_units, limits))
     return discrepancies
+
+
+@jezz_callable
+def collect_per_unit_discrepancies(
+    manifest: Annotated[ManifestDependencies, InstanceGuard(ManifestDependencies)],
+    units: Annotated[Sequence[InspectedUnit], InstanceGuard(Sequence)],
+    active_code_ids: Annotated[AbstractSet[IdentifierStr], InstanceGuard(AbstractSet)],
+    *,
+    polyglot_manifest: PolyglotManifest | None = None,
+    limits: ResolvedComplexityLimits | None = None,
+) -> Annotated[list[RawDiscrepancy], InstanceGuard(list)]:
+    """Run all per-unit static AST/CST/lexical/cohesion codes across ``units``."""
+    py_units, poly_units = _partition_inspected_units(units)
+    return _collect_per_unit_raw(
+        manifest, py_units, poly_units, active_code_ids, polyglot_manifest, limits
+    )
 
 
 def _collect_whole_graph_statutory_discrepancies(
@@ -772,13 +796,13 @@ class BuildingInspector:
     @jezz_callable
     def assemble_report(
         self,
-        permit: CodePermit,
-        detected_triggers: frozenset[CodeTrigger],
-        effective_ids: frozenset[IdentifierStr],
+        permit: Annotated[CodePermit, InstanceGuard(CodePermit)],
+        detected_triggers: Annotated[frozenset[CodeTrigger], InstanceGuard(frozenset)],
+        effective_ids: Annotated[frozenset[IdentifierStr], InstanceGuard(frozenset)],
         raw_discrepancies: Annotated[Sequence[RawDiscrepancy], InstanceGuard(Sequence)],
         unit_count: NonNegativeInt,
         reference_date: date,
-    ) -> InspectionReport:
+    ) -> Annotated[InspectionReport, InstanceGuard(InspectionReport)]:
         """Assemble an ``InspectionReport`` across bound statutory and custom definitions."""
         ctx = _ReportAssemblyCtx(
             detected_triggers=detected_triggers,
@@ -806,12 +830,13 @@ class BuildingInspector:
             *_collect_whole_graph_statutory_discrepancies(
                 units, py_units, poly_units, active_code_ids, profile
             ),
-            *collect_per_unit_discrepancies(
+            *_collect_per_unit_raw(
                 self.manifest,
-                units,
+                py_units,
+                poly_units,
                 per_unit_ids,
-                polyglot_manifest=self.polyglot_manifest,
-                limits=limits,
+                self.polyglot_manifest,
+                limits,
             ),
         ]
         refined = refine_discrepancies_with_call_flow(
@@ -830,15 +855,15 @@ class BuildingInspector:
     @jezz_callable
     def inspect_rough_in(
         self,
-        units: Annotated[Sequence[InspectedUnit], Field(max_length=100_000)],
+        units: Annotated[Sequence[InspectedUnit], InstanceGuard(Sequence)],
         *,
         permit: CodePermit | None = None,
         reference_date: date | None = None,
-    ) -> InspectionReport:
+    ) -> Annotated[InspectionReport, InstanceGuard(InspectionReport)]:
         """Run static AST/CST/graph/lexical rough-in inspection (BHV-18 VERIFY_STATIC)."""
         active_permit = permit or CodePermit.full_book(permit_id="PERMIT-ROUGH-IN")
         active_date = reference_date if reference_date is not None else datetime.now(UTC).date()
-        detected = detect_hazard_triggers(units)
+        detected = _detect_triggers_raw(units)
         triggered_ids = {c.code_id for c in codes_for_triggers(detected)}
         custom_ids = {
             s.definition.code_id
@@ -858,23 +883,24 @@ class BuildingInspector:
             limits=active_permit.effective_complexity_limits(),
             profile=active_permit.profile,
         )
-        return self.assemble_report(
-            active_permit, detected, static_ids, raw, len(units), active_date
+        ctx = _ReportAssemblyCtx(
+            detected, static_ids, len(units), active_date, self.custom_definitions()
         )
+        return _assemble_report_internal(active_permit, raw, ctx)
 
     @jezz_callable
     def inspect_final(
         self,
-        units: Annotated[Sequence[InspectedUnit], Field(max_length=100_000)],
+        units: Annotated[Sequence[InspectedUnit], InstanceGuard(Sequence)],
         *,
         permit: CodePermit | None = None,
         attestations: Annotated[Sequence[GateAttestation], Field(max_length=64)] = (),
         reference_date: date | None = None,
-    ) -> InspectionReport:
+    ) -> Annotated[InspectionReport, InstanceGuard(InspectionReport)]:
         """Run full rough-in + gate-attestation final inspection for occupancy certification."""
         active_permit = permit or CodePermit.full_book(permit_id="PERMIT-FINAL")
         active_date = reference_date if reference_date is not None else datetime.now(UTC).date()
-        detected = detect_hazard_triggers(units)
+        detected = _detect_triggers_raw(units)
         triggered_ids = {c.code_id for c in codes_for_triggers(detected)}
         custom_ids = {
             s.definition.code_id
@@ -894,9 +920,10 @@ class BuildingInspector:
         if "JBC-VRF-006" in effective_ids:
             raw.extend(check_vrf_006(attestations))
 
-        return self.assemble_report(
-            active_permit, detected, effective_ids, raw, len(units), active_date
+        ctx = _ReportAssemblyCtx(
+            detected, effective_ids, len(units), active_date, self.custom_definitions()
         )
+        return _assemble_report_internal(active_permit, raw, ctx)
 
 
 @jezz_callable

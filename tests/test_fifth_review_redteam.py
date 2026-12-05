@@ -663,7 +663,7 @@ def test_rt_06_tracemalloc_codes_inspection_within_watchdog_budget() -> None:
     insp_ms = (t3 - t2) / 1_000_000.0
     elapsed_ms = (t3 - t0) / 1_000_000.0
     assert report.ruling == OccupancyRuling.APPROVED
-    assert elapsed_ms < 28_000.0, (
+    assert elapsed_ms < 12_500.0, (
         f"total={elapsed_ms:.1f}ms init={init_ms:.1f}ms load={load_ms:.1f}ms insp={insp_ms:.1f}ms"
     )
 

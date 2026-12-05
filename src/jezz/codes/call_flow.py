@@ -103,6 +103,7 @@ class _SolvedCallFlow:
 
     index: _WorkspaceFlowIndex
     summaries: Mapping[CallableKey, CallableFlowSummary]
+    bundles_by_key: Mapping[CallableKey, _CallerEdgeBundle] = MappingProxyType({})
 
 
 @dataclass(frozen=True)
@@ -368,7 +369,7 @@ def _solve_summaries(index: _WorkspaceFlowIndex) -> _SolvedCallFlow:
 
     frozen = MappingProxyType(
         {
-            key: CallableFlowSummary(
+            key: CallableFlowSummary.model_construct(
                 file_path=index.nodes[key].file_path,
                 qualname=index.nodes[key].qualname,
                 language=index.nodes[key].language,
@@ -381,13 +382,19 @@ def _solve_summaries(index: _WorkspaceFlowIndex) -> _SolvedCallFlow:
             for key, m in mutable.items()
         }
     )
-    return _SolvedCallFlow(index=index, summaries=frozen)
+    bundles_map = MappingProxyType({b.key: b for b in active_bundles})
+    return _SolvedCallFlow(index=index, summaries=frozen, bundles_by_key=bundles_map)
 
 
 def _effective_tainted_vars(
     caller: ExtractedCallableFlow,
     solved: _SolvedCallFlow,
 ) -> tuple[frozenset[str], frozenset[str]]:
+    if not caller.call_assigns:
+        return (
+            caller.local_sql_vars,
+            frozenset() if caller.has_containment_guard else caller.local_uncontained_vars,
+        )
     sql_vars = set(caller.local_sql_vars)
     path_vars = set() if caller.has_containment_guard else set(caller.local_uncontained_vars)
     for lhs, cs in caller.call_assigns:
@@ -447,49 +454,15 @@ def _make_call_span(caller: ExtractedCallableFlow, cs: CallSiteFlowFact) -> Sour
     )
 
 
-def _emit_call_site_taint_findings(
+def _emit_forwarded_sink_findings(
     caller: ExtractedCallableFlow,
     cs: CallSiteFlowFact,
+    t_sum: CallableFlowSummary,
     eff_sql_vars: frozenset[str],
     eff_path_vars: frozenset[str],
     solved: _SolvedCallFlow,
 ) -> list[RawDiscrepancy]:
     out: list[RawDiscrepancy] = []
-    if cs.is_sql_sink and len(cs.args) > cs.sql_query_arg_index:
-        q_arg = cs.args[cs.sql_query_arg_index]
-        if _arg_carries_dynamic_sql(caller, q_arg, eff_sql_vars, solved):
-            out.append(
-                RawDiscrepancy(
-                    code_id="JBC-SEC-001",
-                    location=_make_call_span(caller, cs),
-                    message=(
-                        f"SQL sink '{cs.callee}()' receives inter-procedurally interpolated query."
-                    ),
-                    remediation="Return static SQL templates and bind parameters separately.",
-                )
-            )
-    if (
-        cs.is_path_sink
-        and cs.args
-        and _arg_carries_helper_uncontained_path(
-            caller, cs.args[0], eff_path_vars, solved, include_inline_param=False
-        )
-    ):
-        out.append(
-            RawDiscrepancy(
-                code_id="JBC-SEC-005",
-                location=_make_call_span(caller, cs),
-                message=(
-                    f"Sink '{cs.callee}()' receives uncontained path returned by helper call."
-                ),
-                remediation="Verify canonical root containment inside path helper before sink.",
-            )
-        )
-
-    target = _resolve_callee(caller, cs.callee, solved.index)
-    if target is None:
-        return out
-    t_sum = solved.summaries[target]
     for arg_idx, arg in enumerate(cs.args):
         if arg_idx in t_sum.sql_sink_param_indices and _arg_carries_dynamic_sql(
             caller, arg, eff_sql_vars, solved
@@ -517,6 +490,54 @@ def _emit_call_site_taint_findings(
                         f"'{t_sum.qualname}'."
                     ),
                     remediation="Anchor relative paths via ContainedPath/canonical root check.",
+                )
+            )
+    return out
+
+
+def _emit_call_site_taint_findings(
+    caller: ExtractedCallableFlow,
+    cs: CallSiteFlowFact,
+    target: CallableKey | None,
+    eff_sql_vars: frozenset[str],
+    eff_path_vars: frozenset[str],
+    solved: _SolvedCallFlow,
+) -> list[RawDiscrepancy]:
+    out: list[RawDiscrepancy] = []
+    if (
+        cs.is_sql_sink
+        and len(cs.args) > cs.sql_query_arg_index
+        and _arg_carries_dynamic_sql(caller, cs.args[cs.sql_query_arg_index], eff_sql_vars, solved)
+    ):
+        out.append(
+            RawDiscrepancy(
+                code_id="JBC-SEC-001",
+                location=_make_call_span(caller, cs),
+                message=f"SQL sink '{cs.callee}()' receives inter-procedurally interpolated query.",
+                remediation="Return static SQL templates and bind parameters separately.",
+            )
+        )
+    if (
+        cs.is_path_sink
+        and cs.args
+        and _arg_carries_helper_uncontained_path(
+            caller, cs.args[0], eff_path_vars, solved, include_inline_param=False
+        )
+    ):
+        out.append(
+            RawDiscrepancy(
+                code_id="JBC-SEC-005",
+                location=_make_call_span(caller, cs),
+                message=f"Sink '{cs.callee}()' receives uncontained path returned by helper call.",
+                remediation="Verify canonical root containment inside path helper before sink.",
+            )
+        )
+    if target is not None:
+        t_sum = solved.summaries[target]
+        if t_sum.sql_sink_param_indices or t_sum.path_sink_param_indices:
+            out.extend(
+                _emit_forwarded_sink_findings(
+                    caller, cs, t_sum, eff_sql_vars, eff_path_vars, solved
                 )
             )
     return out
@@ -550,6 +571,20 @@ def _is_satisfied_by_interprocedural_guard(
     return False
 
 
+def _iter_caller_taint_findings(
+    key: CallableKey, caller: ExtractedCallableFlow, solved: _SolvedCallFlow
+) -> list[RawDiscrepancy]:
+    bundle = solved.bundles_by_key.get(key)
+    tgt_by_cs = {id(c): t for c, t in bundle.call_edges} if bundle is not None else {}
+    eff_sql, eff_path = _effective_tainted_vars(caller, solved)
+    hits: list[RawDiscrepancy] = []
+    for cs in caller.call_sites:
+        tgt = tgt_by_cs.get(id(cs))
+        if cs.is_sql_sink or cs.is_path_sink or tgt is not None:
+            hits.extend(_emit_call_site_taint_findings(caller, cs, tgt, eff_sql, eff_path, solved))
+    return hits
+
+
 def _append_interprocedural_taint_findings(
     solved: _SolvedCallFlow,
     refined: list[RawDiscrepancy],
@@ -559,15 +594,14 @@ def _append_interprocedural_taint_findings(
     seen_sites = {(d.code_id, d.location.file_path, d.location.line) for d in refined}
     for key in sorted(solved.index.nodes):
         caller = solved.index.nodes[key]
-        if target_paths is not None and caller.file_path not in target_paths:
+        in_scope = target_paths is None or caller.file_path in target_paths
+        if not caller.call_sites or not in_scope:
             continue
-        eff_sql, eff_path = _effective_tainted_vars(caller, solved)
-        for cs in caller.call_sites:
-            for item in _emit_call_site_taint_findings(caller, cs, eff_sql, eff_path, solved):
-                site_key = (item.code_id, item.location.file_path, item.location.line)
-                if item.code_id in active_code_ids and site_key not in seen_sites:
-                    seen_sites.add(site_key)
-                    refined.append(item)
+        for item in _iter_caller_taint_findings(key, caller, solved):
+            site_key = (item.code_id, item.location.file_path, item.location.line)
+            if item.code_id in active_code_ids and site_key not in seen_sites:
+                seen_sites.add(site_key)
+                refined.append(item)
 
 
 @jezz_callable
@@ -582,14 +616,19 @@ def build_workspace_call_flow(
     return WorkspaceCallFlow(summaries=ordered)
 
 
+type _GOptStrSet = Annotated[
+    AbstractSet[IdentifierStr] | None, InstanceGuard((AbstractSet, type(None)))
+]
+
+
 @jezz_callable
 def refine_discrepancies_with_call_flow(
     all_units: Annotated[Sequence[InspectedUnit], InstanceGuard(Sequence)],
     discrepancies: Annotated[Sequence[RawDiscrepancy], InstanceGuard(Sequence)],
-    active_code_ids: Annotated[AbstractSet[IdentifierStr], WIRE_FROZENSET_VALIDATOR],
+    active_code_ids: Annotated[AbstractSet[IdentifierStr], InstanceGuard(AbstractSet)],
     *,
-    target_paths: Annotated[AbstractSet[IdentifierStr], WIRE_FROZENSET_VALIDATOR] | None = None,
-) -> list[RawDiscrepancy]:
+    target_paths: _GOptStrSet = None,
+) -> Annotated[list[RawDiscrepancy], InstanceGuard(list)]:
     """Propagate inter-procedural SEC-001/005 taint and DBC-001/004/005 validator guards."""
     relevant = {"JBC-SEC-001", "JBC-SEC-005", "JBC-DBC-001", "JBC-DBC-004", "JBC-DBC-005"}
     if not all_units or not (active_code_ids & relevant):

@@ -45,13 +45,7 @@ _MEMBER_CONTAINERS: Final[frozenset[str]] = frozenset(
 
 
 def _is_utf8_scalar_str(val: str) -> bool:
-    if val.isascii():
-        return True
-    try:
-        val.encode("utf-8")
-        return True
-    except UnicodeEncodeError:
-        return False
+    return val.isascii() or not any(0xD800 <= ord(ch) <= 0xDFFF for ch in val)
 
 
 def _scrub_lone_surrogates(val: object) -> object:
@@ -249,19 +243,12 @@ def _resolve_dict_lookup_target(
 
 
 def _resolve_getattr_call(
-    call: ast.Call,
-    aliases: Mapping[str, str],
-    str_vars: Mapping[str, str],
-    remaining_depth: int,
+    c: ast.Call, al: Mapping[str, str], sv: Mapping[str, str], remaining_depth: int
 ) -> str:
-    if call.keywords or len(call.args) not in {2, 3}:
+    if c.keywords or len(c.args) not in {2, 3}:
         return "getattr"
-    base = _resolve_expr_canonical(
-        call.args[0], aliases, str_vars, remaining_depth=remaining_depth - 1
-    )
-    hit = _resolve_dict_lookup_target(
-        base, _extract_const_str_arg(call, 1, None, str_vars), aliases
-    )
+    base = _resolve_expr_canonical(c.args[0], al, sv, remaining_depth=remaining_depth - 1)
+    hit = _resolve_dict_lookup_target(base, _extract_const_str_arg(c, 1, None, sv), al)
     return hit or "getattr"
 
 
@@ -478,11 +465,15 @@ def _build_symbol_aliases_raw(
     sv: Mapping[str, str] = MappingProxyType({}),
     base: Mapping[str, str] = MappingProxyType({}),
 ) -> Mapping[str, str]:
-    aliases: dict[str, str] = dict(base)
-    rebinds = [p for n in nodes for p in _extract_symbol_rebinds(n)]
-    for node in nodes:
-        _record_import_aliases(node, aliases, pkg)
-    _propagate_rebinds(rebinds, aliases, sv)
+    aliases, rebinds = dict(base), list[tuple[str, ast.expr]]()
+    reb_t, imp_t = (ast.Assign, ast.AnnAssign, ast.NamedExpr), (ast.Import, ast.ImportFrom)
+    for n in nodes:
+        if isinstance(n, reb_t):
+            rebinds.extend(_extract_symbol_rebinds(n))
+        elif isinstance(n, imp_t):
+            _record_import_aliases(n, aliases, pkg)
+    if rebinds:
+        _propagate_rebinds(rebinds, aliases, sv)
     return MappingProxyType(
         {k: v for k, v in aliases.items() if 1 <= len(k) <= 256 and _is_utf8_scalar_str(v)}
     )
@@ -684,14 +675,14 @@ def is_abstract_or_overload(ctx: _GCtx) -> bool:
 
 def _iter_local_scope_raw(root: ast.AST) -> Iterator[ast.AST]:
     stack: list[ast.AST] = list(ast.iter_child_nodes(root))
+    nested = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
     budget = LoopBudget(max_steps=_MAX_SCOPE_WALK)
     while stack:
         budget.tick()
         current = stack.pop()
         yield current
-        if isinstance(current, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
-            continue
-        stack.extend(ast.iter_child_nodes(current))
+        if not isinstance(current, nested):
+            stack.extend(ast.iter_child_nodes(current))
 
 
 def _collect_local_scope_nodes(root: ast.AST) -> tuple[ast.AST, ...]:
@@ -735,11 +726,12 @@ class _UnitCollector(ast.NodeVisitor):
 
     def visit(self, node: ast.AST) -> None:
         with self._budget:
-            if isinstance(node, ast.If | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
+            if isinstance(node, (ast.If, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
                 super().visit(node)
                 return
+            stmt_like = (ast.stmt, ast.ExceptHandler, ast.match_case)
             for c in ast.iter_child_nodes(node):
-                if isinstance(c, ast.stmt | ast.ExceptHandler | ast.match_case):
+                if isinstance(c, stmt_like):
                     self.visit(c)
 
     def visit_If(self, node: ast.If) -> None:
@@ -821,23 +813,27 @@ def _extract_partial_spec(
     sym_aliases: Mapping[str, str],
     str_vars: Mapping[str, str],
 ) -> PartialSpec | None:
-    if len(call.args) == 0:
+    fn = call.func
+    if not call.args or (
+        isinstance(fn, ast.Name)
+        and fn.id != "partial"
+        and fn.id not in sym_aliases
+        and fn.id not in str_vars
+    ):
         return None
-    fn_canon = _resolve_expr_canonical(call.func, sym_aliases, str_vars, remaining_depth=16)
-    if fn_canon not in {"functools.partial", "partial"}:
+    canon = _resolve_expr_canonical(fn, sym_aliases, str_vars, remaining_depth=16)
+    if canon not in {"functools.partial", "partial"}:
         return None
     first = call.args[0]
-    base_p = p_calls.get(id(first)) or (
-        p_vars.get(first.id) if isinstance(first, ast.Name) else None
-    )
-    target = (
-        base_p.target_callee
-        if base_p
+    base = p_calls.get(id(first)) or (p_vars.get(first.id) if isinstance(first, ast.Name) else None)
+    tgt = (
+        base.target_callee
+        if base
         else _resolve_expr_canonical(first, sym_aliases, str_vars, remaining_depth=16)
     )
-    merged_args = (*(base_p.args if base_p else ()), *call.args[1:])[:64]
-    merged_kws = (*(base_p.keywords if base_p else ()), *call.keywords)[:64]
-    return PartialSpec(target, merged_args, merged_kws)
+    args = (*(base.args if base else ()), *call.args[1:])[:64]
+    kws = (*(base.keywords if base else ()), *call.keywords)[:64]
+    return PartialSpec(tgt, args, kws)
 
 
 def _collect_partial_specs(
@@ -846,17 +842,21 @@ def _collect_partial_specs(
     p_vars: dict[str, PartialSpec] = {}
     p_calls: dict[int, PartialSpec] = {}
     rebinds: list[tuple[str, ast.expr]] = []
+    reb_t = (ast.Assign, ast.AnnAssign, ast.NamedExpr)
     for node in ordered_nodes:
-        rebinds.extend(_extract_symbol_rebinds(node))
-        if isinstance(node, ast.Call) and (
+        if isinstance(node, reb_t):
+            rebinds.extend(_extract_symbol_rebinds(node))
+        elif isinstance(node, ast.Call) and (
             spec := _extract_partial_spec(node, p_calls, p_vars, sym_aliases, str_vars)
         ):
             p_calls[id(node)] = spec
+    if not p_calls:
+        return p_vars, p_calls
     for _ in range(3):
         for lhs, rhs in rebinds:
             if id(rhs) in p_calls:
                 p_vars[lhs] = p_calls[id(rhs)]
-            if id(rhs) not in p_calls and isinstance(rhs, ast.Name) and rhs.id in p_vars:
+            elif isinstance(rhs, ast.Name) and rhs.id in p_vars:
                 p_vars[lhs] = p_vars[rhs.id]
     return p_vars, p_calls
 
@@ -942,40 +942,37 @@ def _build_unit_bindings(
 ) -> PythonUnitBindings:
     is_init = file_path.replace("\\", "/").endswith("/__init__.py") or file_path == "__init__.py"
     mod_parts = mod_name.split(".") if mod_name else []
-    pkg_parts = mod_parts if is_init else mod_parts[:-1]
+    pkg = mod_parts if is_init else mod_parts[:-1]
     top_nodes = iter_python_scope_nodes(tree)
     top_snap, all_snap = (
         collect_python_container_bindings(top_nodes),
         collect_python_container_bindings(ordered_nodes),
     )
-    sym_aliases = _build_symbol_aliases_raw(top_nodes, pkg_parts, top_snap.str_vars)
-    call_callees: dict[int, str] = {}
+    sym_al = _build_symbol_aliases_raw(top_nodes, pkg, top_snap.str_vars)
+    callees: dict[int, str] = {}
     p_vars: dict[str, PartialSpec] = {}
     p_calls: dict[int, PartialSpec] = {}
-    _record_scope_callees(top_nodes, sym_aliases, top_snap, call_callees, p_vars, p_calls)
-    snap_by_q: dict[str, ContainerBindingSnapshot] = {}
-    alias_by_q: dict[str, Mapping[str, str]] = {}
-    scoped_ctxs: dict[int, _ScopedCtx] = {}
+    _record_scope_callees(top_nodes, sym_al, top_snap, callees, p_vars, p_calls)
+    snap_q: dict[str, ContainerBindingSnapshot] = {}
+    alias_q: dict[str, Mapping[str, str]] = {}
+    scoped: dict[int, _ScopedCtx] = {}
     for cctx in callables:
         pq = cctx.qualname.rsplit(".", 1)[0] if "." in cctx.qualname else ""
         fn_nodes = iter_python_scope_nodes(cctx.node)
-        shadowed = collect_local_shadowed_names(cctx.node, fn_nodes)
-        fn_snap = merge_scoped_container_bindings(snap_by_q.get(pq, top_snap), cctx.node, fn_nodes)
-        base_al = {k: v for k, v in alias_by_q.get(pq, sym_aliases).items() if k not in shadowed}
-        fn_al = _build_symbol_aliases_raw(fn_nodes, pkg_parts, fn_snap.str_vars, base_al)
-        snap_by_q[cctx.qualname], alias_by_q[cctx.qualname] = fn_snap, fn_al
-        scoped_ctxs[id(cctx.node)] = (fn_nodes, fn_snap, fn_al)
-        _record_scope_callees(fn_nodes, fn_al, fn_snap, call_callees, p_vars, p_calls)
+        sh = collect_local_shadowed_names(cctx.node, fn_nodes)
+        fn_snap = merge_scoped_container_bindings(
+            snap_q.get(pq, top_snap), cctx.node, fn_nodes, shadowed=sh
+        )
+        base_al = {k: v for k, v in alias_q.get(pq, sym_al).items() if k not in sh}
+        fn_al = _build_symbol_aliases_raw(fn_nodes, pkg, fn_snap.str_vars, base_al)
+        snap_q[cctx.qualname], alias_q[cctx.qualname] = fn_snap, fn_al
+        scoped[id(cctx.node)] = (fn_nodes, fn_snap, fn_al)
+        _record_scope_callees(fn_nodes, fn_al, fn_snap, callees, p_vars, p_calls)
     mp = MappingProxyType
-    sa, sv, dv, qv = sym_aliases, top_snap.str_vars, all_snap.dict_vars, top_snap.seq_vars
-    cc, pv, pc, ts, sc = (
-        mp(call_callees),
-        mp(p_vars),
-        mp(p_calls),
-        (top_nodes, top_snap),
-        mp(scoped_ctxs),
+    sa, sv, dv, qv = sym_al, top_snap.str_vars, all_snap.dict_vars, top_snap.seq_vars
+    return PythonUnitBindings(
+        sa, sv, dv, qv, mp(callees), mp(p_vars), mp(p_calls), (top_nodes, top_snap), mp(scoped)
     )
-    return PythonUnitBindings(sa, sv, dv, qv, cc, pv, pc, ts, sc)
 
 
 @jezz_callable

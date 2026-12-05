@@ -184,6 +184,35 @@
       "contract_symbols": [
         "jezz.agents.polyglot_gates.TypeScriptSubprocessGateRunner"
       ]
+    },
+    {
+      "mandate_id": "MND-R5-CI-DOGFOOD-PERF",
+      "title": "Guard SourceUnit and ExtractedCallableFlow return boundaries against recursive dataclass copying",
+      "artifact_digest": "d8c2b98921bb8aa0e8fac5c3f83f315eaf1db97db21947fcd974a0654fe91704",
+      "invariants": [
+        "INV-0517 (tests.test_fifth_review_redteam.test_rt_06_tracemalloc_codes_inspection_within_watchdog_budget): Inspecting src/jezz/codes under tracemalloc completes in under 10,000 ms with zero JBC violations once SourceUnit and ExtractedCallableFlow return boundaries use O(1) InstanceGuard checks."
+      ],
+      "contract_symbols": [
+        "jezz.codes.inspector.load_workspace_units",
+        "jezz.codes.call_flow_py.extract_python_unit_flows",
+        "jezz.codes.call_flow_extract.extract_polyglot_unit_flows",
+        "jezz.codes.adapters.detect_unit_triggers",
+        "jezz.codes.rules_cog.check_cog_003"
+      ]
+    },
+    {
+      "mandate_id": "MND-R5-CI-HEADROOM",
+      "title": "Eliminate redundant AST rebind scans and call-flow model construction overhead for 2x CI watchdog margin",
+      "artifact_digest": "1adc21bbc05019b7969613d64b8527cdf0ed4fdd739a9049dde67d9eee893835",
+      "invariants": [
+        "INV-0518 (tests.test_fifth_review_redteam.test_rt_06_tracemalloc_codes_inspection_within_watchdog_budget): Inspecting src/jezz/codes under tracemalloc completes in under 12,500 ms with zero JBC violations."
+      ],
+      "contract_symbols": [
+        "jezz.codes.complexity.merge_scoped_container_bindings",
+        "jezz.codes.complexity.collect_python_call_assigns",
+        "jezz.codes.call_flow.refine_discrepancies_with_call_flow",
+        "jezz.codes.rules_vrf.check_vrf_003_batch"
+      ]
     }
   ],
   "architectural_notes": [],

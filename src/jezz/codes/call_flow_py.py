@@ -3,7 +3,7 @@
 import ast
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Final
+from typing import Annotated, Final
 
 from jezz.codes.ast_utils import (
     CallableContext,
@@ -20,7 +20,7 @@ from jezz.codes.call_flow_extract import (
     sink_param_indices,
 )
 from jezz.codes.polyglot_ir import SupportedLanguage
-from jezz.guards import jezz_callable
+from jezz.guards import InstanceGuard, jezz_callable
 
 _PY_SQL_METHODS: Final[frozenset[str]] = frozenset(
     {"execute", "executemany", "executescript", "raw"}
@@ -405,7 +405,9 @@ def _extract_py_callable_flow(
 
 
 @jezz_callable
-def extract_python_unit_flows(unit: GuardedSourceUnit) -> tuple[ExtractedCallableFlow, ...]:
+def extract_python_unit_flows(
+    unit: GuardedSourceUnit,
+) -> Annotated[tuple[ExtractedCallableFlow, ...], InstanceGuard(tuple)]:
     """Extract per-callable inter-procedural flow seeds from a Python ``SourceUnit``."""
     aliases = _extract_py_import_aliases(unit)
     return tuple(_extract_py_callable_flow(unit, ctx, aliases) for ctx in unit.callables)
