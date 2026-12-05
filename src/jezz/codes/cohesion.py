@@ -5,6 +5,7 @@ from collections import deque
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from types import MappingProxyType
 from typing import Annotated, Final
 
@@ -956,17 +957,32 @@ def _collect_unbound_cls_muts(
         )
 
 
+_SUITE_TEST_DIRS: Final[frozenset[str]] = frozenset({"tests", "test", "__tests__", "benches"})
+
+
+@jezz_callable
+def is_suite_test_dir(file_path: IdentifierStr) -> bool:
+    """Return True iff ``file_path`` resides under a dedicated test-suite directory."""
+    raw_parts = PurePosixPath(file_path.replace("\\", "/")).parts[:-1]
+    parts = [p.lower() for p in raw_parts if p and p != "."]
+    if not parts or parts[0] in {"src", "cmd", "internal", "pkg"}:
+        return False
+    return bool(_SUITE_TEST_DIRS & set(parts))
+
+
 @jezz_callable
 def collect_external_attr_mutations(
     units: Annotated[Sequence[GuardedSourceUnit], Field(max_length=100_000)],
 ) -> ExternalAttrMutations:
-    """Scan non-test ``units`` for external attribute writes and reflective field mutations."""
+    """Scan production and targeted ``units`` for external and reflective field mutations."""
     unscoped: set[str] = set()
     cls_mut: dict[int, set[str]] = {}
     cls_method_mut: dict[tuple[int, str], set[str]] = {}
     wildcard = False
-    non_test = [u for u in units if not u.is_test_file]
-    for unit in non_test:
+    active = [u for u in units if not (u.is_test_file and is_suite_test_dir(u.file_path))] or list(
+        units
+    )
+    for unit in active:
         _record_unit_attr_writes(unit, unscoped, cls_mut, cls_method_mut)
         call_sv = _build_call_str_vars(unit)
         handled_fns: set[int] = set()
@@ -974,7 +990,7 @@ def collect_external_attr_mutations(
             sv = call_sv.get(id(call), unit.bindings.str_vars)
             wildcard = _record_reflective_call(unit, call, sv, unscoped, handled_fns) or wildcard
         wildcard = wildcard or _has_unescaped_reflective_refs(unit, handled_fns)
-    _collect_unbound_cls_muts(non_test, cls_method_mut, unscoped)
+    _collect_unbound_cls_muts(active, cls_method_mut, unscoped)
     return ExternalAttrMutations(
         unscoped_attrs=frozenset(unscoped),
         cls_self_mutated_attrs=MappingProxyType({k: frozenset(v) for k, v in cls_mut.items()}),

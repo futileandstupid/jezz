@@ -302,6 +302,20 @@
         "jezz.codes.inspector.BuildingInspector.from_workspace",
         "jezz.codes.polyglot_rules.check_polyglot_unit_code"
       ]
+    },
+    {
+      "mandate_id": "MND-R6-03",
+      "title": "Eliminate test-filename contract and external-mutation skipping in Z3 VCGen",
+      "artifact_digest": "d76dbd620dc108f6f9d4d32d8feab5e95f238c8e626569aa6b08c5beaf15e467",
+      "invariants": [
+        "INV-0606 (jezz.codes.smt.extract_workspace_obligations): extract_workspace_obligations and collect_external_attr_mutations evaluate every production module including src/**/ab_test.py and src/**/conftest.py plus explicit contract decorators across targeted units."
+      ],
+      "contract_symbols": [
+        "jezz.codes.smt.extract_workspace_obligations",
+        "jezz.codes.smt.extract_python_unit_obligations",
+        "jezz.codes.cohesion.collect_external_attr_mutations",
+        "jezz.codes.polyglot_ir.build_workspace_shared_contracts"
+      ]
     }
   ],
   "architectural_notes": [],
