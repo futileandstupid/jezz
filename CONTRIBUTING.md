@@ -5,7 +5,8 @@ Contributions to `jezz` are governed under **Permit-and-Contract Engineering (`P
 ## 1. Engineering Methodology & Framing Rules
 
 - **Invariants Over Unverified Prose:** Frame changes around falsifiable `DomainInvariant`s mapped to concrete AST/CST verification symbols and pairwise-disjoint `ModuleWriteScope`s—never Agile user stories or unverified prose task lists.
-- **Verification Bifurcation:**
+- **Verification Bifurcation & Mechanical Permit Lease:**
+  - Open an integrity-hashed `ActiveWorkPermit` via `uv run jezz permit open . --mandate <mandate.json>` (entering `INSTRUMENT_RED` when production `.py`/`.ts`/`.tsx`/`.rs`/`.go` modules are owned), attest `RED` failure via `uv run jezz permit verify-red .` to unlock `SYNTHESIZE_GREEN`, and seal via `uv run jezz permit seal .`.
   - **Defect Repair (`build_abductive_bugfix_graph`):** Author a deterministic reproduction test first and confirm failure against unmodified `main` prior to implementing the fix.
   - **Greenfield & Renovation (`build_greenfield_contract_first_graph`):** Define closed schemas (`extra="forbid"` / `.strict()`), runtime boundary guards (`@jezz_callable` / `@icontract`), and property-based `Hypothesis` suites upfront.
 - **Standing Structural Invariants:**
@@ -31,8 +32,10 @@ Every pull request must pass all statutory, symbolic, static, and dynamic gates 
 ```bash
 uv run ruff check . && uv run ruff format --check .
 uv run mypy .
-uv run jezz inspect .
-uv run jezz prove . --require-deductive
+uv run jezz inspect . --final --gate-timeout 300
+uv run jezz prove .
+uv run jezz prove templates/python --require-deductive
+uv run jezz prove . --symbol clamp_solver_timeout_ms --symbol compute_weighted_certified_score --require-deductive
 uv run pytest --cov=jezz --cov-fail-under=92
 npm --prefix packages/jezz-blueprint run typecheck && npm --prefix packages/jezz-blueprint test
 ```

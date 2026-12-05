@@ -137,3 +137,59 @@ def test_property_every_codebook_provision_has_anchor_in_reference_manual(code_i
     assert f"{{#{code_id.lower()}}}" in manual
     assert provision.title in manual
     assert provision.normative_rule in manual
+
+
+def _assert_v071_mcp_and_ci_parity() -> None:
+    mcp_src = read_bounded_text(ContainedPath.from_parts(REPO_ROOT, "src/jezz/mcp_server.py"))
+    assert "Read-only Model Context Protocol" not in mcp_src
+    for tool_id in (
+        "jbc_prove_contracts",
+        "pce_open_permit",
+        "jbc_onboard_custom_code",
+        "pce_record_observation",
+    ):
+        assert tool_id in mcp_src
+
+    plugin_src = read_bounded_text(ContainedPath.from_parts(REPO_ROOT, "src/jezz/plugin.py"))
+    rules_md = read_bounded_text(
+        ContainedPath.from_parts(REPO_ROOT, ".agents/plugins/jezz/rules/AGENTS.md")
+    )
+    skill_md = read_bounded_text(
+        ContainedPath.from_parts(REPO_ROOT, ".agents/plugins/jezz/skills/pce/SKILL.md")
+    )
+    assert rules_md in plugin_src
+    assert skill_md in plugin_src
+
+    for wf_rel in (".github/workflows/jbc-gate.yml", ".github/workflows/release.yml", "AGENTS.md"):
+        wf_txt = read_bounded_text(ContainedPath.from_parts(REPO_ROOT, wf_rel))
+        assert "compute_weighted_certified_score" in wf_txt or "all 18" in wf_txt
+
+
+def test_v071_documentation_mcp_ci_and_cad_blueprint_parity() -> None:
+    """INV-03004: Docs, 21-tool MCP metadata, 18-symbol Z3 gate, and CAD demo match v0.7.1."""
+    _assert_v071_mcp_and_ci_parity()
+
+    for doc_rel in (
+        "docs/index.md",
+        "docs/getting-started.md",
+        "docs/pillar-4-pydantic-ai-runtime.md",
+        "docs/whitepaper.md",
+    ):
+        txt = read_bounded_text(ContainedPath.from_parts(REPO_ROOT, doc_rel))
+        assert "14-tool" not in txt and "14 tools" not in txt and "14 read-only" not in txt
+        assert "14 structured tools" not in txt
+
+    for roadmap_rel in ("mkdocs.yml", "README.md", "docs/empirical-testing-roadmap.md"):
+        r_txt = read_bounded_text(ContainedPath.from_parts(REPO_ROOT, roadmap_rel))
+        assert "Tracks 1\u201331" not in r_txt and "Tracks 1-31" not in r_txt
+
+    pr_tpl = read_bounded_text(
+        ContainedPath.from_parts(REPO_ROOT, ".github/pull_request_template.md")
+    )
+    assert "run typecheck && test`" not in pr_tpl
+
+    cad_html = read_bounded_text(
+        ContainedPath.from_parts(REPO_ROOT, "docs/demo/jezz-blueprint.html")
+    )
+    assert "ActiveWorkPermit" in cad_html
+    assert "CompositeGradeCard" in cad_html

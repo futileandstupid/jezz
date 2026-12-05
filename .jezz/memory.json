@@ -247,6 +247,19 @@
       "contract_symbols": [
         "jezz.plugin.classify_shell_command"
       ]
+    },
+    {
+      "mandate_id": "MND-DOC-SYNC-071",
+      "title": "Synchronize v0.7.1 documentation, 21-tool MCP metadata, 18-symbol Z3 gate, and CAD demo",
+      "artifact_digest": "64b52581ae1dcce56e230b6b01898576eccf0054d62438ae963dac3fe72b8b18",
+      "invariants": [
+        "INV-03004 (tests.test_track30_docs_and_citations.test_v071_documentation_mcp_ci_and_cad_blueprint_parity): MCP server instructions, Pillar 4/index/whitepaper docs, CI Gate-6 18-callable Z3 proofs, contributor commands, Tracks 1-35 roadmap, and docs/demo/jezz-blueprint.html match live v0.7.1 codebase artifacts."
+      ],
+      "contract_symbols": [
+        "jezz.mcp_server.list_jbc_codes",
+        "jezz.mcp_blueprint.build_work_permit_mcp_tool_specs",
+        "jezz.plugin.initialize_jezz_workspace"
+      ]
     }
   ],
   "architectural_notes": [],

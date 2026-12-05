@@ -148,7 +148,7 @@ Consider a routine task: *"Implement an account transfer function."*
   4. **Silent Partial-Failure Corruption (`CWE-390`):** If query 2 fails after query 1 succeeds, `except Exception: pass` swallows the fault and vanishes money.
   5. **QA Theatre:** `test_transfer_funds` asserts `True`.
 
-**2. `jezz` (`PCE` + `JBC` v1.2) Outcome on the Exact Same Code:**
+**2. `jezz` (`PCE` + `JBC` v1.3) Outcome on the Exact Same Code:**
 `BuildingInspector` and `audit_pce_dossier` immediately issue a **`RED_TAG`** across **seven deterministic citations**—with zero LLM judgment involved:
 - `JBC-DBC-002` (unannotated `db`, `sender_id`, `recipient_id`, and return type)
 - `JBC-DBC-004` (missing `@jezz_callable` runtime signature/return breaker)

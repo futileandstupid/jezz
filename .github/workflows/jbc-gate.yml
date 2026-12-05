@@ -91,7 +91,8 @@ jobs:
             --symbol parse_env_uri \
             --symbol parse_keychain_uri \
             --symbol parse_op_uri \
-            --symbol parse_pass_uri
+            --symbol parse_pass_uri \
+            --symbol compute_weighted_certified_score
           uv run jezz prove templates/python --require-deductive
           uv run jezz prove templates/typescript --require-deductive
           uv run jezz prove templates/rust --require-deductive

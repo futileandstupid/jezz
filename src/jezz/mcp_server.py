@@ -1,4 +1,4 @@
-"""Read-only Model Context Protocol (MCP) statutory gate server for polyglot JBC v1.3 and PCE."""
+"""Workspace-jailed Model Context Protocol (MCP) statutory gate server for JBC v1.3 and PCE."""
 
 import asyncio
 import json
@@ -95,16 +95,18 @@ _READ_ONLY_ANNOTATIONS: Final[ToolAnnotations] = ToolAnnotations(
 )
 
 _SERVER_INSTRUCTIONS: Final[str] = (
-    "Jezz Software Building Code (JBC Edition 1.3) & Permit-and-Contract Engineering (PCE) "
-    "polyglot statutory gate server across Python (.py), TypeScript (.ts, .tsx), Rust (.rs), "
-    "and Go (.go). Use pce_start_intake and pce_seal_charter for greenfield/multi-slice "
-    "Phase 0/I project elicitation and charter sealing; use jbc_preview_source to validate "
-    "candidate source buffers in memory (including whole-workspace JBC-COG-003/006 topology "
-    "checks) before writing to disk; use jbc_inspect_differential or jbc_inspect_workspace for "
-    "Rough-In verification; use jbc_assess_lot_line for pre-flight package/compartment shear "
-    "checks; use jbc_query_ast_graph for workspace AST/CST import/call/symbol slices; use "
-    "jbc_get_code / jbc_list_codes for normative JBC provisions; and use "
-    "jbc_verify_behavior_graph and jbc_audit_dossier for Pillar 1 and Pillar 3 verification."
+    "Jezz Software Building Code (JBC Edition 1.3 + custom .jezz/codes/*.toml) & "
+    "Permit-and-Contract Engineering (PCE) 21-tool polyglot statutory gate server across "
+    "Python (.py), TypeScript (.ts, .tsx), Rust (.rs), and Go (.go). Use pce_start_intake and "
+    "pce_seal_charter for Phase 0/I intake and charter sealing; use pce_permit_status, "
+    "pce_open_permit, pce_verify_red_test, and pce_seal_permit for ActiveWorkPermit RED->GREEN "
+    "leases; use jbc_preview_source and jbc_prove_contracts to validate candidate buffers and "
+    "Z3 contract proofs before disk writes; use jbc_inspect_differential, jbc_inspect_workspace, "
+    "jbc_extract_blueprint, jbc_verify_blueprint_lvs, jbc_assess_lot_line, and jbc_query_ast_graph "
+    "for Rough-In, CAD/LVS, lot-line, and AST/CST analysis; use jbc_list_codes, jbc_get_code, "
+    "jbc_verify_custom_code, and jbc_onboard_custom_code for normative and custom provisions; and "
+    "use jbc_verify_behavior_graph, jbc_audit_dossier, and pce_record_observation for Pillar 1/3 "
+    "audits and orchestrator learnings."
 )
 
 type GuardedMcpServer = Annotated[MCPServer[object], InstanceGuard(MCPServer)]
@@ -896,8 +898,8 @@ def _register_statutory_tools(
     specs: tuple[tuple[str, str, str, Callable[..., object]], ...] = (
         (
             "jbc_list_codes",
-            "List JBC Edition 1.3 Building Codes",
-            "List JBC v1.3 provisions filtered optionally by CodeArticle or CodeTrigger.",
+            "List JBC Edition 1.3 & Custom Building Codes",
+            "List JBC v1.3 and custom provisions filtered by CodeArticle or CodeTrigger.",
             list_fn,
         ),
         (
