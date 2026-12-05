@@ -358,6 +358,17 @@
         "jezz.codes.polyglot_go_hazards.scan_go_cst_hazards",
         "jezz.codes.dep_graph.has_shell_exec_vector"
       ]
+    },
+    {
+      "mandate_id": "MND-R6-07",
+      "title": "Exclude destructuring LHS patterns from TS sink-ref scan and align legacy SEC-001 test counts",
+      "artifact_digest": "595242e952e0f775a9ff7f0dc0f043a782d0fd264ba59d3ae95ddc3105dc5341",
+      "invariants": [
+        "INV-0612 (jezz.codes.polyglot_ts_hazards.scan_typescript_cst_hazards): scan_typescript_cst_hazards skips destructuring pattern LHS bindings while catching value-position sink references, and all full-suite SEC-001 and doc tests pass."
+      ],
+      "contract_symbols": [
+        "jezz.codes.polyglot_ts_hazards.scan_typescript_cst_hazards"
+      ]
     }
   ],
   "architectural_notes": [],

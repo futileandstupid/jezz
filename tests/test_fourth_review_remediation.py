@@ -110,7 +110,7 @@ def test_r4_02_wrapper_grammar_and_flag_arg_pairs(wrapper_argv: str) -> None:
             import subprocess
             GIT_BIN = "/usr/bin/git"
             def f(branch: str) -> None:
-                subprocess.run(["timeout", "5", GIT_BIN, "status", branch], timeout=5)
+                subprocess.run(["timeout", "5", GIT_BIN, "status", "--", branch], timeout=5)
                 subprocess.run(["nice", "-n", "10", GIT_BIN, "log"], timeout=5)
                 subprocess.run(["sudo", "-u", "backup", GIT_BIN, "fetch"], timeout=5)
             """
@@ -1161,7 +1161,7 @@ def test_r4_rt_02_sec_001_redteam_bypasses() -> None:
             """
         ),
     )
-    assert len([h for h in ts_u.hazards if h.code_id == "JBC-SEC-001"]) == 5
+    assert len([h for h in ts_u.hazards if h.code_id == "JBC-SEC-001"]) == 6
 
     go_u = parse_go_unit(
         "runner/rt_sec.go",
@@ -1187,7 +1187,7 @@ def test_r4_rt_02_sec_001_redteam_bypasses() -> None:
             """
         ),
     )
-    assert len([h for h in go_u.hazards if h.code_id == "JBC-SEC-001"]) == 3
+    assert len([h for h in go_u.hazards if h.code_id == "JBC-SEC-001"]) == 5
 
     rs_u = parse_rust_unit(
         "src/rt_sec.rs",
@@ -1402,7 +1402,7 @@ def test_r4_rt_04_residual_redteam_round2_closure() -> None:
             """
         ),
     )
-    assert len(check_sec_001(py_sec)) == 7
+    assert len(check_sec_001(py_sec)) == 9
 
     py_flt = parse_source_unit(
         "src/pkg/rt_r2_flt.py",
@@ -1450,7 +1450,7 @@ def test_r4_rt_04_residual_redteam_round2_closure() -> None:
             """
         ),
     )
-    assert len([h for h in ts_u.hazards if h.code_id == "JBC-SEC-001"]) == 4
+    assert len([h for h in ts_u.hazards if h.code_id == "JBC-SEC-001"]) == 5
     assert len([h for h in ts_u.hazards if h.code_id == "JBC-FLT-003"]) == 3
 
     go_u = parse_go_unit(

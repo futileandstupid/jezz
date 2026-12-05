@@ -200,7 +200,7 @@ def test_v071_documentation_mcp_ci_and_cad_blueprint_parity() -> None:
 
 
 def test_round6_security_allowlist_and_pretool_governance_documented() -> None:
-    """INV-0610: Docs cover [sec_001.allowed_binaries], permit_open_decision, and supervisor lock."""
+    """INV-0610: Docs cover [sec_001.allowed_binaries], permit_open_decision, & supervisor lock."""
     cli_ref = read_bounded_text(
         ContainedPath.from_parts(REPO_ROOT, "docs/cli-and-mcp-reference.md")
     )

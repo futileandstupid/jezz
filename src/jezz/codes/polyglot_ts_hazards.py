@@ -913,7 +913,7 @@ _TS_ALL_SINK_REFS: Final[frozenset[str]] = (
 )
 _TS_SKIP_REF_PARENTS: Final[frozenset[str]] = frozenset(
     {"import_specifier", "import_clause", "namespace_import", "export_specifier"}
-)
+) | frozenset({"pair_pattern", "object_pattern", "array_pattern"})
 
 
 def _is_ts_non_callee_pos(node: ts.Node) -> bool:
