@@ -933,10 +933,8 @@ def _is_ts_non_callee_pos(node: ts.Node) -> bool:
     return not (p.type == "pair" and p.child_by_field_name("key") == node)
 
 
-def _check_ts_sink_ref_node(
-    file_path: str, node: ts.Node, env: TsExecEnv, is_test: bool
-) -> list[RawDiscrepancy]:
-    if is_test or not _is_ts_non_callee_pos(node):
+def _check_ts_sink_ref_node(file_path: str, node: ts.Node, env: TsExecEnv) -> list[RawDiscrepancy]:
+    if not _is_ts_non_callee_pos(node):
         return []
     resolved = canonical_ts_expr(node, env)
     if resolved not in _TS_ALL_SINK_REFS:
@@ -987,7 +985,7 @@ def scan_typescript_cst_hazards(
             out.extend(_check_ts_new_node(file_path, node, env))
             continue
         if node.type in {"identifier", "member_expression"}:
-            out.extend(_check_ts_sink_ref_node(file_path, node, env, is_test))
+            out.extend(_check_ts_sink_ref_node(file_path, node, env))
         scanner = _TS_NODE_SCANNERS.get(node.type)
         if scanner is not None:
             out.extend(scanner(file_path, node, is_test))

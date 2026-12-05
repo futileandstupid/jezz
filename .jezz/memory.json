@@ -332,6 +332,32 @@
         "jezz.methodology.mandate.partition_permit_paths",
         "jezz.mcp_charter.open_work_permit"
       ]
+    },
+    {
+      "mandate_id": "MND-R6-05",
+      "title": "Re-calibrate 12-repository brownfield lockfile, enforce CI strict-metrics gate, and sync docs",
+      "artifact_digest": "cbd91e2016ed4defbb10a95b9dcb8857dd2ac0e45a8247c0d74683313f41b87a",
+      "invariants": [
+        "INV-0610 (benchmarks.reproduce_brownfield.run_brownfield_reproduction): run_brownfield_reproduction matches recorded_units, recorded_loc, and recorded_life_safety across all 12 SHA-pinned repositories with exit code 0 under --strict-metrics."
+      ],
+      "contract_symbols": [
+        "benchmarks.reproduce_brownfield.run_brownfield_reproduction",
+        "benchmarks.verify_published_claims.verify_all_claims"
+      ]
+    },
+    {
+      "mandate_id": "MND-R6-06",
+      "title": "Fix CST parent-walk LoopBudget exhaustion on deep Rust ASTs and sync brownfield lockfile",
+      "artifact_digest": "0423a4e4493e3c3d643145ffcef0de428fd7ababb09dbe17f10aff188415622b",
+      "invariants": [
+        "INV-0611 (jezz.codes.polyglot_rust_hazards.scan_rust_cst_hazards): scan_rust_cst_hazards inspects deeply nested Rust CSTs (> 32 ancestor levels) without raising BudgetExceededError and flags first-class sink references across production and test files."
+      ],
+      "contract_symbols": [
+        "jezz.codes.polyglot_rust_hazards.scan_rust_cst_hazards",
+        "jezz.codes.polyglot_ts_hazards.scan_typescript_cst_hazards",
+        "jezz.codes.polyglot_go_hazards.scan_go_cst_hazards",
+        "jezz.codes.dep_graph.has_shell_exec_vector"
+      ]
     }
   ],
   "architectural_notes": [],

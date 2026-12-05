@@ -655,7 +655,7 @@ def _append_rs_chain_arg_tokens(
     tokens: list[str | None],
 ) -> ts.Node:
     curr = root_expr
-    budget = LoopBudget(max_steps=32)
+    budget = LoopBudget(max_steps=2048)
     while curr.parent is not None:
         budget.tick()
         nxt = _next_rs_chained_call(curr)
@@ -678,7 +678,7 @@ def _is_rs_receiver_after(sub: ts.Node, ident: str, min_byte: int) -> bool:
 
 def _extract_rs_split_cmd_binding(chain_top: ts.Node) -> tuple[str, int]:
     cur = chain_top.parent
-    budget = LoopBudget(max_steps=32)
+    budget = LoopBudget(max_steps=2048)
     while cur is not None and cur.type in {
         "block",
         "parenthesized_expression",
@@ -755,7 +755,7 @@ def _rs_cmd_waits_without_timeout(call: ts.Node) -> bool:
         return False
     chain_top = call
     cur = call.parent
-    budget = LoopBudget(max_steps=32)
+    budget = LoopBudget(max_steps=2048)
     while cur is not None and cur.type in {
         "field_expression",
         "call_expression",
@@ -906,7 +906,7 @@ _RS_SINK_REFS: Final[frozenset[str]] = _RS_COMMAND_CTORS | _RS_BANNED_FFI_CALLS
 
 def _is_rs_in_use_decl(node: ts.Node) -> bool:
     cur = node.parent
-    budget = LoopBudget(max_steps=16)
+    budget = LoopBudget(max_steps=4096)
     while cur is not None:
         budget.tick()
         if cur.type == "use_declaration":
@@ -915,11 +915,9 @@ def _is_rs_in_use_decl(node: ts.Node) -> bool:
     return False
 
 
-def _check_rs_sink_ref_node(
-    file_path: str, node: ts.Node, env: _RsExecEnv, in_test: bool
-) -> list[RawDiscrepancy]:
+def _check_rs_sink_ref_node(file_path: str, node: ts.Node, env: _RsExecEnv) -> list[RawDiscrepancy]:
     p = node.parent
-    if in_test or p is None or p.type == "scoped_identifier" or _is_rs_in_use_decl(node):
+    if p is None or p.type == "scoped_identifier":
         return []
     if p.type == "call_expression" and p.child_by_field_name("function") == node:
         return []
@@ -933,7 +931,7 @@ def _check_rs_sink_ref_node(
     if node.type == "identifier" and node_text(node).strip() not in env.aliases:
         return []
     resolved = _resolve_rs_alias_str(re.sub(r"\s+", "", node_text(node)), env.aliases).lstrip(":")
-    if resolved not in _RS_SINK_REFS:
+    if resolved not in _RS_SINK_REFS or _is_rs_in_use_decl(node):
         return []
     msg = f"Sink '{resolved}' referenced as a first-class callable."
     rem = "Invoke process/FFI APIs directly with statically verified arguments."
@@ -986,7 +984,7 @@ def scan_rust_cst_hazards(
             out.extend(_check_rs_call_node(file_path, node, in_test, env))
             continue
         if node.type in {"scoped_identifier", "identifier"}:
-            out.extend(_check_rs_sink_ref_node(file_path, node, env, in_test))
+            out.extend(_check_rs_sink_ref_node(file_path, node, env))
         scanner = _RS_NODE_SCANNERS.get(node.type)
         if scanner is not None:
             out.extend(scanner(file_path, node, in_test))

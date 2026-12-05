@@ -269,3 +269,13 @@ def test_property_sunset_variance_ruling_flips_strictly_after_expiry(delta_days:
         OccupancyRuling.APPROVED_WITH_VARIANCES if probe_date <= expiry else OccupancyRuling.RED_TAG
     )
     assert rep.ruling == expected
+
+
+def test_jbc_gate_ci_enforces_brownfield_strict_metrics_and_claims_verifier() -> None:
+    """INV-0610: jbc-gate.yml gates PRs on brownfield --strict-metrics and claims verification."""
+    wf_txt = read_bounded_text(
+        ContainedPath.from_parts(REPO_ROOT, ".github/workflows/jbc-gate.yml")
+    )
+    assert "benchmarks/reproduce_brownfield.py" in wf_txt
+    assert "--strict-metrics" in wf_txt
+    assert "benchmarks/verify_published_claims.py" in wf_txt

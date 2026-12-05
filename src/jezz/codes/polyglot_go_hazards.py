@@ -877,11 +877,9 @@ def _check_go_cmd_composite_node(
 _GO_SINK_REFS: Final[frozenset[str]] = GO_EXEC_ARGV_CALLS | {"exec.Command", "exec.CommandContext"}
 
 
-def _check_go_sink_ref_node(
-    file_path: str, node: ts.Node, env: _GoExecEnv, is_test: bool
-) -> list[RawDiscrepancy]:
+def _check_go_sink_ref_node(file_path: str, node: ts.Node, env: _GoExecEnv) -> list[RawDiscrepancy]:
     p = node.parent
-    if is_test or p is None or p.type in {"selector_expression", "import_spec"}:
+    if p is None or p.type in {"selector_expression", "import_spec"}:
         return []
     if p.type == "call_expression" and p.child_by_field_name("function") == node:
         return []
@@ -987,7 +985,7 @@ def scan_go_cst_hazards(
             out.extend(_check_go_cmd_composite_node(file_path, node, env))
             continue
         if node.type in {"selector_expression", "identifier"}:
-            out.extend(_check_go_sink_ref_node(file_path, node, env, is_test))
+            out.extend(_check_go_sink_ref_node(file_path, node, env))
         if node.type == "assignment_statement":
             out.extend(_check_go_cmd_field_mut(file_path, node, env))
         scanner = _GO_NODE_SCANNERS.get(node.type)

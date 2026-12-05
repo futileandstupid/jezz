@@ -466,7 +466,7 @@ def _scan_wrapper_flags(
     pos = start_pos
     used_cpu = False
     split_extra: tuple[str, ...] = ()
-    budget = LoopBudget(max_steps=64)
+    budget = LoopBudget(max_steps=max(64, len(tokens) + 16))
     while pos < len(tokens) and tokens[pos] != "--":
         budget.tick()
         advance, is_cpu, extra = _step_wrapper_option(stem, val_flags, tokens, pos)
@@ -500,7 +500,7 @@ def _advance_past_wrappers(
 ) -> tuple[int, tuple[BoundedText | None, ...]]:
     cur_tokens: tuple[BoundedText | None, ...] = tuple(tokens)
     idx = 0
-    budget = LoopBudget(max_steps=128)
+    budget = LoopBudget(max_steps=max(128, len(tokens) * 2 + 16))
     while idx < len(cur_tokens):
         budget.tick()
         step = _consume_single_wrapper(cur_tokens, idx)
@@ -517,7 +517,7 @@ def _advance_past_wrappers(
 
 def _skip_py_interpreter_flags(rest: Sequence[BoundedText | None]) -> int:
     pos = 0
-    budget = LoopBudget(max_steps=64)
+    budget = LoopBudget(max_steps=max(64, len(rest) + 16))
     while pos < len(rest):
         budget.tick()
         tok = rest[pos]
@@ -790,7 +790,7 @@ def _step_git_pre_flag(s: str, rest: Sequence[BoundedText | None], pos: int) -> 
 
 def _is_unsafe_git_exec(rest: Sequence[BoundedText | None]) -> bool:
     pos = 0
-    budget = LoopBudget(max_steps=64)
+    budget = LoopBudget(max_steps=max(64, len(rest) + 16))
     while pos < len(rest):
         budget.tick()
         tok = rest[pos]
@@ -851,7 +851,7 @@ def _is_unsafe_policy_binary(spec: BinaryExecSpec, rest: Sequence[BoundedText | 
         if not rest or rest[0] is None or rest[0].strip() not in spec.allowed_subcommands:
             return True
         pos = 1
-    budget = LoopBudget(max_steps=512)
+    budget = LoopBudget(max_steps=max(512, len(rest) + 16))
     while pos < len(rest):
         budget.tick()
         step = _step_policy_token(spec, rest, pos)

@@ -151,14 +151,18 @@ def _assert_v071_mcp_and_ci_parity() -> None:
         assert tool_id in mcp_src
 
     plugin_src = read_bounded_text(ContainedPath.from_parts(REPO_ROOT, "src/jezz/plugin.py"))
+    dossier_src = read_bounded_text(
+        ContainedPath.from_parts(REPO_ROOT, "src/jezz/methodology/dossier.py")
+    )
     rules_md = read_bounded_text(
         ContainedPath.from_parts(REPO_ROOT, ".agents/plugins/jezz/rules/AGENTS.md")
     )
     skill_md = read_bounded_text(
         ContainedPath.from_parts(REPO_ROOT, ".agents/plugins/jezz/skills/pce/SKILL.md")
     )
-    assert rules_md in plugin_src
-    assert skill_md in plugin_src
+    combined_bundle_src = f"{plugin_src}\n{dossier_src}"
+    assert rules_md in combined_bundle_src
+    assert skill_md in combined_bundle_src
 
     for wf_rel in (".github/workflows/jbc-gate.yml", ".github/workflows/release.yml", "AGENTS.md"):
         wf_txt = read_bounded_text(ContainedPath.from_parts(REPO_ROOT, wf_rel))
@@ -193,3 +197,22 @@ def test_v071_documentation_mcp_ci_and_cad_blueprint_parity() -> None:
     )
     assert "ActiveWorkPermit" in cad_html
     assert "CompositeGradeCard" in cad_html
+
+
+def test_round6_security_allowlist_and_pretool_governance_documented() -> None:
+    """INV-0610: Docs cover [sec_001.allowed_binaries], permit_open_decision, and supervisor lock."""
+    cli_ref = read_bounded_text(
+        ContainedPath.from_parts(REPO_ROOT, "docs/cli-and-mcp-reference.md")
+    )
+    p2_doc = read_bounded_text(
+        ContainedPath.from_parts(REPO_ROOT, "docs/pillar-2-building-codes.md")
+    )
+    p4_doc = read_bounded_text(
+        ContainedPath.from_parts(REPO_ROOT, "docs/pillar-4-pydantic-ai-runtime.md")
+    )
+    assert "permit_open_decision" in cli_ref
+    assert "JEZZ_PERMIT_SUPERVISOR_LOCK" in cli_ref
+    assert "sec_001.allowed_binaries" in p2_doc
+    assert "require_double_dash" in p2_doc
+    assert "permit_open_decision" in p4_doc
+    assert "JEZZ_PERMIT_SUPERVISOR_LOCK" in p4_doc

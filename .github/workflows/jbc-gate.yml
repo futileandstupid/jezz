@@ -112,3 +112,8 @@ jobs:
           npm --prefix packages/jezz-blueprint test
           npm --prefix templates/typescript run typecheck
           npm --prefix templates/typescript test
+
+      - name: Gate 9 — Brownfield Corpus Lockfile (--tier core --strict-metrics) & Published Telemetry Audit
+        run: |
+          uv run python benchmarks/verify_published_claims.py
+          uv run python benchmarks/reproduce_brownfield.py --tier core --strict-metrics

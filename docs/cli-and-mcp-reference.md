@@ -21,7 +21,7 @@ Complete operational reference for `jezz` `v0.8.0`.
 | `jezz codes <action>` | List, fixture-verify, prompt-compile, or onboard custom building codes (`list`, `verify`, `create`, `onboard`) under `.jezz/codes/*.toml`. | `0` = passed; `1` = fixture failure; `2` = error |
 | `jezz learn <action>` | Record coordinator subagent observations, triage Tier-1 telemetry, promote recipes into `.jezz/learnings.json`, or export Tier-3 bundles (`record`, `triage`, `promote`, `export`; `--promote`). | `0` = completed; `2` = error |
 | `jezz mcp` | Launch `stdio` MCP statutory gate server (`21` tools: `16` read-only + `5` stateful permit/custom-code/telemetry tools) jailed inside `--root` with hot-reload supervision. | `0` = clean shutdown |
-| `jezz hook {stop,pre-tool}` | Antigravity `PreToolUse` (`pre-tool`, default-deny allowlist + `ActiveWorkPermit` `RED -> GREEN` gate allowing safe `git fetch`/`switch -c` & non-admin `gh pr merge --squash [--auto]`) and `Stop` (`stop`, differential `JBC` ratchet) hooks. | `0` (`stdout` JSON decision) |
+| `jezz hook {stop,pre-tool}` | Antigravity `PreToolUse` (`pre-tool`, closed positive CLI/env allowlists + `--permit-open-decision {allow,ask,deny}` + `ASK`-gated permit/charter issuance & VCS/PR/release ops + hard-`DENY` under `JEZZ_PERMIT_HMAC_KEY`/`JEZZ_PERMIT_SUPERVISOR_LOCK`) and `Stop` (`stop`, differential `JBC` ratchet) hooks. | `0` (`stdout` JSON decision) |
 
 ---
 
@@ -39,14 +39,14 @@ Start via `jezz mcp --root <workspace>`. Every file operation is confined to `--
 | `jbc_verify_blueprint_lvs` | V | Verify extracted implementation netlist against a target `BlueprintGraph` (`OPEN_CIRCUIT`, `SHORT_CIRCUIT`, `UNAUTHORIZED_RISER`, `ENCAPSULATION_BREACH`). |
 | `jbc_assess_lot_line` | I | Pre-flight `LotLineAssessment` (`IN_PACKAGE`, `WORKSPACE_COMPARTMENT`, `LOT_LINE_SPLIT`) measuring `JBC-COG-006` floorplate headroom and `CRP` dependency shear. |
 | `pce_start_intake` | 0 / I | Probe workspace reality (`RealityProbeEvidence`) and emit structured 3-axis charter elicitation questions. |
-| `pce_seal_charter` | 0 / I | Validate 3-axis resolutions + `HazardMutationPolicy` and seal a topologically ordered `ProjectCharter` mandate queue. |
+| `pce_seal_charter` | 0 / I | Validate 3-axis resolutions + `HazardMutationPolicy` and seal a topologically ordered `ProjectCharter` mandate queue (`ASK` by default in `PreToolUse`; `DENY` when supervisor-locked). |
 | `jbc_query_ast_graph` | I / II | Query polyglot AST/CST module layers, cross-module callers (`caller_of`), and line-numbered symbol slices (`symbol_query`). |
 | `jbc_list_codes` | II | List all 32 `JBC` Edition `1.3` and workspace `.jezz/codes/*.toml` provisions filtered by `article` or `trigger`. |
 | `jbc_get_code` | II | Retrieve full normative rule, hazard, pass criteria, and ISO/IEEE/CWE/CERT/NASA lineage for a `JBC-*` ID. |
 | `jbc_verify_behavior_graph` | II | Verify a `BehaviorGraph` against the $F_8 = 21$ transition matrix and Kildall monotone dataflow fixed point. |
 | `jbc_audit_dossier` | V | Audit a 5-phase `EngineeringDossier` JSON against live workspace source units and SHA-256 + Z3 digests. |
 | `pce_permit_status` | II–V | Inspect active `.jezz/active_permit.json` lease status, Git `HEAD` alignment, and `RED -> GREEN` phase (`read_only_hint=True`). |
-| `pce_open_permit` | II | Validate `EngineeringMandate` lot lines and open an integrity-hashed (or `JEZZ_PERMIT_HMAC_KEY`-authenticated) `ActiveWorkPermit` lease (`INSTRUMENT_RED` or `SYNTHESIZE_GREEN`). |
+| `pce_open_permit` | II | Validate `EngineeringMandate` lot lines + `.jezz/charter.json` slice-scope containment and open an integrity-hashed `ActiveWorkPermit` lease (`ASK` by default in `PreToolUse`, hard-`DENY` when `JEZZ_PERMIT_HMAC_KEY` or `JEZZ_PERMIT_SUPERVISOR_LOCK=1` is set). |
 | `pce_verify_red_test` | III | Execute declared `test_files` against unmodified `impl_files` to attest failing `RED` baseline and unlock `SYNTHESIZE_GREEN`. |
 | `pce_seal_permit` | V | Verify `GREEN` tests, differential `JBC` occupancy, and Z3 proofs to archive a sealed `PermitSealReceipt` under `.jezz/dossiers/<permit_id>.json` and update `.jezz/memory.json`. |
 | `jbc_verify_custom_code` | II | Verify a `.jezz/codes/*.toml` (or inline TOML/JSON) custom building code against its invalid and valid fixtures (`read_only_hint=True`). |
@@ -79,6 +79,15 @@ anthropic = "op://Engineering/Anthropic/credential"
 
 [custom_plugins.pins] # SHA-256 allowlist when JEZZ_ALLOW_CUSTOM_PLUGINS=1 / --allow-custom-plugins
 ".jezz/plugins/org_rule.py" = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+[pretool]
+permit_open_decision = "ask" # ask (default) | allow (headless benchmarks) | deny (hard-DENY always wins when JEZZ_PERMIT_HMAC_KEY or JEZZ_PERMIT_SUPERVISOR_LOCK=1 is set)
+
+[sec_001.allowed_binaries.gh] # Validated BinaryExecSpec (shells, wrappers, & interpreters rejected)
+allowed_subcommands = ["pr", "issue"]
+allowed_flags = ["--json", "--repo"]
+value_flags = ["--json", "--repo"]
+require_double_dash = true # default true; set false only for CLIs like ffmpeg lacking `--`
 ```
 
 ---

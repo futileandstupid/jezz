@@ -260,3 +260,37 @@ def test_f4_1_workspace_sec001_allowed_binaries_policy_wiring(tmp_path: Path) ->
     )
     with pytest.raises(ValidationError):
         BuildingInspector.from_workspace(tmp_path)
+
+
+def test_inv_0611_deep_rust_cst_and_long_argv_budgets_and_test_sink_refs() -> None:
+    """INV-0611: Deep Rust CSTs (>32 levels) and long argv lists never raise BudgetExceededError."""
+    nested_open = "{ if flag " * 40
+    nested_close = " }" * 40
+    chained_args = "".join('.arg("--stat")' for _ in range(50))
+    deep_rs = (
+        "use std::process::Command;\n"
+        f"pub fn deep(flag: bool) -> i32 {{ let mut x = 1; "
+        f"{nested_open}{{ x += 1; }}{nested_close}\n"
+        f'    let _ = Command::new("git"){chained_args}; x }}\n'
+    )
+    rs_unit = parse_rust_unit("src/deep_parser.rs", deep_rs)
+    assert rs_unit.file_path == "src/deep_parser.rs"
+
+    long_git_argv = ["git", *(["--no-pager"] * 90), "status", "--", *(["path.py"] * 90)]
+    assert has_shell_exec_vector(long_git_argv) is False
+
+    rs_test = parse_rust_unit(
+        "tests/sink_test.rs",
+        "use std::process::Command;\nfn t() { let f = Command::new; let _ = f; }\n",
+    )
+    ts_test = parse_typescript_unit(
+        "tests/sink.test.ts",
+        'import { exec } from "node:child_process";\nconst f = exec;\nconsole.info(f);\n',
+    )
+    go_test = parse_go_unit(
+        "tests/sink_test.go",
+        'package p\nimport "os/exec"\nfunc T() { f := exec.Command; _ = f }\n',
+    )
+    assert any(h.code_id == "JBC-SEC-001" for h in rs_test.hazards)
+    assert any(h.code_id == "JBC-SEC-001" for h in ts_test.hazards)
+    assert any(h.code_id == "JBC-SEC-001" for h in go_test.hazards)
