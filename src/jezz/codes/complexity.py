@@ -128,8 +128,7 @@ class _CognitiveComplexityVisitor(ast.NodeVisitor):
 
     def _visit_nested_stmts(self, stmts: Sequence[ast.stmt]) -> None:
         self.nesting += 1
-        if self.nesting > self.max_nesting:
-            self.max_nesting = self.nesting
+        self.max_nesting = max(self.max_nesting, self.nesting)
         for stmt in stmts:
             self.visit(stmt)
         self.nesting -= 1
@@ -186,8 +185,7 @@ class _CognitiveComplexityVisitor(ast.NodeVisitor):
         self.visit(node.subject)
         self.score += 1 + self.nesting
         self.nesting += 1
-        if self.nesting > self.max_nesting:
-            self.max_nesting = self.nesting
+        self.max_nesting = max(self.max_nesting, self.nesting)
         for case in node.cases:
             if case.guard is not None:
                 self.visit(case.guard)
@@ -198,8 +196,7 @@ class _CognitiveComplexityVisitor(ast.NodeVisitor):
     def visit_IfExp(self, node: ast.IfExp) -> None:
         self.score += 1 + self.nesting
         self.nesting += 1
-        if self.nesting > self.max_nesting:
-            self.max_nesting = self.nesting
+        self.max_nesting = max(self.max_nesting, self.nesting)
         self.visit(node.test)
         self.visit(node.body)
         self.visit(node.orelse)
@@ -227,18 +224,19 @@ class _CognitiveComplexityVisitor(ast.NodeVisitor):
 
 
 def _strip_docstring_fast(stmts: Sequence[ast.stmt]) -> Sequence[ast.stmt]:
-    if (
-        stmts
+    has_doc = (
+        bool(stmts)
         and isinstance(stmts[0], ast.Expr)
         and isinstance(stmts[0].value, ast.Constant)
         and isinstance(stmts[0].value.value, str)
-    ):
-        return stmts[1:]
-    return stmts
+    )
+    return stmts[1:] if has_doc else stmts
 
 
 @jezz_callable
-def strip_leading_docstring(stmts: Sequence[ast.stmt]) -> Sequence[ast.stmt]:
+def strip_leading_docstring(
+    stmts: Annotated[Sequence[ast.stmt], InstanceGuard(Sequence)],
+) -> Annotated[Sequence[ast.stmt], InstanceGuard(Sequence)]:
     """Return ``stmts`` without a leading string-literal docstring statement, if present."""
     return _strip_docstring_fast(stmts)
 
@@ -251,33 +249,30 @@ def _count_local_statements(stmts: Sequence[ast.stmt]) -> int:
         if not stack:
             return total
         current = stack.pop()
-        if isinstance(current, ast.stmt):
-            total += 1
-        if isinstance(current, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
-            continue
-        stack.extend(
-            c
-            for c in ast.iter_child_nodes(current)
-            if isinstance(c, ast.stmt | ast.ExceptHandler | ast.match_case)
-        )
-    if stack:
-        raise BudgetExceededError(f"Statement walk exceeded {_MAX_AST_STATEMENT_WALK} steps.")
-    return total
+        total += int(isinstance(current, ast.stmt))
+        if not isinstance(current, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            stack.extend(
+                c
+                for c in ast.iter_child_nodes(current)
+                if isinstance(c, ast.stmt | ast.ExceptHandler | ast.match_case)
+            )
+    raise BudgetExceededError(f"Statement walk exceeded {_MAX_AST_STATEMENT_WALK} steps.")
 
 
 def _count_params_fast(node: ast.FunctionDef | ast.AsyncFunctionDef, *, is_method: bool) -> int:
-    positional = list(node.args.posonlyargs) + list(node.args.args)
-    receiver_offset = 1 if is_method and positional and positional[0].arg in {"self", "cls"} else 0
-    extra = (1 if node.args.vararg is not None else 0) + (1 if node.args.kwarg is not None else 0)
+    positional = [*node.args.posonlyargs, *node.args.args]
+    receiver_offset = int(is_method and bool(positional) and positional[0].arg in {"self", "cls"})
+    extra = int(node.args.vararg is not None) + int(node.args.kwarg is not None)
     return (len(positional) - receiver_offset) + len(node.args.kwonlyargs) + extra
 
 
+type _GFn = Annotated[
+    ast.FunctionDef | ast.AsyncFunctionDef, InstanceGuard((ast.FunctionDef, ast.AsyncFunctionDef))
+]
+
+
 @jezz_callable
-def count_non_receiver_parameters(
-    node: ast.FunctionDef | ast.AsyncFunctionDef,
-    *,
-    is_method: bool,
-) -> NonNegativeInt:
+def count_non_receiver_parameters(node: _GFn, *, is_method: bool) -> NonNegativeInt:
     """Count callable parameters excluding ``self``/``cls`` receiver on class methods."""
     return _count_params_fast(node, is_method=is_method)
 
@@ -285,11 +280,8 @@ def count_non_receiver_parameters(
 @icontract.ensure(lambda result: result.cognitive_complexity >= 0)
 @jezz_callable
 def compute_callable_metrics(
-    node: ast.FunctionDef | ast.AsyncFunctionDef,
-    *,
-    qualname: IdentifierStr = "<anonymous>",
-    is_method: bool = False,
-) -> CallableMetrics:
+    node: _GFn, *, qualname: IdentifierStr = "<anonymous>", is_method: bool = False
+) -> Annotated[CallableMetrics, InstanceGuard(CallableMetrics)]:
     """Compute Cognitive Complexity, nesting depth, parameter arity, and statement span."""
     visitor = _CognitiveComplexityVisitor(root_name=node.name)
     for stmt in _strip_docstring_fast(node.body):
@@ -431,15 +423,9 @@ def _extract_dict_literal(
     return out
 
 
-@jezz_callable
-def extract_dict_expr_entries(
-    rhs: Annotated[ast.expr, InstanceGuard(ast.expr)],
-    dict_vars: Annotated[
-        Mapping[IdentifierStr, Mapping[str, ast.expr]],
-        InstanceGuard(Mapping),
-    ] = MappingProxyType({}),
+def _extract_dict_entries_raw(
+    rhs: ast.expr, dict_vars: Mapping[str, Mapping[str, ast.expr]]
 ) -> dict[str, ast.expr] | None:
-    """Extract string-keyed AST entries from ``{...}`` or ``dict(...)`` expressions."""
     if isinstance(rhs, ast.Dict):
         return _extract_dict_literal(rhs, dict_vars)
     if (
@@ -454,13 +440,25 @@ def extract_dict_expr_entries(
     return None
 
 
+@jezz_callable
+def extract_dict_expr_entries(
+    rhs: Annotated[ast.expr, InstanceGuard(ast.expr)],
+    dict_vars: Annotated[
+        Mapping[IdentifierStr, Mapping[str, ast.expr]], InstanceGuard(Mapping)
+    ] = MappingProxyType({}),
+) -> Annotated[dict[str, ast.expr] | None, InstanceGuard((dict, type(None)))]:
+    """Extract string-keyed AST entries from ``{...}`` or ``dict(...)`` expressions."""
+    return _extract_dict_entries_raw(rhs, dict_vars)
+
+
 def _resolve_dict_source(
-    expr: ast.expr,
-    dict_vars: Mapping[str, Mapping[str, ast.expr]],
+    expr: ast.expr, dict_vars: Mapping[str, Mapping[str, ast.expr]]
 ) -> dict[str, ast.expr] | None:
-    if isinstance(expr, ast.Name) and expr.id in dict_vars:
-        return dict(dict_vars[expr.id])
-    return extract_dict_expr_entries(expr, dict_vars)
+    return (
+        dict(dict_vars[expr.id])
+        if isinstance(expr, ast.Name) and expr.id in dict_vars
+        else _extract_dict_entries_raw(expr, dict_vars)
+    )
 
 
 def _extract_list_or_tuple_elts(
@@ -573,7 +571,7 @@ def _record_container_init(lhs: str, rhs: ast.expr, acc: _ContainerAccum) -> Non
         else:
             acc.seq_lists[lhs] = seq_elts
         return
-    d_entries = extract_dict_expr_entries(rhs, acc.dict_vars)
+    d_entries = _extract_dict_entries_raw(rhs, acc.dict_vars)
     if d_entries is not None:
         if lhs in acc.dict_vars:
             _invalidate_binding(lhs, acc)
@@ -628,13 +626,9 @@ def _apply_aug_mutation(
 def _eval_const_int(expr: ast.expr) -> int | None:
     if isinstance(expr, ast.Constant) and type(expr.value) is int:
         return expr.value
-    if (
-        isinstance(expr, ast.UnaryOp)
-        and isinstance(expr.op, ast.USub)
-        and isinstance(expr.operand, ast.Constant)
-        and type(expr.operand.value) is int
-    ):
-        return -expr.operand.value
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.USub):
+        op = expr.operand
+        return -op.value if isinstance(op, ast.Constant) and type(op.value) is int else None
     return None
 
 
@@ -682,19 +676,17 @@ def _apply_call_mutation(
 ) -> None:
     if not (isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)):
         return
-    name = call.func.value.id
+    name, attr = call.func.value.id, call.func.attr
     if name in {"list", "dict"} and call.args and isinstance(call.args[0], ast.Name):
         _invalidate_with_peers(call.args[0].id, acc, peers)
         return
-    if name in acc.seq_lists:
+    if name in acc.seq_lists or name in acc.dict_vars:
         for peer in peers.get(name, ()):
             _invalidate_binding(peer, acc)
-        _apply_seq_method(name, call.func.attr, call, acc)
-        return
-    if name in acc.dict_vars:
-        for peer in peers.get(name, ()):
-            _invalidate_binding(peer, acc)
-        _apply_dict_method(name, call.func.attr, call, acc)
+        if name in acc.seq_lists:
+            _apply_seq_method(name, attr, call, acc)
+        else:
+            _apply_dict_method(name, attr, call, acc)
 
 
 def _extract_scope_param_names(scope_root: ast.AST) -> set[str]:
@@ -702,10 +694,7 @@ def _extract_scope_param_names(scope_root: ast.AST) -> set[str]:
         return set()
     fn_args = scope_root.args
     names = {a.arg for a in [*fn_args.posonlyargs, *fn_args.args, *fn_args.kwonlyargs]}
-    if fn_args.vararg is not None:
-        names.add(fn_args.vararg.arg)
-    if fn_args.kwarg is not None:
-        names.add(fn_args.kwarg.arg)
+    names.update(a.arg for a in (fn_args.vararg, fn_args.kwarg) if a is not None)
     return names
 
 
@@ -817,20 +806,18 @@ def _collect_container_from_acc(
     )
 
 
+type _GuardedSnap = Annotated[ContainerBindingSnapshot, InstanceGuard(ContainerBindingSnapshot)]
+
+
 @jezz_callable
 def collect_python_container_bindings(
-    nodes: Annotated[Sequence[ast.AST], Field(max_length=2_000_000)],
-) -> ContainerBindingSnapshot:
+    nodes: Annotated[Sequence[ast.AST], InstanceGuard(Sequence)],
+) -> _GuardedSnap:
     """Fold constant string, mutated dict, and mutated sequence bindings across ``nodes``."""
     return _collect_container_from_acc(nodes, _ContainerAccum({}, {}, {}, set()))
 
 
-@jezz_callable
-def collect_local_shadowed_names(
-    scope_root: Annotated[ast.AST, InstanceGuard(ast.AST)],
-    scope_nodes: Annotated[Sequence[ast.AST], Field(max_length=2_000_000)],
-) -> set[str]:
-    """Return local identifier names bound, imported, or parameterized inside ``scope_nodes``."""
+def _collect_local_shadowed_raw(scope_root: ast.AST, scope_nodes: Sequence[ast.AST]) -> set[str]:
     shadowed = _extract_scope_param_names(scope_root)
     for node in scope_nodes:
         if isinstance(node, ast.Lambda):
@@ -849,9 +836,18 @@ def collect_local_shadowed_names(
 
 
 @jezz_callable
+def collect_local_shadowed_names(
+    scope_root: Annotated[ast.AST, InstanceGuard(ast.AST)],
+    scope_nodes: Annotated[Sequence[ast.AST], InstanceGuard(Sequence)],
+) -> Annotated[set[str], InstanceGuard(set)]:
+    """Return local identifier names bound, imported, or parameterized inside ``scope_nodes``."""
+    return _collect_local_shadowed_raw(scope_root, scope_nodes)
+
+
+@jezz_callable
 def iter_python_scope_nodes(
     root: Annotated[ast.AST, InstanceGuard(ast.AST)],
-) -> tuple[ast.AST, ...]:
+) -> Annotated[tuple[ast.AST, ...], InstanceGuard(tuple)]:
     """Return AST nodes in ``root`` without descending into nested function definitions."""
     stack: list[ast.AST] = [root]
     out: list[ast.AST] = []
@@ -868,12 +864,12 @@ def iter_python_scope_nodes(
 
 @jezz_callable
 def merge_scoped_container_bindings(
-    outer: Annotated[ContainerBindingSnapshot, InstanceGuard(ContainerBindingSnapshot)],
+    outer: _GuardedSnap,
     scope_root: Annotated[ast.AST, InstanceGuard(ast.AST)],
-    scope_nodes: Annotated[Sequence[ast.AST], Field(max_length=2_000_000)],
-) -> ContainerBindingSnapshot:
+    scope_nodes: Annotated[Sequence[ast.AST], InstanceGuard(Sequence)],
+) -> _GuardedSnap:
     """Fold ``scope_nodes`` bindings over unshadowed ``outer`` module constants."""
-    shadowed = collect_local_shadowed_names(scope_root, scope_nodes)
+    shadowed = _collect_local_shadowed_raw(scope_root, scope_nodes)
     acc = _ContainerAccum(
         str_vars={k: v for k, v in outer.str_vars.items() if k not in shadowed},
         dict_vars={k: dict(v) for k, v in outer.dict_vars.items() if k not in shadowed},
@@ -887,7 +883,7 @@ def merge_scoped_container_bindings(
 def subst_python_seq_elt(
     elt: Annotated[ast.expr, InstanceGuard(ast.expr)],
     param_subst: Annotated[Mapping[str, ast.expr], InstanceGuard(Mapping)],
-) -> ast.expr:
+) -> Annotated[ast.expr, InstanceGuard(ast.expr)]:
     """Substitute formal parameter references inside a sequence literal element."""
     if (
         isinstance(elt, ast.Starred)
@@ -900,8 +896,8 @@ def subst_python_seq_elt(
 
 @jezz_callable
 def non_self_param_names(
-    fn_node: ast.FunctionDef | ast.AsyncFunctionDef, *, is_method: bool = False
-) -> tuple[str, ...]:
+    fn_node: _GFn, *, is_method: bool = False
+) -> Annotated[tuple[str, ...], InstanceGuard(tuple)]:
     """Return positional parameter names of ``fn_node`` excluding leading ``self``/``cls``."""
     raw = [a.arg for a in [*fn_node.args.posonlyargs, *fn_node.args.args]]
     return tuple(raw[1:] if (is_method and raw and raw[0] in {"self", "cls"}) else raw)
@@ -932,16 +928,20 @@ def _collect_assign_non_name_ids(assign_node: ast.Assign, mut: set[str]) -> None
                 mut.update(sub.id for sub in ast.walk(elt) if isinstance(sub, ast.Name))
 
 
-@jezz_callable
-def collect_python_mutated_names(
-    nodes: Annotated[Sequence[ast.AST], Field(max_length=2_000_000)],
-) -> frozenset[str]:
-    """Return local identifier names mutated or reassigned more than once in ``nodes``."""
+def _collect_mutated_names_raw(nodes: Sequence[ast.AST]) -> frozenset[str]:
     mut = set(_collect_mutated_or_rebound(nodes, include_aug_assign=True))
     for n in nodes:
         if isinstance(n, ast.Assign):
             _collect_assign_non_name_ids(n, mut)
     return frozenset(mut)
+
+
+@jezz_callable
+def collect_python_mutated_names(
+    nodes: Annotated[Sequence[ast.AST], InstanceGuard(Sequence)],
+) -> Annotated[frozenset[str], InstanceGuard(frozenset)]:
+    """Return local identifier names mutated or reassigned more than once in ``nodes``."""
+    return _collect_mutated_names_raw(nodes)
 
 
 def _record_call_assign_tgt(
@@ -952,19 +952,20 @@ def _record_call_assign_tgt(
 ) -> None:
     if isinstance(tgt, ast.Name) and tgt.id not in mutated:
         out[tgt.id] = (call, None)
-        return
     if isinstance(tgt, ast.Tuple):
-        for idx, elt in enumerate(tgt.elts):
-            if isinstance(elt, ast.Name) and elt.id not in mutated:
-                out[elt.id] = (call, idx)
+        out.update(
+            (e.id, (call, i))
+            for i, e in enumerate(tgt.elts)
+            if isinstance(e, ast.Name) and e.id not in mutated
+        )
 
 
 @jezz_callable
 def collect_python_call_assigns(
-    scope_nodes: Annotated[Sequence[ast.AST], Field(max_length=2_000_000)],
-) -> Mapping[str, tuple[ast.Call, int | None]]:
+    scope_nodes: Annotated[Sequence[ast.AST], InstanceGuard(Sequence)],
+) -> Annotated[Mapping[str, tuple[ast.Call, int | None]], InstanceGuard(Mapping)]:
     """Map single-assignment local identifiers to their RHS ``(ast.Call, tuple_index)``."""
-    mutated = collect_python_mutated_names(scope_nodes)
+    mutated = _collect_mutated_names_raw(scope_nodes)
     out: dict[str, tuple[ast.Call, int | None]] = {}
     for node in scope_nodes:
         if (

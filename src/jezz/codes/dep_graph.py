@@ -843,11 +843,7 @@ def is_untyped_object_bag(
     return _untyped_bag_bounded(expr, 16)
 
 
-@jezz_callable
-def is_dynamic_sql_query(
-    expr: Annotated[ast.expr, InstanceGuard(ast.expr)],
-) -> bool:
-    """Return True iff ``expr`` builds SQL via string interpolation, ``+``/``%``, or ``.format``."""
+def _is_dynamic_sql_raw(expr: ast.expr) -> bool:
     if isinstance(expr, ast.JoinedStr):
         return True
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add | ast.Mod):
@@ -860,14 +856,22 @@ def is_dynamic_sql_query(
 
 
 @jezz_callable
+def is_dynamic_sql_query(
+    expr: Annotated[ast.expr, InstanceGuard(ast.expr)],
+) -> bool:
+    """Return True iff ``expr`` builds SQL via string interpolation, ``+``/``%``, or ``.format``."""
+    return _is_dynamic_sql_raw(expr)
+
+
+@jezz_callable
 def collect_sql_vars(
-    pairs: Annotated[Sequence[tuple[str, ast.expr]], Field(max_length=500_000)],
-) -> frozenset[str]:
+    pairs: Annotated[Sequence[tuple[str, ast.expr]], InstanceGuard(Sequence)],
+) -> Annotated[frozenset[str], InstanceGuard(frozenset)]:
     """Propagate local identifiers assigned dynamically interpolated SQL query strings."""
     sql_vars: set[str] = set()
     for _ in range(4):
         for lhs, rhs in pairs:
-            if is_dynamic_sql_query(rhs) or (isinstance(rhs, ast.Name) and rhs.id in sql_vars):
+            if _is_dynamic_sql_raw(rhs) or (isinstance(rhs, ast.Name) and rhs.id in sql_vars):
                 sql_vars.add(lhs)
     return frozenset(sql_vars)
 
@@ -875,7 +879,7 @@ def collect_sql_vars(
 @jezz_callable
 def extract_assign_pair(
     stmt: Annotated[ast.AST, InstanceGuard(ast.AST)],
-) -> tuple[str, ast.expr | None]:
+) -> Annotated[tuple[str, ast.expr | None], InstanceGuard(tuple)]:
     """Return ``(lhs_name, rhs_expr)`` for single-target ``Assign`` or ``AnnAssign`` AST nodes."""
     if (
         isinstance(stmt, ast.Assign)
@@ -890,9 +894,9 @@ def extract_assign_pair(
 
 @jezz_callable
 def unshadowed_top_nodes(
-    top_nodes: Annotated[Sequence[ast.AST], Field(max_length=2_000_000)],
-    fn_nodes: Annotated[Sequence[ast.AST], Field(max_length=2_000_000)],
-) -> list[ast.AST]:
+    top_nodes: Annotated[Sequence[ast.AST], InstanceGuard(Sequence)],
+    fn_nodes: Annotated[Sequence[ast.AST], InstanceGuard(Sequence)],
+) -> Annotated[list[ast.AST], InstanceGuard(list)]:
     """Filter module-scope AST nodes excluding identifiers locally rebound inside ``fn_nodes``."""
     local_stores = {
         n.id for n in fn_nodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store | ast.Del)

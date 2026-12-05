@@ -159,6 +159,20 @@
         "jezz.hooks.is_governed_workspace_path",
         "jezz.codes.smt.prove_workspace_contracts"
       ]
+    },
+    {
+      "mandate_id": "MND-R5-INSPECT-PERF",
+      "title": "Eliminate O(N) Pydantic sequence-copy overhead in AST rough-in hot loops",
+      "artifact_digest": "8d96ec504e21426ecb1d6ec45908a1cecc667361f45f21aa2f339ea834b1bbbf",
+      "invariants": [
+        "INV-0515 (tests.test_fifth_review_redteam.test_rt_06_tracemalloc_codes_inspection_within_watchdog_budget): Inspecting all src/jezz/codes/*.py modules under tracemalloc completes in under 5,000 ms with zero JBC violations, and full-repo self-audit completes within the 60,000 ms JBC-VRF-006 watchdog."
+      ],
+      "contract_symbols": [
+        "jezz.codes.complexity.collect_python_container_bindings",
+        "jezz.codes.ast_utils.parse_source_unit",
+        "jezz.codes.dep_graph.collect_sql_vars",
+        "jezz.codes.rules_sec_obs.check_sec_001"
+      ]
     }
   ],
   "architectural_notes": [],

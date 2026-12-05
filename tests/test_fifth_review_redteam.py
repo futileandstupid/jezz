@@ -4,13 +4,18 @@ import io
 import json
 import subprocess
 import textwrap
+import time
+import tracemalloc
 from pathlib import Path
 
 import icontract
 import pytest
 
 from jezz.codes import (
+    BuildingInspector,
     ContractProofStatus,
+    OccupancyRuling,
+    load_workspace_units,
     parse_go_unit,
     parse_rust_unit,
     parse_source_unit,
@@ -635,3 +640,27 @@ def test_rt_05_patch_headers_exempt_depth_and_test_relpath_lock(tmp_path: Path) 
     )
     charter_unit = parse_source_unit("src/jezz/mcp_charter.py", charter_src)
     assert check_sec_001(charter_unit) == []
+
+
+def test_rt_06_tracemalloc_codes_inspection_within_watchdog_budget() -> None:
+    """INV-0515: tracemalloc AST inspection avoids O(N) Pydantic sequence-copy blowup."""
+    repo_anchor = Path(__file__).resolve().parents[1]
+    tracemalloc.start()
+    t0 = time.perf_counter_ns()
+    try:
+        inspector = BuildingInspector.from_workspace(repo_anchor)
+        t1 = time.perf_counter_ns()
+        units = load_workspace_units(repo_anchor, target_dirs=("src/jezz/codes",))
+        t2 = time.perf_counter_ns()
+        report = inspector.inspect_rough_in(units)
+        t3 = time.perf_counter_ns()
+    finally:
+        tracemalloc.stop()
+    init_ms = (t1 - t0) / 1_000_000.0
+    load_ms = (t2 - t1) / 1_000_000.0
+    insp_ms = (t3 - t2) / 1_000_000.0
+    elapsed_ms = (t3 - t0) / 1_000_000.0
+    assert report.ruling == OccupancyRuling.APPROVED
+    assert elapsed_ms < 28_000.0, (
+        f"total={elapsed_ms:.1f}ms init={init_ms:.1f}ms load={load_ms:.1f}ms insp={insp_ms:.1f}ms"
+    )
