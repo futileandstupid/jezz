@@ -38,6 +38,7 @@ from jezz.guards import (
     read_bounded_text,
 )
 from jezz.hooks import (
+    PreToolDecisionKind,
     PreToolEnforcementMode,
     PreToolHookConfig,
     StopHookConfig,
@@ -413,6 +414,13 @@ def register_hook_parser(p_hook: GuardedArgParser) -> None:
         default=False,
         help="Only enforce on workspaces with a local jezz plugin or [tool.jezz] config.",
     )
+    p_pre.add_argument(
+        "--permit-open-decision",
+        dest="permit_open_decision",
+        choices=("allow", "ask", "deny"),
+        default=None,
+        help="Decision for pce_open_permit / jezz permit open when unlocked (default: ask).",
+    )
 
 
 def _add_charter_intake_flags(p_chr: argparse.ArgumentParser) -> None:
@@ -551,10 +559,14 @@ def handle_hook_command(
 ) -> CliExitCode:
     """Execute ``jezz hook {stop,pre-tool}`` over stdin/stdout JSON."""
     if str(ns.hook_event) == "pre-tool":
+        open_dec_raw = getattr(ns, "permit_open_decision", None)
         pre_cfg = PreToolHookConfig(
             workspace_override=ns.workspace_root,
             mode=PreToolEnforcementMode(str(ns.enforcement_mode)),
             require_jezz_marker=bool(ns.require_marker),
+            permit_open_decision=(
+                PreToolDecisionKind(str(open_dec_raw)) if open_dec_raw is not None else None
+            ),
         )
         run_pretool_hook_stdio(streams.stdin, streams.stdout, config=pre_cfg)
         return 0

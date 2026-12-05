@@ -316,6 +316,22 @@
         "jezz.codes.cohesion.collect_external_attr_mutations",
         "jezz.codes.polyglot_ir.build_workspace_shared_contracts"
       ]
+    },
+    {
+      "mandate_id": "MND-R6-04",
+      "title": "Replace PreToolUse CLI/env denylists with positive allowlists and gate permit/release actions",
+      "artifact_digest": "aea009ed29589caf0421abf28ae6f050f9c36583da734f0f5a0cd15eb2489310",
+      "invariants": [
+        "INV-0607 (jezz.plugin.classify_shell_command): classify_shell_command allows only explicitly enumerated read-only flags and benign scalar diagnostic env vars, rejecting all mutating or code-executing pytest, ruff, mypy, go, cargo, tsc, vitest, and git flags.",
+        "INV-0608 (jezz.hooks.evaluate_pretool_hook): evaluate_pretool_hook returns DENY on pce_open_permit, pce_seal_charter, and jezz permit open when JEZZ_PERMIT_HMAC_KEY is set, and ASK by default in interactive mode unless [pretool] permit_open_decision = allow.",
+        "INV-0609 (jezz.hooks.evaluate_pretool_hook): evaluate_pretool_hook gates git push, git commit, gh pr create, gh pr merge, and gh release create with ASK (never silent ALLOW) and release.yml requires a reviewer-protected release environment."
+      ],
+      "contract_symbols": [
+        "jezz.plugin.classify_shell_command",
+        "jezz.hooks.evaluate_pretool_hook",
+        "jezz.methodology.mandate.partition_permit_paths",
+        "jezz.mcp_charter.open_work_permit"
+      ]
     }
   ],
   "architectural_notes": [],

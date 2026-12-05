@@ -63,6 +63,7 @@ from jezz.methodology.charter import (
 from jezz.methodology.lot_line import LotLineAssessment, assess_mandate_lot_line
 from jezz.methodology.mandate import (
     ACTIVE_WORK_PERMIT_RELPATH,
+    CHARTER_RELPATH,
     ActiveWorkPermit,
     EngineeringMandate,
     PermitSealReceipt,
@@ -278,6 +279,22 @@ def _assert_permit_red_policy(
         raise ValueError(msg)
 
 
+def _enforce_charter_scope_containment(resolved: Path, mandate: EngineeringMandate) -> None:
+    charter_path = ContainedPath.from_parts(resolved, CHARTER_RELPATH)
+    if not charter_path.resolved_path.is_file():
+        return
+    charter = ProjectCharter.model_validate_json(read_contained_json(charter_path))
+    owned = mandate.authorized_files()
+    excluded = owned & set(charter.scope_exclusions)
+    in_slice = any(owned <= s.authorized_files() for s in charter.mandate_queue)
+    if excluded or not in_slice:
+        msg = (
+            f"CHARTER_SCOPE_EXCEEDED: Mandate '{mandate.mandate_id}' owned_files "
+            f"{sorted(owned)[:8]} exceed sealed '{CHARTER_RELPATH}' slice scopes."
+        )
+        raise ValueError(msg)
+
+
 @jezz_callable
 def open_work_permit(
     repo_root: Path,
@@ -296,6 +313,7 @@ def open_work_permit(
             "resolve all ambiguities before opening a WorkPermit."
         )
         raise ValueError(msg)
+    _enforce_charter_scope_containment(resolved, mandate)
     test_files, impl_files = partition_permit_paths(tuple(sorted(mandate.authorized_files())))
     _assert_permit_red_policy(mandate.mandate_id, require_red_first, test_files, impl_files)
 
@@ -736,6 +754,11 @@ def _load_mandate_payload(
     return EngineeringMandate.model_validate_json(read_contained_json(target))
 
 
+def _load_opt_permit(anchor_root: Path, permit_path: IdentifierStr | None) -> CodePermit | None:
+    tgt = ContainedPath.from_parts(anchor_root, permit_path) if permit_path is not None else None
+    return load_contained_permit(tgt)
+
+
 @jezz_callable
 def run_mcp_lot_line_assessment(
     anchor_root: Path,
@@ -748,10 +771,7 @@ def run_mcp_lot_line_assessment(
     """Evaluate JBC-COG-006 floorplates and CRP lot-line shear jailed under ``anchor_root``."""
     target_repo = _resolve_target_repo(anchor_root, workspace_subpath)
     mandate = _load_mandate_payload(anchor_root, mandate_path, mandate_json)
-    permit_target = (
-        ContainedPath.from_parts(anchor_root, permit_path) if permit_path is not None else None
-    )
-    permit = load_contained_permit(permit_target)
+    permit = _load_opt_permit(anchor_root, permit_path)
     units = discover_workspace_units(target_repo, target_dirs=target_dirs)
     inspector = BuildingInspector.from_workspace(target_repo)
     profile = permit.profile if permit is not None else PermitProfile.STANDARD
@@ -794,12 +814,7 @@ def run_mcp_seal_charter(anchor_root: Path, args: CharterSealToolArgs) -> Projec
     def _op() -> ProjectCharter:
         target_repo = _resolve_target_repo(anchor_root, args.workspace_subpath)
         seal_req = _load_seal_input(anchor_root, args.seal_input_path, args.seal_input_json)
-        permit_target = (
-            ContainedPath.from_parts(anchor_root, args.permit_path)
-            if args.permit_path is not None
-            else None
-        )
-        permit = load_contained_permit(permit_target)
+        permit = _load_opt_permit(anchor_root, args.permit_path)
         profile = permit.profile if permit is not None else PermitProfile.STANDARD
         units = discover_workspace_units(target_repo, target_dirs=args.target_dirs)
         inspector = BuildingInspector.from_workspace(target_repo)
@@ -821,12 +836,7 @@ def run_mcp_open_permit(anchor_root: Path, args: OpenPermitToolArgs) -> ActiveWo
     def _op() -> ActiveWorkPermit:
         target_repo = _resolve_target_repo(anchor_root, args.workspace_subpath)
         mandate = _load_mandate_payload(target_repo, args.mandate_path, args.mandate_json)
-        permit_target = (
-            ContainedPath.from_parts(anchor_root, args.permit_path)
-            if args.permit_path is not None
-            else None
-        )
-        code_permit = load_contained_permit(permit_target)
+        code_permit = _load_opt_permit(anchor_root, args.permit_path)
         profile = code_permit.profile if code_permit is not None else PermitProfile.STANDARD
         return open_work_permit(
             target_repo,

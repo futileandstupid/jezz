@@ -517,7 +517,6 @@ def test_rt_04_pretool_shell_lexer_truncation_and_flag_hardening(tmp_path: Path)
     for safe_cmd in (
         "rg '$FOO' src/",
         "uv run ruff -q check .",
-        "git push origin fix/feature-branch",
     ):
         ok = evaluate_pretool_hook(
             PreToolHookInput(
@@ -525,6 +524,14 @@ def test_rt_04_pretool_shell_lexer_truncation_and_flag_hardening(tmp_path: Path)
             )
         )
         assert ok.decision == PreToolDecisionKind.ALLOW, safe_cmd
+    push_res = evaluate_pretool_hook(
+        PreToolHookInput(
+            tool_name="run_command",
+            command_line="git push origin fix/feature-branch",
+            workspace_paths=(str(repo),),
+        )
+    )
+    assert push_res.decision == PreToolDecisionKind.ASK
     _assert_pretool_truncation_and_nul(repo)
 
 
@@ -724,13 +731,16 @@ def test_rt_07_ts_gate_runner_resolves_symlinked_node_modules_bin_vitest(tmp_pat
 def test_rt_08_pretool_gate_allows_gh_pr_squash_merge_and_blocks_unsafe_flags(
     tmp_path: Path,
 ) -> None:
-    """INV-0519: PreToolUse allows non-admin gh pr merge --squash [--auto] and blocks bypasses."""
-    assert classify_shell_command("gh pr merge 26 --squash --auto") == (False, (), False)
-    assert classify_shell_command("gh pr merge 26 --squash") == (False, (), False)
-    assert classify_shell_command("gh pr merge 26 -s --auto") == (False, (), False)
-    assert classify_shell_command("git fetch origin main") == (False, (), False)
-    assert classify_shell_command("git switch -c docs/sync origin/main") == (False, (), False)
-    assert classify_shell_command("git checkout -b docs/sync origin/main") == (False, (), False)
+    """INV-0519/0609: PreToolUse gates non-admin VCS/PR ops with ASK and DENYs unsafe flags."""
+    for gated in (
+        "gh pr merge 26 --squash --auto",
+        "gh pr merge 26 --squash",
+        "gh pr merge 26 -s --auto",
+        "git fetch origin main",
+        "git switch -c docs/sync origin/main",
+        "git checkout -b docs/sync origin/main",
+    ):
+        assert classify_shell_command(gated)[0] is True, gated
 
     for blocked in (
         "gh pr merge 26",
@@ -751,14 +761,14 @@ def test_rt_08_pretool_gate_allows_gh_pr_squash_merge_and_blocks_unsafe_flags(
         assert is_mut and unscoped, blocked
 
     repo = _seed_rt_governed_repo(tmp_path)
-    allowed = evaluate_pretool_hook(
+    gated_res = evaluate_pretool_hook(
         PreToolHookInput(
             tool_name="run_command",
             command_line="gh pr merge 26 --squash --auto",
             workspace_paths=(str(repo),),
         )
     )
-    assert allowed.decision == PreToolDecisionKind.ALLOW
+    assert gated_res.decision == PreToolDecisionKind.ASK
 
     denied = evaluate_pretool_hook(
         PreToolHookInput(

@@ -12,7 +12,9 @@ jobs:
   build-dist:
     name: Verify Version Parity & Build Distributions
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
+    environment:
+      name: release
     permissions:
       contents: read
       id-token: write
@@ -90,6 +92,11 @@ jobs:
           npm --prefix packages/jezz-blueprint run typecheck
           npm --prefix packages/jezz-blueprint test
 
+      - name: Verify brownfield corpus lockfile & published claims parity
+        run: |
+          uv run python benchmarks/verify_published_claims.py
+          uv run python benchmarks/reproduce_brownfield.py --tier core --strict-metrics
+
       - name: Build sdist and wheel
         run: |
           uv build
@@ -139,6 +146,8 @@ jobs:
     needs: build-dist
     if: vars.ENABLE_TEMPLATE_SYNC == 'true'
     runs-on: ubuntu-latest
+    environment:
+      name: release
     strategy:
       fail-fast: false
       matrix:

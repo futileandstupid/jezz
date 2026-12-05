@@ -7,7 +7,6 @@ import os
 import shlex
 import sys
 from collections.abc import Mapping, Sequence
-from datetime import date
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Annotated, Final
 
@@ -26,6 +25,7 @@ from jezz.guards import (
 )
 from jezz.methodology.mandate import (
     ACTIVE_WORK_PERMIT_RELPATH,
+    CHARTER_RELPATH,
     ActiveWorkPermit,
     HookWireJson,
     ImplDigestPairs,
@@ -53,17 +53,18 @@ from jezz.plugin import (
     COMMAND_TOOLS,
     FILE_MUTATION_SUFFIXES,
     FILE_MUTATION_TOOLS,
+    PERMIT_ISSUANCE_TOOLS,
     READONLY_TOOL_ALLOWLIST,
     classify_shell_command,
+    is_human_gated_vcs_command,
+    is_permit_issuance_shell_cmd,
+    resolve_permit_open_decision_name,
 )
 
 if TYPE_CHECKING:
-    from jezz.codes.inspector import BuildingInspector
-    from jezz.codes.permits import CodePermit, InspectionReport
-    from jezz.codes.polyglot_ir import InspectedUnit
+    from jezz.codes.permits import InspectionReport
 
 _MAX_HOOK_STDIN_CHARS: Final[int] = 4_194_304
-_MAX_HOOK_FINDINGS: Final[int] = 10
 _DEFAULT_PERMIT_RELPATH: Final[str] = ".jezz/permit.json"
 _DOSSIERS_DIR_PREFIX: Final[str] = ".jezz/dossiers"
 _PLUGIN_MANIFEST_RELPATH: Final[str] = ".agents/plugins/jezz/plugin.json"
@@ -392,12 +393,17 @@ def _is_repo_root_token(repo_root: Path, cand: str, anchor: Path) -> bool:
 
 def _is_tamper_protected_path(rel_posix: str) -> bool:
     norm = rel_posix.strip("/")
-    top = PurePosixPath(norm).parts[0] if norm else ""
-    if top in {".venv", ".git"}:
+    if (PurePosixPath(norm).parts[0] if norm else "") in {".venv", ".git"}:
         return True
+    protected = {
+        ACTIVE_WORK_PERMIT_RELPATH,
+        CHARTER_RELPATH,
+        _DEFAULT_PERMIT_RELPATH,
+        _DOSSIERS_DIR_PREFIX,
+    }
     return (
-        norm in {ACTIVE_WORK_PERMIT_RELPATH, _DEFAULT_PERMIT_RELPATH, _DOSSIERS_DIR_PREFIX}
-        or norm.startswith(f"{ACTIVE_WORK_PERMIT_RELPATH}.")
+        norm in protected
+        or norm.startswith((f"{ACTIVE_WORK_PERMIT_RELPATH}.", f"{CHARTER_RELPATH}."))
         or norm.startswith(f"{_DOSSIERS_DIR_PREFIX}/")
     )
 
@@ -615,27 +621,53 @@ def _payload_has_nul_byte(p: PreToolHookInput) -> bool:
     return any("\x00" in item for item in (*items, *p.workspace_paths))
 
 
+def _decide_permit_issuance(repo_root: Path, cfg: PreToolHookConfig) -> PreToolHookOutput:
+    raw = str(cfg.permit_open_decision) if cfg.permit_open_decision else None
+    dec = PreToolDecisionKind(resolve_permit_open_decision_name(repo_root, raw))
+    if dec == PreToolDecisionKind.ALLOW:
+        return _allow_pretool()
+    reason = (
+        "JBC/PCE PreToolUse Gate (SUPERVISOR_LOCKED_PERMIT_ISSUANCE): In-band permit or "
+        "charter creation is prohibited while JEZZ_PERMIT_HMAC_KEY or supervisor lock is set."
+        if dec == PreToolDecisionKind.DENY
+        else "JBC/PCE PreToolUse Gate (PERMIT_ISSUANCE_CONFIRMATION): Human confirmation "
+        "required to open an ActiveWorkPermit or seal a ProjectCharter."
+    )
+    return _record_and_return_pretool(repo_root, PreToolHookOutput(decision=dec, reason=reason))
+
+
 def _evaluate_command_pretool(
     repo_root: Path,
     cwd_anchor: Path,
     payload: PreToolHookInput,
     args_obj: Mapping[str, object],
     args_parse_failed: bool,
-    mode: PreToolEnforcementMode,
+    cfg: PreToolHookConfig,
 ) -> PreToolHookOutput:
     cmd_str = payload.command_line or str(
         args_obj.get("CommandLine") or args_obj.get("command") or ""
     )
     if args_parse_failed and not cmd_str:
-        out = _evaluate_governed_targets(repo_root, [], True, mode)
-        return _record_and_return_pretool(repo_root, out)
+        return _record_and_return_pretool(
+            repo_root, _evaluate_governed_targets(repo_root, [], True, cfg.mode)
+        )
+    if not payload.args_truncated and is_permit_issuance_shell_cmd(cmd_str):
+        return _decide_permit_issuance(repo_root, cfg)
+    if not payload.args_truncated and is_human_gated_vcs_command(cmd_str):
+        msg = (
+            "JBC/PCE PreToolUse Gate (VCS_RELEASE_CONFIRMATION): Human confirmation required "
+            "for Git history, push, pull-request, or release operation."
+        )
+        return _record_and_return_pretool(
+            repo_root, PreToolHookOutput(decision=PreToolDecisionKind.ASK, reason=msg)
+        )
     is_mutating, cmd_targets, unscoped = _extract_command_mutation_targets(
         repo_root, cmd_str, cwd_anchor
     )
     if not is_mutating and not payload.args_truncated:
         return _allow_pretool()
     out = _evaluate_governed_targets(
-        repo_root, cmd_targets, unscoped or payload.args_truncated, mode
+        repo_root, cmd_targets, unscoped or payload.args_truncated, cfg.mode
     )
     return _record_and_return_pretool(repo_root, out)
 
@@ -664,6 +696,8 @@ def evaluate_pretool_hook(
 
     if norm_tool in READONLY_TOOL_ALLOWLIST:
         return _allow_pretool()
+    if norm_tool in PERMIT_ISSUANCE_TOOLS:
+        return _decide_permit_issuance(repo_root, cfg)
 
     if norm_tool.endswith("onboard_custom_code"):
         if payload.args_truncated or args_parse_failed or bool(args_obj.get("persist")):
@@ -684,7 +718,7 @@ def evaluate_pretool_hook(
 
     if norm_tool in COMMAND_TOOLS:
         return _evaluate_command_pretool(
-            repo_root, cwd_anchor, payload, args_obj, args_parse_failed, cfg.mode
+            repo_root, cwd_anchor, payload, args_obj, args_parse_failed, cfg
         )
 
     _, _, unk_targets = _resolve_file_tool_targets(repo_root, cwd_anchor, payload, args_obj)
@@ -729,65 +763,11 @@ def run_pretool_hook_stdio(
     return decision
 
 
-def _load_hook_permit(repo_root: Path, explicit_permit: Path | None) -> CodePermit | None:
-    from jezz.codes.discovery import load_contained_permit
-
-    if explicit_permit is not None:
-        resolved = explicit_permit.resolve()
-        contained = ContainedPath.from_parts(resolved.parent, resolved.name)
-        return load_contained_permit(contained)
-    default_permit = ContainedPath.from_parts(repo_root, _DEFAULT_PERMIT_RELPATH)
-    if default_permit.resolved_path.is_file():
-        return load_contained_permit(default_permit)
-    return None
-
-
-def _inspect_workspace_changes(
-    repo_root: Path,
-    units: tuple[InspectedUnit, ...],
-    inspector: BuildingInspector,
-    permit: CodePermit | None,
-    reference_date: date | None,
-) -> InspectionReport | None:
-    from jezz.codes.ratchet import (
-        DiffBaseMode,
-        DifferentialScope,
-        GitDiffError,
-        inspect_differential_rough_in,
-        resolve_git_changed_paths,
-    )
-
-    try:
-        changed = resolve_git_changed_paths(repo_root, base_ref="HEAD", include_untracked=True)
-    except GitDiffError:
-        return inspector.inspect_rough_in(units, permit=permit, reference_date=reference_date)
-    if not changed:
-        return None
-    scope = DifferentialScope(
-        changed_paths=changed,
-        diff_mode=DiffBaseMode.GIT_REF,
-        base_ref="HEAD",
-        reference_date=reference_date,
-    )
-    return inspect_differential_rough_in(inspector, units, scope, permit=permit).report
-
-
 def _format_stop_remediation(report: InspectionReport, repo_root: Path) -> str:
-    violations = report.unwaived_violations()
-    shown = violations[:_MAX_HOOK_FINDINGS]
-    lines = [
-        f"JBC v1.3 Statutory Stop Gate (RED_TAG — {len(violations)} unwaived violation(s) "
-        "in modified workspace files):",
-    ]
-    for finding in shown:
-        loc = f"{finding.location.file_path}:L{finding.location.line}"
-        lines.append(
-            f"- {finding.code_id} ({loc}): {finding.message} -> Fix: {finding.remediation}"
-        )
-    extra = len(violations) - len(shown)
-    if extra > 0:
-        lines.append(f"- ... (+{extra} additional violation(s))")
-    cited_codes = tuple(dict.fromkeys(f.code_id for f in violations))
+    from jezz.methodology.dossier import format_stop_violation_summary
+
+    lines = [format_stop_violation_summary(report)]
+    cited_codes = tuple(dict.fromkeys(f.code_id for f in report.unwaived_violations()))
     try:
         from jezz.agents import format_self_healing_context, load_workspace_learnings
 
@@ -803,19 +783,6 @@ def _format_stop_remediation(report: InspectionReport, repo_root: Path) -> str:
         "`jbc_inspect_differential` or `jezz inspect` before completing your turn."
     )
     return "\n".join(lines)
-
-
-def _discover_or_block_syntax(repo_root: Path) -> tuple[InspectedUnit, ...] | StopHookOutput:
-    from jezz.codes.discovery import discover_workspace_units
-
-    try:
-        return discover_workspace_units(repo_root)
-    except SyntaxError as exc:
-        loc = f"{exc.filename or '<unknown>'}:L{exc.lineno or 1}"
-        return _block_stop(
-            f"JBC v1.3 Statutory Stop Gate (SYNTAX_ERROR at {loc}): {exc.msg}. "
-            "Repair invalid source syntax before completing your turn."
-        )
 
 
 def _check_unsealed_active_permit(repo_root: Path) -> StopHookOutput | None:
@@ -862,18 +829,11 @@ def evaluate_stop_hook(
     if repo_root is None or (cfg.require_jezz_marker and not has_jezz_workspace_marker(repo_root)):
         return _allow_stop()
 
-    discovered = _discover_or_block_syntax(repo_root)
-    if isinstance(discovered, StopHookOutput):
-        return discovered
-    if not discovered:
-        return _allow_stop()
+    from jezz.methodology.dossier import inspect_stop_hook_workspace
 
-    from jezz.codes.discovery import build_workspace_inspector, parse_optional_iso_date
-
-    permit = _load_hook_permit(repo_root, cfg.permit_path)
-    ref_date = parse_optional_iso_date(cfg.as_of)
-    inspector = build_workspace_inspector(repo_root, discovered)
-    report = _inspect_workspace_changes(repo_root, discovered, inspector, permit, ref_date)
+    report, syntax_err = inspect_stop_hook_workspace(repo_root, cfg.permit_path, cfg.as_of)
+    if syntax_err is not None:
+        return _block_stop(syntax_err)
     if report is not None and not report.is_occupiable:
         cited_codes = tuple(dict.fromkeys(f.code_id for f in report.unwaived_violations()))
         reason = _format_stop_remediation(report, repo_root)

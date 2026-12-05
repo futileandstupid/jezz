@@ -11,6 +11,11 @@
   `pce_start_intake` + `pce_seal_charter` on greenfield/multi-slice visions), author failing
   reproduction/property tests in `test_files`, attest failure via `pce_verify_red_test` to
   unlock `SYNTHESIZE_GREEN`, and seal via `pce_seal_permit`.
+- **Supervised Permit & VCS Governance:** `pce_open_permit`, `pce_seal_charter`, and
+  `jezz permit open` prompt `ASK` by default unless `[pretool] permit_open_decision = "allow"` is
+  configured, and hard-`DENY` whenever `JEZZ_PERMIT_HMAC_KEY` or `JEZZ_PERMIT_SUPERVISOR_LOCK=1`
+  is set. `git add`, `git commit`, `git push`, `gh pr create`, `gh pr merge`, and
+  `gh release create` require human `ASK` confirmation, with bot-identity PR separation on `main`.
 - Never hardcode filesystem paths (`JBC-SEC-006`). Calculate every path dynamically from known
   file, package, or injected root anchors (`Path(__file__).resolve()`, `importlib.resources`,
   `tmp_path` / `tempfile`, or `ContainedPath.from_parts(anchor, rel)`).
