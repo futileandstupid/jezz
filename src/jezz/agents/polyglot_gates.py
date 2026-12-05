@@ -166,13 +166,15 @@ def _resolve_local_node_bin_dir(
     binary_name: str,
     workspace_root: Path | None = None,
 ) -> Path | None:
+    bin_dir = ContainedPath.from_parts(pkg_root, "node_modules/.bin")
     candidate = ContainedPath.from_parts(pkg_root, f"node_modules/.bin/{binary_name}")
-    if candidate.resolved_path.is_file():
-        return candidate.resolved_path.parent
+    if bin_dir.resolved_path.is_dir() and candidate.resolved_path.is_file():
+        return bin_dir.resolved_path
     if workspace_root is not None and workspace_root.resolve() != pkg_root.resolve():
+        ws_bin = ContainedPath.from_parts(workspace_root, "node_modules/.bin")
         hoisted = ContainedPath.from_parts(workspace_root, f"node_modules/.bin/{binary_name}")
-        if hoisted.resolved_path.is_file():
-            return hoisted.resolved_path.parent
+        if ws_bin.resolved_path.is_dir() and hoisted.resolved_path.is_file():
+            return ws_bin.resolved_path
     return None
 
 

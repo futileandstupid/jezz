@@ -11,6 +11,8 @@ from pathlib import Path
 import icontract
 import pytest
 
+from jezz.agents.polyglot_gates import TypeScriptSubprocessGateRunner
+from jezz.agents.workspace import WorkspaceSandbox
 from jezz.codes import (
     BuildingInspector,
     ContractProofStatus,
@@ -664,3 +666,34 @@ def test_rt_06_tracemalloc_codes_inspection_within_watchdog_budget() -> None:
     assert elapsed_ms < 28_000.0, (
         f"total={elapsed_ms:.1f}ms init={init_ms:.1f}ms load={load_ms:.1f}ms insp={insp_ms:.1f}ms"
     )
+
+
+def test_rt_07_ts_gate_runner_resolves_symlinked_node_modules_bin_vitest(tmp_path: Path) -> None:
+    """INV-0516: symlinked node_modules/.bin/vitest -> ../vitest/vitest.mjs stays on PATH."""
+    pkg = tmp_path / "packages" / "demo"
+    (pkg / "src").mkdir(parents=True)
+    (pkg / "package.json").write_text('{"name": "demo", "version": "1.0.0"}\n', encoding="utf-8")
+    ts_rel = "packages/demo/src/app.test.ts"
+    ts_src = "export const ok: number = 1;\n"
+    (tmp_path / ts_rel).write_text(ts_src, encoding="utf-8")
+
+    vitest_impl = pkg / "node_modules" / "vitest" / "vitest.mjs"
+    vitest_impl.parent.mkdir(parents=True)
+    vitest_impl.write_text("#!/bin/sh\necho '1 passed'\n", encoding="utf-8")
+    vitest_impl.chmod(0o755)
+
+    tsc_impl = pkg / "node_modules" / "typescript" / "bin" / "tsc.mjs"
+    tsc_impl.parent.mkdir(parents=True)
+    tsc_impl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    tsc_impl.chmod(0o755)
+
+    bin_dir = pkg / "node_modules" / ".bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "vitest").symlink_to("../vitest/vitest.mjs")
+    (bin_dir / "tsc").symlink_to("../typescript/bin/tsc.mjs")
+
+    sandbox = WorkspaceSandbox(tmp_path, frozenset({ts_rel}))
+    unit = parse_typescript_unit(ts_rel, ts_src)
+    atts = TypeScriptSubprocessGateRunner(timeout_sec=10.0).run_gates(sandbox, (unit,))
+    assert len(atts) == 2
+    assert all(a.passed for a in atts), [a.summary for a in atts]

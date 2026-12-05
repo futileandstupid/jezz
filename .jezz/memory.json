@@ -173,6 +173,17 @@
         "jezz.codes.dep_graph.collect_sql_vars",
         "jezz.codes.rules_sec_obs.check_sec_001"
       ]
+    },
+    {
+      "mandate_id": "MND-R5-VITEST-BIN-DIR",
+      "title": "Preserve node_modules/.bin directory when resolving symlinked vitest/tsc shims",
+      "artifact_digest": "c568e8186fed115bfdcd4a30a22e7ae7993bb91efd80544c5ac4b9a12f766e94",
+      "invariants": [
+        "INV-0516 (tests.test_fifth_review_redteam.test_rt_07_ts_gate_runner_resolves_symlinked_node_modules_bin_vitest): TypeScriptSubprocessGateRunner resolves symlinked node_modules/.bin/vitest -> ../vitest/vitest.mjs shims via node_modules/.bin rather than the symlink target parent directory."
+      ],
+      "contract_symbols": [
+        "jezz.agents.polyglot_gates.TypeScriptSubprocessGateRunner"
+      ]
     }
   ],
   "architectural_notes": [],
