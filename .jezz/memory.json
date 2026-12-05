@@ -213,6 +213,17 @@
         "jezz.codes.call_flow.refine_discrepancies_with_call_flow",
         "jezz.codes.rules_vrf.check_vrf_003_batch"
       ]
+    },
+    {
+      "mandate_id": "MND-R5-GH-SQUASH-MERGE",
+      "title": "Allow non-admin gh pr squash merge in PreToolUse gate and codify PR CI monitoring + squash-merge workflow",
+      "artifact_digest": "afc94fff776c3ffa8b40d610a2e61b7a1a4ab71cd15729c1ec966e1963dbc053",
+      "invariants": [
+        "INV-0519 (tests.test_fifth_review_redteam.test_rt_08_pretool_gate_allows_gh_pr_squash_merge_and_blocks_unsafe_flags): classify_shell_command permits 'gh pr merge <pr> --squash [--auto]' without mutating workspace files while blocking '--admin', '-d'/'--delete-branch', and non-squash merge flags."
+      ],
+      "contract_symbols": [
+        "jezz.plugin.classify_shell_command"
+      ]
     }
   ],
   "architectural_notes": [],

@@ -28,4 +28,4 @@
 - **Blueprint CAD Extraction & LVS Verification:** `uv run jezz blueprint .` and `npm --prefix packages/jezz-blueprint test`
 - **Static Type Checking (`mypy --strict`):** `uv run mypy .`
 - **Lint & Format Check:** `uv run ruff check .` and `uv run ruff format --check .`
-- **Protected Branch Workflow (`main-statutory-protection`):** `futileandstupid/jezz` enforces `bypass_actors = []` on `main` (PR + green CI required; never push directly to `main`). Account-wide fleet settings and cross-repo `BlueprintGraph` snapshots are governed by sibling control-plane repository `futileandstupid/steward`.
+- **Protected Branch Workflow (`main-statutory-protection`):** `futileandstupid/jezz` enforces `bypass_actors = []` on `main` (PR + green CI required; never push directly to `main`). Whenever opening or updating a PR, actively monitor GitHub Actions CI to completion (`gh run watch <run_id> --exit-status`) and enable/execute squash merge (`gh pr merge <pr> --squash --auto` or `gh pr merge <pr> --squash` once green). Account-wide fleet settings and cross-repo `BlueprintGraph` snapshots are governed by sibling control-plane repository `futileandstupid/steward`.

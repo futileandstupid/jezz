@@ -411,10 +411,10 @@ _GIT_SUB_PREDICATES: Final[Mapping[str, Callable[[Sequence[str]], bool]]] = Mapp
 
 
 def _classify_git_sub(sub: str, sub_tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
-    if sub in _GIT_PURE_READONLY_SUBS and not any(t.startswith("--output") for t in sub_tail):
-        return False, (), False
     pred = _GIT_SUB_PREDICATES.get(sub)
-    if pred is not None and pred(sub_tail):
+    if (sub in _GIT_PURE_READONLY_SUBS and not any(t.startswith("--output") for t in sub_tail)) or (
+        pred is not None and pred(sub_tail)
+    ):
         return False, (), False
     return True, _non_flag_args(sub_tail), True
 
@@ -438,9 +438,16 @@ def _classify_git(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
 
 
 def _classify_gh(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
-    g, a = (tail[0], tail[1]) if len(tail) >= 2 else ("", "")
+    g, a, rest = (tail[0], tail[1], tail[2:]) if len(tail) >= 2 else ("", "", ())
+    bad_m = _words("--admin -d --delete-branch --merge -m --rebase -r -F --body-file")
+    is_sq = (
+        (g, a) == ("pr", "merge")
+        and any(t in {"--squash", "-s"} for t in rest)
+        and not any(t in bad_m or t.startswith("--body-file=") for t in rest)
+    )
     is_ro = (
-        (g == "pr" and a in _words("list view status checks diff create"))
+        is_sq
+        or (g == "pr" and a in _words("list view status checks diff create"))
         or (g == "run" and a in _words("list view watch"))
         or (g, a) in {("repo", "view"), ("auth", "status")}
     )
@@ -949,40 +956,37 @@ def _ensure_target_workspace_dir(spec: PluginInstallSpec) -> Path:
 @jezz_callable
 def initialize_jezz_workspace(spec: PluginInstallSpec) -> WorkspaceInitReport:
     """Install the Antigravity ``jezz`` plugin bundle and optional workspace config hooks."""
-    resolved_repo = _ensure_target_workspace_dir(spec)
+    repo = _ensure_target_workspace_dir(spec)
     jezz_exe = (
-        spec.jezz_executable.resolve()
-        if spec.jezz_executable
-        else resolve_jezz_executable(resolved_repo)
+        spec.jezz_executable.resolve() if spec.jezz_executable else resolve_jezz_executable(repo)
     )
     written, skipped = list[str](), list[str]()
     if spec.scaffold is not None:
         s_w, s_s = _materialize_scaffold_template(
-            resolve_scaffold_template_dir(spec.scaffold), resolved_repo, overwrite=spec.overwrite
+            resolve_scaffold_template_dir(spec.scaffold), repo, overwrite=spec.overwrite
         )
         written.extend(s_w)
         skipped.extend(s_s)
-    plugin_dir = _resolve_plugin_target_dir(spec, resolved_repo)
+    plugin_dir = _resolve_plugin_target_dir(spec, repo)
     if plugin_dir is not None:
         p_w, p_s = _install_plugin_bundle(plugin_dir, spec)
         written.extend(p_w)
         skipped.extend(p_s)
-    py_up, up_path = (
-        _maybe_bootstrap_pyproject(resolved_repo, spec.default_model)
+    py_up, up_p = (
+        _maybe_bootstrap_pyproject(repo, spec.default_model)
         if spec.bootstrap_pyproject
         else (False, None)
     )
-    if up_path is not None:
-        written.append(up_path)
+    written.extend([up_p] if up_p is not None else [])
     pc_inst, h_w, h_s = (
-        _maybe_install_pre_commit(resolved_repo, overwrite=spec.overwrite)
+        _maybe_install_pre_commit(repo, overwrite=spec.overwrite)
         if spec.install_pre_commit
         else (False, None, None)
     )
     written.extend([h_w] if h_w is not None else [])
     skipped.extend([h_s] if h_s is not None else [])
     return WorkspaceInitReport(
-        repo_root=resolved_repo,
+        repo_root=repo,
         plugin_scope=spec.scope,
         scaffold_applied=spec.scaffold,
         plugin_dir=plugin_dir,

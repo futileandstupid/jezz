@@ -43,6 +43,7 @@ from jezz.methodology.mandate import (
     ModuleWriteScope,
     partition_permit_paths,
 )
+from jezz.plugin import classify_shell_command
 
 
 def _py_sec_count(src: str) -> int:
@@ -697,3 +698,43 @@ def test_rt_07_ts_gate_runner_resolves_symlinked_node_modules_bin_vitest(tmp_pat
     atts = TypeScriptSubprocessGateRunner(timeout_sec=10.0).run_gates(sandbox, (unit,))
     assert len(atts) == 2
     assert all(a.passed for a in atts), [a.summary for a in atts]
+
+
+def test_rt_08_pretool_gate_allows_gh_pr_squash_merge_and_blocks_unsafe_flags(
+    tmp_path: Path,
+) -> None:
+    """INV-0519: PreToolUse allows non-admin gh pr merge --squash [--auto] and blocks bypasses."""
+    assert classify_shell_command("gh pr merge 26 --squash --auto") == (False, (), False)
+    assert classify_shell_command("gh pr merge 26 --squash") == (False, (), False)
+    assert classify_shell_command("gh pr merge 26 -s --auto") == (False, (), False)
+
+    for blocked in (
+        "gh pr merge 26",
+        "gh pr merge 26 --merge",
+        "gh pr merge 26 --rebase",
+        "gh pr merge 26 --squash --admin",
+        "gh pr merge 26 --squash --delete-branch",
+        "gh pr merge 26 --squash -d",
+        "gh pr merge 26 --squash --body-file msg.txt",
+    ):
+        is_mut, _, unscoped = classify_shell_command(blocked)
+        assert is_mut and unscoped, blocked
+
+    repo = _seed_rt_governed_repo(tmp_path)
+    allowed = evaluate_pretool_hook(
+        PreToolHookInput(
+            tool_name="run_command",
+            command_line="gh pr merge 26 --squash --auto",
+            workspace_paths=(str(repo),),
+        )
+    )
+    assert allowed.decision == PreToolDecisionKind.ALLOW
+
+    denied = evaluate_pretool_hook(
+        PreToolHookInput(
+            tool_name="run_command",
+            command_line="gh pr merge 26 --squash --admin",
+            workspace_paths=(str(repo),),
+        )
+    )
+    assert denied.decision == PreToolDecisionKind.DENY
