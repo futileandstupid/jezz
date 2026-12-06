@@ -200,7 +200,7 @@ def test_release_version_and_pyproject_metadata_parity() -> None:
     assert '"version": "0.8.0"' in bp_pkg
 
     rel_ok = "gh release create v0.8.0 --target main --title 'jezz v0.8.0' --notes-file notes.md"
-    assert classify_shell_command(rel_ok) == (False, (), False)
+    assert classify_shell_command(rel_ok)[0] is True
     assert classify_shell_command("gh release view v0.8.0") == (False, (), False)
     assert classify_shell_command("gh release create v0.8.0 .env")[0] is True
     assert classify_shell_command("gh release delete v0.8.0")[0] is True

@@ -34,6 +34,8 @@ from jezz.guards import (
 METHODOLOGY_NAME: Final[str] = "Permit-and-Contract Engineering"
 METHODOLOGY_ACRONYM: Final[str] = "PCE"
 PERMIT_HMAC_ENV_VAR: Final[str] = "JEZZ_PERMIT_HMAC_KEY"
+SUPERVISOR_LOCK_ENV_VAR: Final[str] = "JEZZ_PERMIT_SUPERVISOR_LOCK"
+CHARTER_RELPATH: Final[str] = ".jezz/charter.json"
 
 _USER_STORY_THEATRE_RE: Final[re.Pattern[str]] = re.compile(
     r"\bas\s+an?\s+[^,\n]{1,60},\s*i\s+want\b",
@@ -626,6 +628,7 @@ class PreToolHookConfig(BaseModel):
     workspace_override: Path | None = None
     mode: PreToolEnforcementMode = PreToolEnforcementMode.DENY
     require_jezz_marker: bool = True
+    permit_open_decision: PreToolDecisionKind | None = None
 
 
 class PreToolHookOutput(BaseModel):
@@ -667,9 +670,12 @@ def _canonical_permit_seal(payload: object) -> PermitSealStr:
 
 def _is_test_relpath(rel_path: str) -> bool:
     posix = PurePosixPath(rel_path.strip("/"))
-    if any(seg in {"tests", "test", "__tests__"} for seg in posix.parts[:-1]):
+    dir_parts = tuple(s.lower() for s in posix.parts[:-1])
+    if any(seg in {"tests", "__tests__"} for seg in dir_parts):
         return True
-    if posix.parts and posix.parts[0] == "src":
+    if dir_parts and dir_parts[0] in {"test", "benches"}:
+        return True
+    if dir_parts and dir_parts[0] in {"src", "cmd", "internal", "pkg"}:
         return False
     low = posix.name.lower()
     if low.startswith("test_") or low.endswith(("_test.py", "_test.go", "_test.rs")):

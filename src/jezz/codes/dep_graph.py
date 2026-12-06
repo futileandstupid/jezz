@@ -1,6 +1,5 @@
 """Shared O(V + E) iterative Tarjan SCC and static exec allowlist kernel for JBC Edition 1.3."""
 
-import ast
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -11,7 +10,29 @@ from typing import Annotated, Final
 import icontract
 from pydantic import Field
 
+from jezz.codes.permits import BinaryExecSpec, Sec001AllowlistPolicy
 from jezz.codes.polyglot_ir import PolyglotImport, SupportedLanguage
+from jezz.codes.rules_dbc import (
+    bind_helper_call_params as bind_helper_call_params,
+)
+from jezz.codes.rules_dbc import (
+    collect_sql_vars as collect_sql_vars,
+)
+from jezz.codes.rules_dbc import (
+    extract_assign_pair as extract_assign_pair,
+)
+from jezz.codes.rules_dbc import (
+    is_dynamic_sql_query as is_dynamic_sql_query,
+)
+from jezz.codes.rules_dbc import (
+    is_untyped_object_bag as is_untyped_object_bag,
+)
+from jezz.codes.rules_dbc import (
+    model_is_strictly_closed as model_is_strictly_closed,
+)
+from jezz.codes.rules_dbc import (
+    unshadowed_top_nodes as unshadowed_top_nodes,
+)
 from jezz.guards import BoundedText, InstanceGuard, LoopBudget, jezz_callable
 
 type ModuleRefStr = Annotated[str, Field(max_length=1024)]
@@ -233,12 +254,20 @@ _SAFE_GIT_SUBCOMMANDS: Final[frozenset[str]] = _words(
     "switch branch tag stash fetch pull push init clone rm mv reset restore clean "
     "describe shortlog blame"
 )
-_PARAMETERIZED_SAFE_BINARIES: Final[frozenset[str]] = _words(
-    "git pytest mypy ruff tsc vitest agy pass-cli op security secret-tool echo printf "
-    "sleep true false cat ls mkdir rm cp mv chmod stat sha256sum shasum jq"
+_GIT_VAL_FLAGS: Final[frozenset[str]] = _words(
+    "-m --message -F -b -B --depth --format --pretty --author --grep -n --max-count"
 )
-_SUBCOMMAND_REQUIRED_BINS: Final[frozenset[str]] = _words(
-    "pass-cli op security secret-tool ruff vitest"
+_PYTEST_VAL_FLAGS: Final[frozenset[str]] = _words("-k -m --maxfail --hypothesis-seed")
+_MYPY_VAL_FLAGS: Final[frozenset[str]] = frozenset({"--python-version"})
+_RUFF_VAL_FLAGS: Final[frozenset[str]] = _words("--target-version --line-length")
+_RUFF_SAFE_SUBS: Final[frozenset[str]] = _words("check format version rule linter")
+_CARGO_VAL_FLAGS: Final[frozenset[str]] = _words(
+    "-p --package --test --bin --example --bench --features --target -j --jobs"
+)
+_GO_VAL_FLAGS: Final[frozenset[str]] = _words("-run -bench -count -timeout -parallel -p -tags")
+_AGY_VAL_FLAGS: Final[frozenset[str]] = _words("--model --conversation --print --output-format")
+_PARAMETERIZED_SAFE_BINARIES: Final[frozenset[str]] = _words(
+    "tsc vitest echo printf sleep true false cat ls mkdir rm cp mv chmod stat sha256sum shasum jq"
 )
 _EMBEDDED_EXEC_FLAG_PREFIXES: Final[tuple[str, ...]] = (
     "--to-command",
@@ -302,6 +331,29 @@ def is_shell_exec_flag(flag_token: BoundedText) -> bool:
     ):
         return True
     return _POSIX_SHORT_C_FLAG_RE.match(tok) is not None
+
+
+def _has_unguarded_dyn_before_terminator(
+    tail: Sequence[BoundedText | None],
+    val_flags: frozenset[str],
+    terminators: frozenset[str] = frozenset({"--"}),
+) -> bool:
+    pos = 0
+    budget = LoopBudget(max_steps=512)
+    while pos < len(tail):
+        budget.tick()
+        tok = tail[pos]
+        if tok in terminators:
+            return False
+        if tok is None:
+            return True
+        if tok.strip() in val_flags:
+            if pos + 1 >= len(tail):
+                return True
+            pos += 2
+            continue
+        pos += 1
+    return False
 
 
 def _is_safe_env_assignment(opt: str) -> bool:
@@ -414,7 +466,7 @@ def _scan_wrapper_flags(
     pos = start_pos
     used_cpu = False
     split_extra: tuple[str, ...] = ()
-    budget = LoopBudget(max_steps=64)
+    budget = LoopBudget(max_steps=max(64, len(tokens) + 16))
     while pos < len(tokens) and tokens[pos] != "--":
         budget.tick()
         advance, is_cpu, extra = _step_wrapper_option(stem, val_flags, tokens, pos)
@@ -448,7 +500,7 @@ def _advance_past_wrappers(
 ) -> tuple[int, tuple[BoundedText | None, ...]]:
     cur_tokens: tuple[BoundedText | None, ...] = tuple(tokens)
     idx = 0
-    budget = LoopBudget(max_steps=128)
+    budget = LoopBudget(max_steps=max(128, len(tokens) * 2 + 16))
     while idx < len(cur_tokens):
         budget.tick()
         step = _consume_single_wrapper(cur_tokens, idx)
@@ -465,7 +517,7 @@ def _advance_past_wrappers(
 
 def _skip_py_interpreter_flags(rest: Sequence[BoundedText | None]) -> int:
     pos = 0
-    budget = LoopBudget(max_steps=64)
+    budget = LoopBudget(max_steps=max(64, len(rest) + 16))
     while pos < len(rest):
         budget.tick()
         tok = rest[pos]
@@ -483,15 +535,26 @@ def _skip_py_interpreter_flags(rest: Sequence[BoundedText | None]) -> int:
     return -1
 
 
+def _is_unsafe_py_cli_tool(stem: str, rest: Sequence[BoundedText | None]) -> bool:
+    if any(t is not None and (t.strip() == "-c" or t.strip().startswith("--config")) for t in rest):
+        return True
+    if stem == "ruff":
+        if not rest or rest[0] is None or rest[0].strip() not in _RUFF_SAFE_SUBS:
+            return True
+        return _has_unguarded_dyn_before_terminator(rest[1:], _RUFF_VAL_FLAGS)
+    vflags = _PYTEST_VAL_FLAGS if stem == "pytest" else _MYPY_VAL_FLAGS
+    return _has_unguarded_dyn_before_terminator(rest, vflags)
+
+
 def _is_unsafe_py_module_mode(mod_tok: str, tail: Sequence[BoundedText | None]) -> bool:
     if not mod_tok or mod_tok.startswith("-") or mod_tok.split(".")[0] in _PY_BANNED_MOD_HEADS:
         return True
-    if all(t is not None for t in tail):
-        return False
-    first_dyn = tail.index(None)
-    if "--" in tail[:first_dyn]:
-        return False
-    return mod_tok not in {"pytest", "mypy", "ruff", "unittest"} or "-c" in tail[:first_dyn]
+    if _has_embedded_exec_indicator(tail):
+        return True
+    if mod_tok in {"pytest", "mypy", "ruff", "unittest"}:
+        eff_stem = "mypy" if mod_tok == "unittest" else mod_tok
+        return _is_unsafe_py_cli_tool(eff_stem, tail)
+    return any(t is None for t in tail)
 
 
 def _is_unsafe_python_exec(rest: Sequence[BoundedText | None]) -> bool:
@@ -502,7 +565,9 @@ def _is_unsafe_python_exec(rest: Sequence[BoundedText | None]) -> bool:
     if mode_tok == "-m":
         mod_tok = (rest[pos + 1] or "").strip() if pos + 1 < len(rest) and rest[pos + 1] else ""
         return _is_unsafe_py_module_mode(mod_tok, rest[pos + 2 :])
-    return mode_tok.startswith("-") or not mode_tok.endswith((".py", ".pyc"))
+    if not mode_tok.endswith((".py", ".pyc")) or mode_tok.startswith("-"):
+        return True
+    return _has_unguarded_dyn_before_terminator(rest[pos + 1 :], frozenset())
 
 
 def _is_bad_node_flag(s: str) -> bool:
@@ -523,14 +588,16 @@ def _is_unsafe_node_test_tail(tail: Sequence[BoundedText | None]) -> bool:
 
 
 def _is_unsafe_node_script(rest: Sequence[BoundedText | None]) -> bool:
-    for tok in rest:
+    for idx, tok in enumerate(rest):
         if tok is None:
             return True
         s = tok.strip()
         if not s:
             continue
         if not s.startswith("-"):
-            return not s.endswith((".js", ".mjs", ".cjs", ".ts", ".tsx"))
+            if not s.endswith((".js", ".mjs", ".cjs", ".ts", ".tsx")):
+                return True
+            return _has_unguarded_dyn_before_terminator(rest[idx + 1 :], frozenset())
         if _is_bad_node_flag(s):
             return True
     return True
@@ -550,15 +617,17 @@ def _is_unsafe_deno(rest: Sequence[BoundedText | None]) -> bool:
         return True
     sub = rest[0].strip()
     if sub == "test":
-        return any(t is None for t in rest[1:])
+        return _has_unguarded_dyn_before_terminator(rest[1:], frozenset())
     if sub != "run":
         return True
-    for tok in rest[1:]:
+    for idx, tok in enumerate(rest[1:], start=1):
         if tok is None:
             return True
         s = tok.strip()
         if not s.startswith("-"):
-            return not s.endswith((".ts", ".tsx", ".js", ".mjs"))
+            if not s.endswith((".ts", ".tsx", ".js", ".mjs")):
+                return True
+            return _has_unguarded_dyn_before_terminator(rest[idx + 1 :], frozenset())
     return True
 
 
@@ -566,12 +635,14 @@ def _is_unsafe_script_runtime(stem: str, rest: Sequence[BoundedText | None]) -> 
     if stem == "deno":
         return _is_unsafe_deno(rest)
     suffixes = (".php",) if _PHP_BIN_RE.fullmatch(stem) is not None else (".pl", ".rb", ".lua")
-    for tok in rest:
+    for idx, tok in enumerate(rest):
         if tok is None:
             return True
         s = tok.strip()
         if not s.startswith("-"):
-            return not s.endswith(suffixes)
+            if not s.endswith(suffixes):
+                return True
+            return _has_unguarded_dyn_before_terminator(rest[idx + 1 :], frozenset())
         if _SCRIPT_EVAL_FLAG_RE.match(s) is not None or s in {"--run", "--eval"}:
             return True
     return True
@@ -591,21 +662,31 @@ def _find_uv_run_target_pos(rest: Sequence[BoundedText | None]) -> int:
     return -1
 
 
-def _is_unsafe_uv_or_poetry(rest: Sequence[BoundedText | None], max_depth: int) -> bool:
+def _is_unsafe_uv_or_poetry(
+    rest: Sequence[BoundedText | None],
+    max_depth: int,
+    policy: Sec001AllowlistPolicy | None,
+) -> bool:
     if not rest or rest[0] is None:
         return True
     sub = rest[0].strip()
     if sub in {"sync", "lock", "venv", "version"}:
         return any(t is None for t in rest[1:])
     if sub in {"add", "remove"}:
-        return any(t in {"-c", "--config-file"} for t in rest[1:] if t is not None)
+        if any(t in {"-c", "--config-file"} for t in rest[1:] if t is not None):
+            return True
+        return _has_unguarded_dyn_before_terminator(rest[1:], frozenset({"--group"}))
     if sub != "run":
         return True
     target_pos = _find_uv_run_target_pos(rest)
-    return True if target_pos < 0 else _check_shell_tokens(rest[target_pos:], max_depth - 1)
+    return True if target_pos < 0 else _check_shell_tokens(rest[target_pos:], max_depth - 1, policy)
 
 
-def _is_unsafe_npx(rest: Sequence[BoundedText | None], max_depth: int) -> bool:
+def _is_unsafe_npx(
+    rest: Sequence[BoundedText | None],
+    max_depth: int,
+    policy: Sec001AllowlistPolicy | None,
+) -> bool:
     if not rest:
         return True
     for idx, tok in enumerate(rest):
@@ -615,9 +696,11 @@ def _is_unsafe_npx(rest: Sequence[BoundedText | None], max_depth: int) -> bool:
         if s in {"-c", "--call", "--shell-auto-fallback"} or s.startswith("--call="):
             return True
         if s == "--":
-            return idx + 1 >= len(rest) or _check_shell_tokens(rest[idx + 1 :], max_depth - 1)
+            return idx + 1 >= len(rest) or _check_shell_tokens(
+                rest[idx + 1 :], max_depth - 1, policy
+            )
         if not s.startswith("-"):
-            return _check_shell_tokens(rest[idx:], max_depth - 1)
+            return _check_shell_tokens(rest[idx:], max_depth - 1, policy)
     return True
 
 
@@ -626,14 +709,21 @@ def _is_unsafe_npm_sub(
 ) -> bool:
     if sub == "test":
         return any(t is None for t in rest[1:])
-    return sub not in {"install", "ci", "add", "remove"} or any(
+    if sub not in {"install", "ci", "add", "remove"} or any(
         s.startswith("--script-shell") for s in tail_strs
-    )
+    ):
+        return True
+    return _has_unguarded_dyn_before_terminator(rest[1:], frozenset())
 
 
-def _is_unsafe_pkg_manager(stem: str, rest: Sequence[BoundedText | None], max_depth: int) -> bool:
+def _is_unsafe_pkg_manager(
+    stem: str,
+    rest: Sequence[BoundedText | None],
+    max_depth: int,
+    policy: Sec001AllowlistPolicy | None,
+) -> bool:
     if stem in {"npx", "bunx", "pipx"}:
-        return _is_unsafe_npx(rest, max_depth)
+        return _is_unsafe_npx(rest, max_depth, policy)
     if not rest or rest[0] is None:
         return True
     sub = rest[0].strip()
@@ -641,14 +731,21 @@ def _is_unsafe_pkg_manager(stem: str, rest: Sequence[BoundedText | None], max_de
     if stem in {"npm", "pnpm", "yarn"}:
         return _is_unsafe_npm_sub(sub, rest, tail_strs)
     if stem == "cargo":
-        return sub not in _CARGO_SAFE_SUBS or any(s.startswith("--config") for s in tail_strs)
-    return sub not in _GO_SAFE_SUBS or any(s.startswith(("-exec", "-toolexec")) for s in tail_strs)
+        if sub not in _CARGO_SAFE_SUBS or any(s.startswith("--config") for s in tail_strs):
+            return True
+        return _has_unguarded_dyn_before_terminator(rest[1:], _CARGO_VAL_FLAGS)
+    if sub not in _GO_SAFE_SUBS or any(
+        s.startswith(("-exec", "-toolexec", "-vettool", "-overlay")) for s in tail_strs
+    ):
+        return True
+    return _has_unguarded_dyn_before_terminator(rest[1:], _GO_VAL_FLAGS)
 
 
 def _dispatch_runtime_or_pkg(
     stem: str,
     rest: Sequence[BoundedText | None],
     max_depth: int,
+    policy: Sec001AllowlistPolicy | None,
 ) -> bool | None:
     if _PYTHON_BIN_RE.fullmatch(stem) is not None:
         return _is_unsafe_python_exec(rest)
@@ -661,9 +758,9 @@ def _dispatch_runtime_or_pkg(
     ):
         return _is_unsafe_script_runtime(stem, rest)
     if stem in {"uv", "poetry"}:
-        return _is_unsafe_uv_or_poetry(rest, max_depth)
+        return _is_unsafe_uv_or_poetry(rest, max_depth, policy)
     if stem in {"npx", "bunx", "pipx", "npm", "pnpm", "yarn", "cargo", "go"}:
-        return _is_unsafe_pkg_manager(stem, rest, max_depth)
+        return _is_unsafe_pkg_manager(stem, rest, max_depth, policy)
     return None
 
 
@@ -678,7 +775,9 @@ def _has_bad_git_post_flag(sub: str, tail: Sequence[BoundedText | None]) -> bool
             return True
         if allow_u_pack and (s == "-u" or (s.startswith("-u") and not s.startswith("--"))):
             return True
-    return False
+    return _has_unguarded_dyn_before_terminator(
+        tail, _GIT_VAL_FLAGS, frozenset({"--", "--end-of-options"})
+    )
 
 
 def _step_git_pre_flag(s: str, rest: Sequence[BoundedText | None], pos: int) -> int:
@@ -691,7 +790,7 @@ def _step_git_pre_flag(s: str, rest: Sequence[BoundedText | None], pos: int) -> 
 
 def _is_unsafe_git_exec(rest: Sequence[BoundedText | None]) -> bool:
     pos = 0
-    budget = LoopBudget(max_steps=64)
+    budget = LoopBudget(max_steps=max(64, len(rest) + 16))
     while pos < len(rest):
         budget.tick()
         tok = rest[pos]
@@ -722,9 +821,87 @@ def _has_embedded_exec_indicator(rest: Sequence[BoundedText | None]) -> bool:
     return False
 
 
-def _is_unsafe_general_binary(stem: str, rest: Sequence[BoundedText | None]) -> bool:
+def _step_policy_flag(
+    spec: BinaryExecSpec, s: str, rest: Sequence[BoundedText | None], pos: int
+) -> int:
+    if "=" in s:
+        return 1 if s.split("=", maxsplit=1)[0] in spec.value_flags else -1
+    if s not in spec.allowed_flags:
+        return -1
+    if s in spec.value_flags:
+        return -1 if pos + 1 >= len(rest) else 2
+    return 1
+
+
+def _step_policy_token(spec: BinaryExecSpec, rest: Sequence[BoundedText | None], pos: int) -> int:
+    tok = rest[pos]
+    if tok == "--":
+        return len(rest) - pos
+    if tok is None:
+        return -1 if spec.require_double_dash else 1
+    s = tok.strip()
+    return _step_policy_flag(spec, s, rest, pos) if s.startswith("-") else 1
+
+
+def _is_unsafe_policy_binary(spec: BinaryExecSpec, rest: Sequence[BoundedText | None]) -> bool:
+    if _has_embedded_exec_indicator(rest):
+        return True
+    pos = 0
+    if spec.allowed_subcommands:
+        if not rest or rest[0] is None or rest[0].strip() not in spec.allowed_subcommands:
+            return True
+        pos = 1
+    budget = LoopBudget(max_steps=max(512, len(rest) + 16))
+    while pos < len(rest):
+        budget.tick()
+        step = _step_policy_token(spec, rest, pos)
+        if step < 0:
+            return True
+        pos += step
+    return False
+
+
+def _is_unsafe_secret_or_agy_cli(stem: str, rest: Sequence[BoundedText | None]) -> bool | None:
+    if stem == "agy":
+        return _has_unguarded_dyn_before_terminator(rest, _AGY_VAL_FLAGS)
+    if stem == "pass-cli":
+        return not (len(rest) == 3 and tuple(rest[:2]) == ("item", "view"))
+    if stem == "op":
+        return not (len(rest) == 2 and rest[0] == "read")
+    if stem == "security":
+        if not rest or rest[0] != "find-generic-password":
+            return True
+        return _has_unguarded_dyn_before_terminator(rest[1:], frozenset({"-s", "-a"}))
+    if stem == "secret-tool":
+        if len(rest) < 3 or rest[0] != "lookup" or (len(rest) - 1) % 2 != 0:
+            return True
+        return any(
+            rest[i] is None or (rest[i] or "").strip().startswith("-")
+            for i in range(1, len(rest), 2)
+        )
+    return None
+
+
+def _is_unsafe_dynamic_general_tail(stem: str, rest: Sequence[BoundedText | None]) -> bool:
+    cli_verdict = _is_unsafe_secret_or_agy_cli(stem, rest)
+    if cli_verdict is not None:
+        return cli_verdict
+    if stem not in _PARAMETERIZED_SAFE_BINARIES:
+        return True
+    return stem == "vitest" and (not rest or rest[0] is None)
+
+
+def _is_unsafe_general_binary(
+    stem: str,
+    rest: Sequence[BoundedText | None],
+    policy: Sec001AllowlistPolicy | None,
+) -> bool:
     if stem == "git":
         return _is_unsafe_git_exec(rest)
+    if stem in {"pytest", "mypy", "ruff"}:
+        return _is_unsafe_py_cli_tool(stem, rest)
+    if policy is not None and (p_spec := policy.lookup_binary(stem)) is not None:
+        return _is_unsafe_policy_binary(p_spec, rest)
     if _has_embedded_exec_indicator(rest):
         return True
     if any(
@@ -732,17 +909,16 @@ def _is_unsafe_general_binary(stem: str, rest: Sequence[BoundedText | None]) -> 
         for t in rest
     ):
         return True
-    if all(t is None for t in rest) and not rest:
-        return False
     if any(t is None for t in rest):
-        if stem not in _PARAMETERIZED_SAFE_BINARIES:
-            return True
-        if stem in _SUBCOMMAND_REQUIRED_BINS:
-            return not rest or rest[0] is None
+        return _is_unsafe_dynamic_general_tail(stem, rest)
     return False
 
 
-def _check_shell_tokens(tokens: Sequence[BoundedText | None], max_depth: int) -> bool:
+def _check_shell_tokens(
+    tokens: Sequence[BoundedText | None],
+    max_depth: int,
+    policy: Sec001AllowlistPolicy | None = None,
+) -> bool:
     if not tokens or max_depth <= 0:
         return True
     idx, eff_tokens = _advance_past_wrappers(tokens)
@@ -754,196 +930,29 @@ def _check_shell_tokens(tokens: Sequence[BoundedText | None], max_depth: int) ->
     stem = _canonical_exec_stem(target_tok)
     rest = eff_tokens[idx + 1 :]
     if stem in {"busybox", "toybox"}:
-        return True if (not rest or rest[0] is None) else _check_shell_tokens(rest, max_depth - 1)
+        return (
+            True
+            if (not rest or rest[0] is None)
+            else _check_shell_tokens(rest, max_depth - 1, policy)
+        )
     if stem in _BANNED_EXEC_STEMS:
         return True
-    runtime_verdict = _dispatch_runtime_or_pkg(stem, rest, max_depth)
-    return _is_unsafe_general_binary(stem, rest) if runtime_verdict is None else runtime_verdict
-
-
-_STRICT_CONFIG_PRESETS: Final[frozenset[str]] = frozenset(
-    {"STRICT_FROZEN_CONFIG", "STRICT_MUTABLE_CONFIG"}
-)
-
-
-def _ast_tail_ident(expr: ast.expr) -> str:
-    if isinstance(expr, ast.Name):
-        return expr.id
-    return expr.attr if isinstance(expr, ast.Attribute) else ""
-
-
-def _extract_model_config_value(stmt: ast.stmt) -> ast.expr | None:
-    if isinstance(stmt, ast.Assign) and any(
-        isinstance(t, ast.Name) and t.id == "model_config" for t in stmt.targets
-    ):
-        return stmt.value
-    if (
-        isinstance(stmt, ast.AnnAssign)
-        and isinstance(stmt.target, ast.Name)
-        and stmt.target.id == "model_config"
-    ):
-        return stmt.value
-    return None
-
-
-def _keywords_satisfy_strict_schema(keywords: Sequence[ast.keyword]) -> bool:
-    kw_map = {
-        kw.arg: kw.value.value
-        for kw in keywords
-        if kw.arg is not None and isinstance(kw.value, ast.Constant)
-    }
+    runtime_verdict = _dispatch_runtime_or_pkg(stem, rest, max_depth, policy)
     return (
-        kw_map.get("extra") == "forbid"
-        and kw_map.get("strict") is True
-        and kw_map.get("allow_inf_nan") is False
+        _is_unsafe_general_binary(stem, rest, policy)
+        if runtime_verdict is None
+        else runtime_verdict
     )
-
-
-@jezz_callable
-def model_is_strictly_closed(
-    cls_node: Annotated[ast.ClassDef, InstanceGuard(ast.ClassDef)],
-) -> bool:
-    """Return True iff ``cls_node`` sets strict closed Pydantic ``model_config``."""
-    if _keywords_satisfy_strict_schema(cls_node.keywords):
-        return True
-    for stmt in cls_node.body:
-        val = _extract_model_config_value(stmt)
-        if val is None:
-            continue
-        if _ast_tail_ident(val) in _STRICT_CONFIG_PRESETS:
-            return True
-        if isinstance(val, ast.Call) and _keywords_satisfy_strict_schema(val.keywords):
-            return True
-    return False
-
-
-def _untyped_bag_bounded(expr: ast.expr, remaining_depth: int) -> bool:
-    if remaining_depth <= 0:
-        return False
-    if isinstance(expr, ast.Name) and expr.id in {"dict", "Mapping"}:
-        return True
-    if not isinstance(expr, ast.Subscript):
-        return False
-    root = _ast_tail_ident(expr.value)
-    if root == "Annotated" and isinstance(expr.slice, ast.Tuple) and expr.slice.elts:
-        return _untyped_bag_bounded(expr.slice.elts[0], remaining_depth - 1)
-    if root not in {"dict", "Mapping"}:
-        return False
-    if isinstance(expr.slice, ast.Tuple) and len(expr.slice.elts) == 2:
-        val_type = expr.slice.elts[1]
-        return isinstance(val_type, ast.Name) and val_type.id in {"object", "Any"}
-    return False
-
-
-@jezz_callable
-def is_untyped_object_bag(
-    expr: Annotated[ast.expr, InstanceGuard(ast.expr)],
-) -> bool:
-    """Return True iff ``expr`` is bare dict/Mapping or dict[str, object]/Mapping[str, object]."""
-    return _untyped_bag_bounded(expr, 16)
-
-
-def _is_dynamic_sql_raw(expr: ast.expr) -> bool:
-    if isinstance(expr, ast.JoinedStr):
-        return True
-    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add | ast.Mod):
-        return True
-    return (
-        isinstance(expr, ast.Call)
-        and isinstance(expr.func, ast.Attribute)
-        and expr.func.attr == "format"
-    )
-
-
-@jezz_callable
-def is_dynamic_sql_query(
-    expr: Annotated[ast.expr, InstanceGuard(ast.expr)],
-) -> bool:
-    """Return True iff ``expr`` builds SQL via string interpolation, ``+``/``%``, or ``.format``."""
-    return _is_dynamic_sql_raw(expr)
-
-
-@jezz_callable
-def collect_sql_vars(
-    pairs: Annotated[Sequence[tuple[str, ast.expr]], InstanceGuard(Sequence)],
-) -> Annotated[frozenset[str], InstanceGuard(frozenset)]:
-    """Propagate local identifiers assigned dynamically interpolated SQL query strings."""
-    sql_vars: set[str] = set()
-    for _ in range(4):
-        for lhs, rhs in pairs:
-            if _is_dynamic_sql_raw(rhs) or (isinstance(rhs, ast.Name) and rhs.id in sql_vars):
-                sql_vars.add(lhs)
-    return frozenset(sql_vars)
-
-
-@jezz_callable
-def extract_assign_pair(
-    stmt: Annotated[ast.AST, InstanceGuard(ast.AST)],
-) -> Annotated[tuple[str, ast.expr | None], InstanceGuard(tuple)]:
-    """Return ``(lhs_name, rhs_expr)`` for single-target ``Assign`` or ``AnnAssign`` AST nodes."""
-    if (
-        isinstance(stmt, ast.Assign)
-        and len(stmt.targets) == 1
-        and isinstance(stmt.targets[0], ast.Name)
-    ):
-        return stmt.targets[0].id, stmt.value
-    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-        return stmt.target.id, stmt.value
-    return "", None
-
-
-@jezz_callable
-def unshadowed_top_nodes(
-    top_nodes: Annotated[Sequence[ast.AST], InstanceGuard(Sequence)],
-    fn_nodes: Annotated[Sequence[ast.AST], InstanceGuard(Sequence)],
-) -> Annotated[list[ast.AST], InstanceGuard(list)]:
-    """Filter module-scope AST nodes excluding identifiers locally rebound inside ``fn_nodes``."""
-    local_stores = {
-        n.id for n in fn_nodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store | ast.Del)
-    }
-    return [
-        n for n in top_nodes if not ((lhs := extract_assign_pair(n)[0]) and lhs in local_stores)
-    ]
-
-
-@jezz_callable
-def bind_helper_call_params(
-    fn: Annotated[
-        ast.FunctionDef | ast.AsyncFunctionDef,
-        InstanceGuard((ast.FunctionDef, ast.AsyncFunctionDef)),
-    ],
-    params: Annotated[Sequence[str], Field(max_length=128)],
-    call: Annotated[ast.Call, InstanceGuard(ast.Call)],
-) -> tuple[dict[str, tuple[ast.expr, bool]], set[str]] | None:
-    """Bind helper call args/defaults into ``(expr, in_caller_scope)`` map and unbound set."""
-    if any(isinstance(a, ast.Starred) for a in call.args) or any(
-        kw.arg is None for kw in call.keywords
-    ):
-        return None
-    pos_all = [a.arg for a in [*fn.args.posonlyargs, *fn.args.args]]
-    all_p = [*params, *(a.arg for a in fn.args.kwonlyargs)]
-    bound: dict[str, tuple[ast.expr, bool]] = {}
-    d_off = len(pos_all) - len(fn.args.defaults)
-    for p_nm, d_ex in zip(pos_all[d_off:], fn.args.defaults, strict=True):
-        if p_nm in all_p:
-            bound[p_nm] = (d_ex, False)
-    for kw_a, kw_d in zip(fn.args.kwonlyargs, fn.args.kw_defaults, strict=True):
-        if kw_d is not None:
-            bound[kw_a.arg] = (kw_d, False)
-    for i in range(min(len(params), len(call.args))):
-        bound[params[i]] = (call.args[i], True)
-    for kw in call.keywords:
-        if kw.arg in all_p:
-            bound[kw.arg] = (kw.value, True)
-    return bound, set(all_p) - set(bound)
 
 
 @jezz_callable
 def has_shell_exec_vector(
     tokens: Annotated[Sequence[BoundedText | None], Field(max_length=512)],
+    *,
+    policy: Sec001AllowlistPolicy | None = None,
 ) -> bool:
     """Return True iff ``tokens`` is unresolved or invokes a shell/eval/untrusted binary."""
-    return _check_shell_tokens(tokens, max_depth=8)
+    return _check_shell_tokens(tokens, max_depth=8, policy=policy)
 
 
 __all__ = [

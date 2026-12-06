@@ -559,10 +559,12 @@ class UvSubprocessProvisionRunner:
         dev_specs = tuple(r.pep508_spec() for r in requirements if r.scope == DependencyScope.DEV)
         try:
             if run_specs:
-                _run_checked_cmd(sandbox.repo_root, ("uv", "add", *run_specs), self._timeout_sec)
+                _run_checked_cmd(
+                    sandbox.repo_root, ("uv", "add", "--", *run_specs), self._timeout_sec
+                )
             if dev_specs:
                 _run_checked_cmd(
-                    sandbox.repo_root, ("uv", "add", "--dev", *dev_specs), self._timeout_sec
+                    sandbox.repo_root, ("uv", "add", "--dev", "--", *dev_specs), self._timeout_sec
                 )
         except Exception:
             _restore_manifest_snapshot(sandbox.repo_root, before)
@@ -590,19 +592,21 @@ def _execute_ecosystem_provision_cmds(
     match language:
         case SupportedLanguage.TYPESCRIPT:
             if run_specs:
-                _run_checked_cmd(repo_root, ("npm", "install", *run_specs), timeout_sec)
+                _run_checked_cmd(repo_root, ("npm", "install", "--", *run_specs), timeout_sec)
             if dev_specs:
                 _run_checked_cmd(
-                    repo_root, ("npm", "install", "--save-dev", *dev_specs), timeout_sec
+                    repo_root, ("npm", "install", "--save-dev", "--", *dev_specs), timeout_sec
                 )
         case SupportedLanguage.RUST:
             if run_specs:
-                _run_checked_cmd(repo_root, ("cargo", "add", *run_specs), timeout_sec)
+                _run_checked_cmd(repo_root, ("cargo", "add", "--", *run_specs), timeout_sec)
             if dev_specs:
-                _run_checked_cmd(repo_root, ("cargo", "add", "--dev", *dev_specs), timeout_sec)
+                _run_checked_cmd(
+                    repo_root, ("cargo", "add", "--dev", "--", *dev_specs), timeout_sec
+                )
         case SupportedLanguage.GO:
             for spec in (*run_specs, *dev_specs):
-                _run_checked_cmd(repo_root, ("go", "get", spec), timeout_sec)
+                _run_checked_cmd(repo_root, ("go", "get", "--", spec), timeout_sec)
         case _:
             pass
     return *run_specs, *dev_specs

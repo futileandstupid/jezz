@@ -42,7 +42,7 @@ uv run pytest tests/test_track28_polyglot_templates.py tests/test_track29_repro_
 
 ## Level 1 — External Open-Source Brownfield Corpus Reproduction (`$0` LLM Cost / Git Network Only)
 
-[`brownfield_corpus.lock.json`](brownfield_corpus.lock.json) pins exact Git repository URLs and immutable 40-character commit SHAs for **all `12` external open-source repositories** audited across Tracks 2, 8, and 11 (`20,040` units / **`8,266,391` LOC** / `16,270` `LIFE_SAFETY` findings under `JBC` v1.3, cleanly separating the `11` non-monorepo repositories totaling **`896,661` LOC** in `--tier full` from the `7,369,730`-LOC `kirodotdev/KiroCrew` monorepo in `--tier monorepo`):
+[`brownfield_corpus.lock.json`](brownfield_corpus.lock.json) pins exact Git repository URLs and immutable 40-character commit SHAs for **all `12` external open-source repositories** audited across Tracks 2, 8, and 11 (`20,040` units / **`8,266,391` LOC** / `21,627` `LIFE_SAFETY` findings under `JBC` v1.3, cleanly separating the `11` non-monorepo repositories totaling **`896,661` LOC** in `--tier full` from the `7,369,730`-LOC `kirodotdev/KiroCrew` monorepo in `--tier monorepo`):
 
 ```bash
 # 1. Smoke tier (~2s, 2 Go repos): go-chi/chi + spf13/cobra (126 units / 30,104 LOC)

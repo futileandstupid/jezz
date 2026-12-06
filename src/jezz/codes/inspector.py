@@ -34,6 +34,7 @@ from jezz.codes.permits import (
     OccupancyRuling,
     RedTagError,
     SealDigestStr,
+    Sec001AllowlistPolicy,
     issue_certificate,
 )
 from jezz.codes.polyglot_ir import (
@@ -192,6 +193,7 @@ class ManifestDependencies(BaseModel):
     runtime_roots: Annotated[frozenset[IdentifierStr], Field(max_length=4096)] = frozenset()
     dev_roots: Annotated[frozenset[IdentifierStr], Field(max_length=4096)] = frozenset()
     workspace_roots: Annotated[frozenset[IdentifierStr], Field(max_length=10_000)] = frozenset()
+    sec001_policy: Sec001AllowlistPolicy = Sec001AllowlistPolicy()
 
 
 @jezz_callable
@@ -604,6 +606,9 @@ def _run_python_per_unit_code(
         return [item for unit in units for item in check_cog_001(unit, limits=limits)]
     if code_id == "JBC-COG-002":
         return [item for unit in units for item in check_cog_002(unit, limits=limits)]
+    if code_id == "JBC-SEC-001":
+        pol = manifest.sec001_policy
+        return [item for unit in units for item in check_sec_001(unit, sec001_policy=pol)]
     rule_fn = _PER_UNIT_RULES.get(code_id)
     if rule_fn is not None:
         return [item for unit in units for item in rule_fn(unit)]
@@ -613,12 +618,11 @@ def _run_python_per_unit_code(
             for u in units
             if u.module_name and not u.is_test_file
         }
-        merged_ws = manifest.workspace_roots | unit_roots
         return check_vrf_003_batch(
             units,
             runtime_roots=manifest.runtime_roots,
             dev_roots=manifest.dev_roots,
-            workspace_roots=merged_ws,
+            workspace_roots=manifest.workspace_roots | unit_roots,
         )
     return []
 
@@ -640,11 +644,7 @@ def _run_polyglot_per_unit_code(
         item
         for unit in units
         for item in check_polyglot_unit_code(
-            code_id,
-            unit,
-            poly_manifest,
-            local_roots=local_roots,
-            limits=limits,
+            code_id, unit, poly_manifest, local_roots=local_roots, limits=limits
         )
     ]
 
@@ -707,6 +707,31 @@ def _collect_whole_graph_statutory_discrepancies(
     return out
 
 
+def _extract_sec001_bins(raw_data: dict[str, object], *, is_pyproject: bool) -> dict[str, object]:
+    if is_pyproject:
+        tool = raw_data.get("tool")
+        jezz_tbl = tool.get("jezz") if isinstance(tool, dict) else None
+        sec = jezz_tbl.get("sec_001") if isinstance(jezz_tbl, dict) else None
+    else:
+        sec = raw_data.get("sec_001")
+    bins = sec.get("allowed_binaries") if isinstance(sec, dict) else None
+    return bins if isinstance(bins, dict) else {}
+
+
+def _load_workspace_sec001_policy(resolved_root: Path) -> Sec001AllowlistPolicy:
+    merged: dict[str, object] = {}
+    for cfg_name, is_py in (("pyproject.toml", True), ("jezz.toml", False)):
+        cfg = ContainedPath.from_parts(resolved_root, cfg_name)
+        if cfg.resolved_path.is_file():
+            data = tomllib.loads(read_bounded_text(cfg, max_bytes=524_288))
+            merged.update(_extract_sec001_bins(data, is_pyproject=is_py))
+    return (
+        Sec001AllowlistPolicy.model_validate({"allowed_binaries": merged})
+        if merged
+        else Sec001AllowlistPolicy()
+    )
+
+
 def _load_python_manifest_for_repo(repo_root: Path) -> ManifestDependencies:
     pyproject = ContainedPath.from_parts(repo_root, "pyproject.toml")
     base = (
@@ -715,18 +740,18 @@ def _load_python_manifest_for_repo(repo_root: Path) -> ManifestDependencies:
         else ManifestDependencies()
     )
     src_roots = _discover_src_layout_roots(repo_root)
+    sec_pol = _load_workspace_sec001_policy(repo_root)
     setup_cfg = ContainedPath.from_parts(repo_root, "setup.cfg")
-    if not setup_cfg.resolved_path.is_file():
-        return ManifestDependencies(
-            runtime_roots=base.runtime_roots,
-            dev_roots=base.dev_roots,
-            workspace_roots=frozenset(base.workspace_roots | src_roots),
-        )
-    cfg_run, cfg_dev = load_setup_cfg_dependencies(setup_cfg)
+    cfg_run, cfg_dev = (
+        load_setup_cfg_dependencies(setup_cfg)
+        if setup_cfg.resolved_path.is_file()
+        else (frozenset(), frozenset())
+    )
     return ManifestDependencies(
         runtime_roots=frozenset(base.runtime_roots | cfg_run),
         dev_roots=frozenset(base.dev_roots | cfg_dev),
         workspace_roots=frozenset(base.workspace_roots | src_roots),
+        sec001_policy=sec_pol,
     )
 
 
@@ -776,8 +801,7 @@ class BuildingInspector:
             go=load_go_mod_manifest(resolved_root),
         )
         custom_reg = load_workspace_custom_registry(
-            resolved_root,
-            allow_custom_plugins=allow_custom_plugins,
+            resolved_root, allow_custom_plugins=allow_custom_plugins
         )
         return BuildingInspector(
             manifest=py_manifest,

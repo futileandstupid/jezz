@@ -124,7 +124,7 @@ def test_sec_001_closes_ts_rust_and_go_shell_argv_vm_and_syscall_classes() -> No
         ),
     )
     ts_hits = [h for h in ts_unit.hazards if h.code_id == "JBC-SEC-001"]
-    assert len(ts_hits) == 6
+    assert len(ts_hits) == 7
 
     go_unit = parse_go_unit(
         "internal/runner/go_sink_classes.go",

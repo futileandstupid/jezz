@@ -12,7 +12,7 @@
       "expected_ruling": "red_tag",
       "recorded_units": 90,
       "recorded_loc": 13303,
-      "recorded_life_safety": 24
+      "recorded_life_safety": 26
     },
     {
       "id": "spf13_cobra",
@@ -24,7 +24,7 @@
       "expected_ruling": "red_tag",
       "recorded_units": 36,
       "recorded_loc": 16801,
-      "recorded_life_safety": 48
+      "recorded_life_safety": 53
     },
     {
       "id": "serde_json",
@@ -48,7 +48,7 @@
       "expected_ruling": "red_tag",
       "recorded_units": 104,
       "recorded_loc": 58567,
-      "recorded_life_safety": 53
+      "recorded_life_safety": 60
     },
     {
       "id": "honojs_hono",
@@ -60,7 +60,7 @@
       "expected_ruling": "red_tag",
       "recorded_units": 316,
       "recorded_loc": 86167,
-      "recorded_life_safety": 201
+      "recorded_life_safety": 214
     },
     {
       "id": "colinhacks_zod",
@@ -72,7 +72,7 @@
       "expected_ruling": "red_tag",
       "recorded_units": 503,
       "recorded_loc": 102898,
-      "recorded_life_safety": 361
+      "recorded_life_safety": 376
     },
     {
       "id": "github_spec_kit",
@@ -84,7 +84,7 @@
       "expected_ruling": "red_tag",
       "recorded_units": 700,
       "recorded_loc": 294370,
-      "recorded_life_safety": 434
+      "recorded_life_safety": 770
     },
     {
       "id": "aws_kiro_sample",
@@ -120,7 +120,7 @@
       "expected_ruling": "red_tag",
       "recorded_units": 192,
       "recorded_loc": 65337,
-      "recorded_life_safety": 299
+      "recorded_life_safety": 313
     },
     {
       "id": "pydantic",
@@ -132,7 +132,7 @@
       "expected_ruling": "red_tag",
       "recorded_units": 3162,
       "recorded_loc": 228251,
-      "recorded_life_safety": 520
+      "recorded_life_safety": 607
     },
     {
       "id": "kiro_crew",
@@ -144,7 +144,7 @@
       "expected_ruling": "red_tag",
       "recorded_units": 14852,
       "recorded_loc": 7369730,
-      "recorded_life_safety": 14220
+      "recorded_life_safety": 19098
     }
   ]
 }

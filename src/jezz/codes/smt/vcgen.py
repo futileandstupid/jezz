@@ -725,7 +725,8 @@ def _build_poly_callable_obligation(
     if has_raw_assert and body_stmts is None:
         op_post = True
     has_ret_bound = ret_spec is not None and ret_spec.has_explicit_bound
-    if not (has_dirs or has_opaque_attr or assert_cnt > 0 or has_raw_assert or has_ret_bound):
+    has_implicit = not unit.is_test_file and (assert_cnt > 0 or has_raw_assert or has_ret_bound)
+    if not (has_dirs or has_opaque_attr or has_implicit):
         return None
 
     ret_posts = list(build_bound_exprs("result", ret_spec)) if ret_spec is not None else []
@@ -835,16 +836,27 @@ def _extract_zod_schema_obligations(unit: PolyglotUnit) -> list[ContractObligati
     return out
 
 
+_POLY_CONTRACT_MARKERS: Final[tuple[str, ...]] = (
+    "@requires",
+    "@ensures",
+    "#[requires",
+    "#[ensures",
+    "#[invariant",
+)
+
+
 @jezz_callable
 def extract_polyglot_unit_obligations(
     unit: GuardedPolyglotUnit,
 ) -> tuple[ContractObligation, ...]:
     """Extract schema and callable ``ContractObligation`` items from a TS, Rust, or Go unit."""
-    if unit.is_test_file:
+    if unit.is_test_file and not any(m in unit.source for m in _POLY_CONTRACT_MARKERS):
         return ()
     root = parse_cst_root(_select_ts_lang(unit), unit.language, unit.file_path, unit.source)
     bodies, opaque_lines = _index_callable_bodies(root)
-    obligations: list[ContractObligation] = _extract_zod_schema_obligations(unit)
+    obligations: list[ContractObligation] = (
+        [] if unit.is_test_file else _extract_zod_schema_obligations(unit)
+    )
     for fn in unit.callables:
         ob = _build_poly_callable_obligation(
             unit,

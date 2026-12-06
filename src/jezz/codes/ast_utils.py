@@ -33,6 +33,7 @@ from jezz.guards import (
     LoopBudget,
     RecursionBudget,
     SourceCodeText,
+    is_test_source_path,
     jezz_callable,
     jezz_generator,
 )
@@ -782,14 +783,7 @@ class _UnitCollector(ast.NodeVisitor):
 @jezz_callable
 def infer_is_test_file(file_path: IdentifierStr) -> bool:
     """Infer whether ``file_path`` belongs to a verification/test suite."""
-    posix = PurePosixPath(file_path.replace("\\", "/"))
-    nm = posix.name
-    return (
-        bool({"tests", "test"} & set(posix.parts))
-        or nm.startswith("test_")
-        or nm.endswith("_test.py")
-        or nm == "conftest.py"
-    )
+    return is_test_source_path(file_path)
 
 
 @jezz_callable

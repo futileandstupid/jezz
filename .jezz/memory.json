@@ -271,6 +271,104 @@
       "contract_symbols": [
         "jezz.plugin.classify_shell_command"
       ]
+    },
+    {
+      "mandate_id": "MND-R6-01",
+      "title": "Unify layout-anchored test path classification and SEC-001 binary policy schema",
+      "artifact_digest": "f7a7c5f6193b819c4f63969c4f6e4d2662f4c08891cf0125ef4bab1729643978",
+      "invariants": [
+        "INV-0601 (jezz.guards.is_test_source_path): is_test_source_path returns False for every Python and Rust path rooted under src/, cmd/, internal/, pkg/, or member/src/ regardless of ab_test.py, conftest.py, test_*.py, or *_test.rs filenames.",
+        "INV-0602 (jezz.codes.permits.Sec001AllowlistPolicy): Sec001AllowlistPolicy validates BinaryExecSpec entries and rejects shells, command wrappers, and script interpreter runtimes with ValidationError."
+      ],
+      "contract_symbols": [
+        "jezz.guards.is_test_source_path",
+        "jezz.codes.ast_utils.infer_is_test_file",
+        "jezz.codes.permits.BinaryExecSpec",
+        "jezz.codes.permits.Sec001AllowlistPolicy"
+      ]
+    },
+    {
+      "mandate_id": "MND-R6-02",
+      "title": "Enforce SEC-001 callable-sink, object-method, PEP 451, pickle-loader, and option-terminator rules",
+      "artifact_digest": "8ba03fb77cd0408c30e61cd18b4904cb4bd2c29873735f6289cd0778543728b3",
+      "invariants": [
+        "INV-0603 (jezz.codes.rules_sec_obs.check_sec_001): check_sec_001 and polyglot hazard scanners emit JBC-SEC-001 whenever any execution, process, FFI, or unsafe-deserialization sink appears in a non-callee value position.",
+        "INV-0604 (jezz.codes.rules_sec_obs.check_sec_001): check_sec_001 blocks stdlib object-method exec APIs (Pdb, Profile, Trace, Tcl), PEP 451 importlib spec/exec_module loaders, and third-party pickle/exec loaders (torch, joblib, numpy, pandas, ruamel, mako, keras).",
+        "INV-0605 (jezz.codes.dep_graph.has_shell_exec_vector): has_shell_exec_vector rejects unguarded dynamic tokens prior to option terminators after allowlisted subcommands while honoring validated Sec001AllowlistPolicy entries."
+      ],
+      "contract_symbols": [
+        "jezz.codes.dep_graph.has_shell_exec_vector",
+        "jezz.codes.rules_sec_obs.check_sec_001",
+        "jezz.codes.inspector.BuildingInspector.from_workspace",
+        "jezz.codes.polyglot_rules.check_polyglot_unit_code"
+      ]
+    },
+    {
+      "mandate_id": "MND-R6-03",
+      "title": "Eliminate test-filename contract and external-mutation skipping in Z3 VCGen",
+      "artifact_digest": "d76dbd620dc108f6f9d4d32d8feab5e95f238c8e626569aa6b08c5beaf15e467",
+      "invariants": [
+        "INV-0606 (jezz.codes.smt.extract_workspace_obligations): extract_workspace_obligations and collect_external_attr_mutations evaluate every production module including src/**/ab_test.py and src/**/conftest.py plus explicit contract decorators across targeted units."
+      ],
+      "contract_symbols": [
+        "jezz.codes.smt.extract_workspace_obligations",
+        "jezz.codes.smt.extract_python_unit_obligations",
+        "jezz.codes.cohesion.collect_external_attr_mutations",
+        "jezz.codes.polyglot_ir.build_workspace_shared_contracts"
+      ]
+    },
+    {
+      "mandate_id": "MND-R6-04",
+      "title": "Replace PreToolUse CLI/env denylists with positive allowlists and gate permit/release actions",
+      "artifact_digest": "aea009ed29589caf0421abf28ae6f050f9c36583da734f0f5a0cd15eb2489310",
+      "invariants": [
+        "INV-0607 (jezz.plugin.classify_shell_command): classify_shell_command allows only explicitly enumerated read-only flags and benign scalar diagnostic env vars, rejecting all mutating or code-executing pytest, ruff, mypy, go, cargo, tsc, vitest, and git flags.",
+        "INV-0608 (jezz.hooks.evaluate_pretool_hook): evaluate_pretool_hook returns DENY on pce_open_permit, pce_seal_charter, and jezz permit open when JEZZ_PERMIT_HMAC_KEY is set, and ASK by default in interactive mode unless [pretool] permit_open_decision = allow.",
+        "INV-0609 (jezz.hooks.evaluate_pretool_hook): evaluate_pretool_hook gates git push, git commit, gh pr create, gh pr merge, and gh release create with ASK (never silent ALLOW) and release.yml requires a reviewer-protected release environment."
+      ],
+      "contract_symbols": [
+        "jezz.plugin.classify_shell_command",
+        "jezz.hooks.evaluate_pretool_hook",
+        "jezz.methodology.mandate.partition_permit_paths",
+        "jezz.mcp_charter.open_work_permit"
+      ]
+    },
+    {
+      "mandate_id": "MND-R6-05",
+      "title": "Re-calibrate 12-repository brownfield lockfile, enforce CI strict-metrics gate, and sync docs",
+      "artifact_digest": "cbd91e2016ed4defbb10a95b9dcb8857dd2ac0e45a8247c0d74683313f41b87a",
+      "invariants": [
+        "INV-0610 (benchmarks.reproduce_brownfield.run_brownfield_reproduction): run_brownfield_reproduction matches recorded_units, recorded_loc, and recorded_life_safety across all 12 SHA-pinned repositories with exit code 0 under --strict-metrics."
+      ],
+      "contract_symbols": [
+        "benchmarks.reproduce_brownfield.run_brownfield_reproduction",
+        "benchmarks.verify_published_claims.verify_all_claims"
+      ]
+    },
+    {
+      "mandate_id": "MND-R6-06",
+      "title": "Fix CST parent-walk LoopBudget exhaustion on deep Rust ASTs and sync brownfield lockfile",
+      "artifact_digest": "0423a4e4493e3c3d643145ffcef0de428fd7ababb09dbe17f10aff188415622b",
+      "invariants": [
+        "INV-0611 (jezz.codes.polyglot_rust_hazards.scan_rust_cst_hazards): scan_rust_cst_hazards inspects deeply nested Rust CSTs (> 32 ancestor levels) without raising BudgetExceededError and flags first-class sink references across production and test files."
+      ],
+      "contract_symbols": [
+        "jezz.codes.polyglot_rust_hazards.scan_rust_cst_hazards",
+        "jezz.codes.polyglot_ts_hazards.scan_typescript_cst_hazards",
+        "jezz.codes.polyglot_go_hazards.scan_go_cst_hazards",
+        "jezz.codes.dep_graph.has_shell_exec_vector"
+      ]
+    },
+    {
+      "mandate_id": "MND-R6-07",
+      "title": "Exclude destructuring LHS patterns from TS sink-ref scan and align legacy SEC-001 test counts",
+      "artifact_digest": "595242e952e0f775a9ff7f0dc0f043a782d0fd264ba59d3ae95ddc3105dc5341",
+      "invariants": [
+        "INV-0612 (jezz.codes.polyglot_ts_hazards.scan_typescript_cst_hazards): scan_typescript_cst_hazards skips destructuring pattern LHS bindings while catching value-position sink references, and all full-suite SEC-001 and doc tests pass."
+      ],
+      "contract_symbols": [
+        "jezz.codes.polyglot_ts_hazards.scan_typescript_cst_hazards"
+      ]
     }
   ],
   "architectural_notes": [],

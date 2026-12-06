@@ -94,7 +94,7 @@ def test_sec_001_detects_aliased_shell_and_exec_sinks_polyglot() -> None:
         ),
     )
     py_hits = check_sec_001(py_unit)
-    assert len(py_hits) == 10
+    assert len(py_hits) == 11
 
     ts_unit = parse_typescript_unit(
         "src/aliased_exec.ts",

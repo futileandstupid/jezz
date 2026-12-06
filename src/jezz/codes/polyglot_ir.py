@@ -26,6 +26,7 @@ from jezz.codes.cohesion import (
     collect_mutable_module_globals,
     extract_init_self_assigns,
     is_pure_total_uf_body,
+    is_suite_test_dir,
 )
 from jezz.guards import (
     LANGUAGE_DISPLAY_NAMES,
@@ -542,7 +543,7 @@ def _extract_rhs_contract_spec(rhs: ast.expr, unit: SourceUnit) -> SharedContrac
     if callee in {"icontract.invariant", "invariant"}:
         return "invariant", extract_icontract_cond_lambda(rhs, unit.bindings.dict_vars)
     if callee in {"icontract.snapshot", "snapshot"}:
-        return "opaque", None
+        return "snapshot", None
     return None
 
 
@@ -628,8 +629,7 @@ def build_workspace_shared_contracts(
     """Merge module-level shared ``icontract`` decorator bindings across ``units``."""
     merged: dict[str, SharedContractSpec] = {}
     for unit in units:
-        if not unit.is_test_file:
-            merged.update(collect_unit_shared_contracts(unit))
+        merged.update(collect_unit_shared_contracts(unit))
     return MappingProxyType(merged)
 
 
@@ -648,7 +648,7 @@ def _classify_single_py_decorator(
     if dname in {"icontract.invariant", "invariant"}:
         return "invariant", extract_icontract_cond_lambda(dec, dict_vars)
     if dname in {"icontract.snapshot", "snapshot"}:
-        return "opaque", None
+        return "snapshot", None
     shared = shared_contracts.get(dname) or shared_contracts.get(f"{unit.file_path}::{raw_name}")
     if shared is not None:
         return shared if not isinstance(dec, ast.Call) else ("opaque", None)
@@ -692,6 +692,104 @@ def classify_py_decorators(
     return tuple(out)
 
 
+_EXPLICIT_CONTRACT_KINDS: Final[frozenset[str]] = frozenset(
+    {"require", "ensure", "invariant", "snapshot"}
+)
+
+
+def _is_py_test_root_def(node: ast.AST) -> bool:
+    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+        return node.name.startswith("test_")
+    return isinstance(node, ast.ClassDef) and node.name.startswith("Test")
+
+
+@jezz_callable
+def collect_test_nested_ast_ids(
+    unit: GuardedSourceUnit,
+) -> Annotated[frozenset[int], InstanceGuard(frozenset)]:
+    """Return AST node IDs of ``test_*`` / ``Test*`` definitions and their nested scopes."""
+    if not unit.is_test_file:
+        return frozenset()
+    scoped_types = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    roots = [n for n in unit.all_nodes if _is_py_test_root_def(n)]
+    return frozenset(id(sub) for r in roots for sub in ast.walk(r) if isinstance(sub, scoped_types))
+
+
+@jezz_callable
+def has_explicit_py_contract_spec(
+    specs: Annotated[Sequence[SharedContractSpec], Field(max_length=128)],
+) -> bool:
+    """Return True iff ``specs`` includes an explicit ``icontract`` decorator specification."""
+    return any(kind in _EXPLICIT_CONTRACT_KINDS for kind, _ in specs)
+
+
+@jezz_callable
+def should_index_smt_py_unit(
+    unit: GuardedSourceUnit,
+    shared_contracts: Annotated[
+        Mapping[BoundedText, SharedContractSpec], Field(max_length=100_000)
+    ] = MappingProxyType({}),
+) -> bool:
+    """Return True iff ``unit`` participates in SMT class-lineage or contract extraction."""
+    if not unit.is_test_file or not is_suite_test_dir(unit.file_path):
+        return True
+    if any("@requires" in c.text or "@ensures" in c.text for c in unit.comments):
+        return True
+    skip_ids = collect_test_nested_ast_ids(unit)
+    if any(
+        id(cls_n) not in skip_ids
+        and has_explicit_py_contract_spec(
+            classify_py_decorators(cls_n.decorator_list, unit, shared_contracts)
+        )
+        for cls_n in unit.classes
+    ):
+        return True
+    return any(
+        id(ctx.node) not in skip_ids
+        and has_explicit_py_contract_spec(
+            classify_py_decorators(ctx.node.decorator_list, unit, shared_contracts)
+        )
+        for ctx in unit.callables
+    )
+
+
+def _extract_import_cls_specs(
+    unit: SourceUnit, stmt: ast.ImportFrom
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    out: list[tuple[str, tuple[str, ...]]] = []
+    for it in stmt.names:
+        if it.name != "*":
+            nm = it.asname or it.name
+            res = unit.bindings.sym_aliases.get(nm, "")
+            out.append((nm, (res,) if res else ()))
+    return tuple(out)
+
+
+@jezz_callable
+def extract_stmt_cls_alias_specs(
+    unit: GuardedSourceUnit,
+    stmt: Annotated[ast.stmt, InstanceGuard(ast.stmt)],
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Extract module-level class alias bindings ``(local_name, candidate_keys)`` from ``stmt``."""
+    if isinstance(stmt, ast.ImportFrom):
+        return _extract_import_cls_specs(unit, stmt)
+    val: ast.expr | None = None
+    if isinstance(stmt, ast.Assign):
+        lhs_names, val = [t.id for t in stmt.targets if isinstance(t, ast.Name)], stmt.value
+    elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+        lhs_names, val = [stmt.target.id], stmt.value
+    else:
+        return ()
+    if not lhs_names or val is None:
+        return ()
+    cands: tuple[str, ...] = ()
+    if isinstance(val, ast.Name | ast.Attribute):
+        r_res = resolve_aliased_dotted_name(val, unit.bindings.sym_aliases)
+        r_raw = dotted_expr_name(val)
+        cands = (f"{unit.file_path}::{r_raw}", r_res, f"{unit.module_name}.{r_raw}")
+    return tuple((nm, cands) for nm in lhs_names)
+
+
 __all__ = [
     "LANGUAGE_DISPLAY_NAMES",
     "SUPPORTED_SOURCE_EXTENSIONS",
@@ -712,9 +810,14 @@ __all__ = [
     "classify_py_decorators",
     "collect_external_attr_mutations",
     "collect_mutable_module_globals",
+    "collect_test_nested_ast_ids",
     "collect_unit_shared_contracts",
     "detect_language_for_path",
     "extract_init_self_assigns",
+    "extract_stmt_cls_alias_specs",
+    "has_explicit_py_contract_spec",
     "is_pure_total_uf_body",
+    "is_suite_test_dir",
     "is_supported_source_path",
+    "should_index_smt_py_unit",
 ]

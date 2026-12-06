@@ -1,11 +1,12 @@
 """Permits, variances, watchdog attestations, and Certificates of Occupancy for Pillar 2."""
 
 import hashlib
+import re
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from datetime import date
 from enum import StrEnum
-from typing import Annotated, Self
+from typing import Annotated, Final, Self
 
 import icontract
 from pydantic import BaseModel, Field, model_validator
@@ -21,6 +22,7 @@ from jezz.codes.complexity import (
 from jezz.codes.taxonomy import CodeSeverity, CodeTrigger, is_valid_custom_code_id
 from jezz.guards import (
     STRICT_FROZEN_CONFIG,
+    WIRE_FROZENSET_VALIDATOR,
     BoundedInt,
     BoundedText,
     FiniteFloat,
@@ -28,6 +30,7 @@ from jezz.guards import (
     NonNegativeInt,
     ShortText,
     SourceCodeText,
+    is_forbidden_allowlist_stem,
     jezz_callable,
 )
 
@@ -40,9 +43,126 @@ type SealDigestStr = Annotated[
     Field(min_length=71, max_length=71, pattern=r"^sha256:[0-9a-f]{64}$"),
 ]
 
+_BIN_STEM_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_BIN_SUBCMD_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+_BIN_FLAG_RE: Final[re.Pattern[str]] = re.compile(
+    r"^-[A-Za-z0-9][A-Za-z0-9._-]{0,63}$|^--[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+)
+_FORBIDDEN_EXEC_FLAGS: Final[frozenset[str]] = frozenset(
+    {
+        "-c",
+        "--command",
+        "-command",
+        "-encodedcommand",
+        "-enc",
+        "-e",
+        "--eval",
+        "--to-command",
+        "--checkpoint-action",
+        "--upload-pack",
+        "--receive-pack",
+        "--exec-path",
+        "--exec",
+        "--config-env",
+        "-tt",
+        "-ex",
+        "-exec",
+        "-execdir",
+        "-ok",
+        "-okdir",
+        "-toolexec",
+        "-vettool",
+    }
+)
+
 
 def _is_known_or_custom_code_id(code_id: str) -> bool:
     return code_id in CODE_BOOK or is_valid_custom_code_id(code_id)
+
+
+def _validate_exec_flag_token(flg: str) -> None:
+    if _BIN_FLAG_RE.fullmatch(flg) is None:
+        msg = f"Invalid BinaryExecSpec flag token '{flg}'."
+        raise ValueError(msg)
+    if flg.lower() in _FORBIDDEN_EXEC_FLAGS:
+        msg = f"Flag '{flg}' enables arbitrary command/code execution and cannot be allowlisted."
+        raise ValueError(msg)
+
+
+class BinaryExecSpec(BaseModel):
+    """Per-binary static argv specification for `[sec_001.allowed_binaries.<stem>]`."""
+
+    model_config = STRICT_FROZEN_CONFIG
+
+    allowed_subcommands: Annotated[
+        frozenset[IdentifierStr],
+        WIRE_FROZENSET_VALIDATOR,
+        Field(max_length=64),
+    ] = frozenset()
+    allowed_flags: Annotated[
+        frozenset[IdentifierStr],
+        WIRE_FROZENSET_VALIDATOR,
+        Field(max_length=128),
+    ] = frozenset()
+    value_flags: Annotated[
+        frozenset[IdentifierStr],
+        WIRE_FROZENSET_VALIDATOR,
+        Field(max_length=128),
+    ] = frozenset()
+    require_double_dash: bool = True
+
+    @model_validator(mode="after")
+    def _validate_binary_exec_spec(self) -> Self:
+        for sub in self.allowed_subcommands:
+            if _BIN_SUBCMD_RE.fullmatch(sub) is None:
+                msg = f"Invalid BinaryExecSpec subcommand token '{sub}'."
+                raise ValueError(msg)
+        for flg in self.allowed_flags:
+            _validate_exec_flag_token(flg)
+        if not (self.value_flags <= self.allowed_flags):
+            msg = "BinaryExecSpec.value_flags must be a subset of allowed_flags."
+            raise ValueError(msg)
+        return self
+
+
+def _normalize_binary_stem(raw_bin: str) -> str:
+    base = raw_bin.strip().replace("\\", "/").rsplit("/", maxsplit=1)[-1].lower()
+    for ext in (".exe", ".cmd", ".bat"):
+        if base.endswith(ext) and len(base) > len(ext):
+            return base[: -len(ext)]
+    return base
+
+
+class Sec001AllowlistPolicy(BaseModel):
+    """Project-level `[sec_001]` binary allowlist policy denying shells and interpreters."""
+
+    model_config = STRICT_FROZEN_CONFIG
+
+    allowed_binaries: Annotated[
+        dict[IdentifierStr, BinaryExecSpec],
+        Field(max_length=64),
+    ] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_allowed_binaries(self) -> Self:
+        for stem in self.allowed_binaries:
+            if is_forbidden_allowlist_stem(stem):
+                msg = (
+                    f"Binary '{stem}' is a shell, command wrapper, or script interpreter "
+                    "and cannot be allowlisted under JBC-SEC-001."
+                )
+                raise ValueError(msg)
+            if _BIN_STEM_RE.fullmatch(stem) is None:
+                msg = f"Binary key '{stem}' must be a bare lowercase executable stem."
+                raise ValueError(msg)
+        return self
+
+    @jezz_callable
+    def lookup_binary(self, raw_bin: IdentifierStr) -> BinaryExecSpec | None:
+        """Return the ``BinaryExecSpec`` for ``raw_bin``, or ``None`` if unconfigured/forbidden."""
+        if is_forbidden_allowlist_stem(raw_bin):
+            return None
+        return self.allowed_binaries.get(_normalize_binary_stem(raw_bin))
 
 
 class CodeVariance(BaseModel):

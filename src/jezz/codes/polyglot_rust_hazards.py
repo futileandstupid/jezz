@@ -655,7 +655,7 @@ def _append_rs_chain_arg_tokens(
     tokens: list[str | None],
 ) -> ts.Node:
     curr = root_expr
-    budget = LoopBudget(max_steps=32)
+    budget = LoopBudget(max_steps=2048)
     while curr.parent is not None:
         budget.tick()
         nxt = _next_rs_chained_call(curr)
@@ -678,7 +678,7 @@ def _is_rs_receiver_after(sub: ts.Node, ident: str, min_byte: int) -> bool:
 
 def _extract_rs_split_cmd_binding(chain_top: ts.Node) -> tuple[str, int]:
     cur = chain_top.parent
-    budget = LoopBudget(max_steps=32)
+    budget = LoopBudget(max_steps=2048)
     while cur is not None and cur.type in {
         "block",
         "parenthesized_expression",
@@ -755,7 +755,7 @@ def _rs_cmd_waits_without_timeout(call: ts.Node) -> bool:
         return False
     chain_top = call
     cur = call.parent
-    budget = LoopBudget(max_steps=32)
+    budget = LoopBudget(max_steps=2048)
     while cur is not None and cur.type in {
         "field_expression",
         "call_expression",
@@ -865,22 +865,13 @@ def _check_rs_call_resources(
         )
     is_slurp = callee in _RS_UNBOUNDED_FS_CALLS or tail in {"read_to_end", "read_to_string"}
     if not in_test and is_slurp and ".take(" not in node_text(call):
-        out.append(
-            RawDiscrepancy(
-                code_id="JBC-FLT-006",
-                location=span,
-                message=f"Unbounded read '{callee}()' risks OOM on oversized inputs.",
-                remediation="Cap reader via 'reader.take(MAX_BYTES)' before reading.",
-            )
-        )
+        msg = f"Unbounded read '{callee}()' risks OOM on oversized inputs."
+        out.append(_rs_disc("JBC-FLT-006", span, msg, "Cap reader via 'reader.take(MAX_BYTES)'."))
     return out
 
 
 def _check_rs_call_paths_and_env(
-    span: SourceSpan,
-    callee: str,
-    args_node: ts.Node | None,
-    in_test: bool,
+    span: SourceSpan, callee: str, args_node: ts.Node | None, in_test: bool
 ) -> list[RawDiscrepancy]:
     out: list[RawDiscrepancy] = []
     first_arg = args_node.named_children[0] if args_node and args_node.named_children else None
@@ -891,51 +882,64 @@ def _check_rs_call_paths_and_env(
         and first_arg.type
         in {"string_literal", "raw_string_literal", "identifier", "macro_invocation"}
     ):
-        out.append(
-            RawDiscrepancy(
-                code_id="JBC-SEC-005",
-                location=span,
-                message=f"Filesystem sink '{callee}()' invoked with uncontained raw path.",
-                remediation="Canonicalize and verify path prefix containment before access.",
-            )
-        )
+        msg = f"Filesystem sink '{callee}()' invoked with uncontained raw path."
+        rem = "Canonicalize and verify path prefix containment before access."
+        out.append(_rs_disc("JBC-SEC-005", span, msg, rem))
     if (
         not in_test
         and callee in _RS_UNANCHORED_PATH_CTORS
         and first_arg is not None
         and first_arg.type in {"string_literal", "raw_string_literal"}
     ):
-        out.append(
-            RawDiscrepancy(
-                code_id="JBC-SEC-006",
-                location=span,
-                message=f"Path constructor '{callee}()' invoked with hardcoded literal.",
-                remediation="Derive paths from env::current_dir() or CARGO_MANIFEST_DIR.",
-            )
-        )
-    env_mut_calls = {
-        "std::env::set_var",
-        "env::set_var",
-        "std::env::remove_var",
-        "env::remove_var",
-    }
+        msg = f"Path constructor '{callee}()' invoked with hardcoded literal."
+        rem = "Derive paths from env::current_dir() or CARGO_MANIFEST_DIR."
+        out.append(_rs_disc("JBC-SEC-006", span, msg, rem))
+    env_mut_calls = {"std::env::set_var", "env::set_var", "std::env::remove_var", "env::remove_var"}
     if callee in {"rand::random", "thread_rng"} or (not in_test and callee in env_mut_calls):
-        out.append(
-            RawDiscrepancy(
-                code_id="JBC-OBS-003",
-                location=span,
-                message=f"Global nondeterminism or process-env mutation via '{callee}()'.",
-                remediation="Inject seeded StdRng or immutable config structs instead.",
-            )
-        )
+        msg = f"Global nondeterminism or process-env mutation via '{callee}()'."
+        out.append(_rs_disc("JBC-OBS-003", span, msg, "Inject seeded StdRng or immutable config."))
     return out
 
 
+_RS_SINK_REFS: Final[frozenset[str]] = _RS_COMMAND_CTORS | _RS_BANNED_FFI_CALLS
+
+
+def _is_rs_in_use_decl(node: ts.Node) -> bool:
+    cur = node.parent
+    budget = LoopBudget(max_steps=4096)
+    while cur is not None:
+        budget.tick()
+        if cur.type == "use_declaration":
+            return True
+        cur = cur.parent
+    return False
+
+
+def _check_rs_sink_ref_node(file_path: str, node: ts.Node, env: _RsExecEnv) -> list[RawDiscrepancy]:
+    p = node.parent
+    if p is None or p.type == "scoped_identifier":
+        return []
+    if p.type == "call_expression" and p.child_by_field_name("function") == node:
+        return []
+    if (
+        p.type == "generic_function"
+        and p.parent is not None
+        and p.parent.type == "call_expression"
+        and p.parent.child_by_field_name("function") == p
+    ):
+        return []
+    if node.type == "identifier" and node_text(node).strip() not in env.aliases:
+        return []
+    resolved = _resolve_rs_alias_str(re.sub(r"\s+", "", node_text(node)), env.aliases).lstrip(":")
+    if resolved not in _RS_SINK_REFS or _is_rs_in_use_decl(node):
+        return []
+    msg = f"Sink '{resolved}' referenced as a first-class callable."
+    rem = "Invoke process/FFI APIs directly with statically verified arguments."
+    return [_rs_disc("JBC-SEC-001", node_span(file_path, node), msg, rem)]
+
+
 def _check_rs_call_node(
-    file_path: str,
-    call: ts.Node,
-    in_test: bool,
-    env: _RsExecEnv,
+    file_path: str, call: ts.Node, in_test: bool, env: _RsExecEnv
 ) -> list[RawDiscrepancy]:
     callee = _resolve_rs_alias_str(_rs_callee_name(call), env.aliases)
     args_node = call.child_by_field_name("arguments")
@@ -979,6 +983,8 @@ def scan_rust_cst_hazards(
         if node.type == "call_expression":
             out.extend(_check_rs_call_node(file_path, node, in_test, env))
             continue
+        if node.type in {"scoped_identifier", "identifier"}:
+            out.extend(_check_rs_sink_ref_node(file_path, node, env))
         scanner = _RS_NODE_SCANNERS.get(node.type)
         if scanner is not None:
             out.extend(scanner(file_path, node, in_test))

@@ -11,6 +11,9 @@ import icontract
 from pydantic import BaseModel, Field
 
 from jezz.guards import (
+    DANGEROUS_DYNAMIC_ATTR_MODULES as DANGEROUS_DYNAMIC_ATTR_MODULES,
+)
+from jezz.guards import (
     STRICT_FROZEN_CONFIG,
     BoundedText,
     BudgetExceededError,
@@ -21,6 +24,12 @@ from jezz.guards import (
     NonNegativeInt,
     RecursionBudget,
     jezz_callable,
+)
+from jezz.guards import (
+    TRACKED_BARE_BUILTINS as TRACKED_BARE_BUILTINS,
+)
+from jezz.guards import (
+    TRACKED_MODULE_ROOTS as TRACKED_MODULE_ROOTS,
 )
 
 COGNITIVE_COMPLEXITY_LIMIT: Final[int] = 15
@@ -974,25 +983,3 @@ def collect_python_call_assigns(
         if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.value, ast.Call):
             _record_call_assign_tgt(n.targets[0], n.value, eff_mut, out)
     return MappingProxyType(out)
-
-
-def _words(spec: str) -> frozenset[str]:
-    return frozenset(spec.split())
-
-
-TRACKED_BARE_BUILTINS: Final[frozenset[str]] = _words(
-    "__builtins__ __import__ breakpoint compile delattr eval exec getattr globals "
-    "open print setattr vars"
-)
-TRACKED_MODULE_ROOTS: Final[frozenset[str]] = _words(
-    "_ctypes _pickle asyncio bdb builtins cProfile cffi cloudpickle code codeop contextlib "
-    "ctypes dill doctest functools httpx icontract importlib io json jsonpickle marshal "
-    "operator os pdb pickle profile pty pydantic re requests runpy shelve shutil socket "
-    "subprocess sys tempfile tenacity timeit urllib yaml"
-)
-DANGEROUS_DYNAMIC_ATTR_MODULES: Final[frozenset[str]] = _words(
-    "os subprocess builtins __builtins__ pickle _pickle marshal runpy shelve pty code "
-    "codeop ctypes _ctypes cffi timeit bdb pdb cProfile profile dill cloudpickle "
-    "jsonpickle yaml asyncio importlib.import_module import_module __import__ "
-    "__dynamic_sys_module__"
-)

@@ -849,12 +849,9 @@ def _check_go_obs_and_vrf_call(
 
 
 def _check_go_cmd_composite_node(
-    file_path: str,
-    node: ts.Node,
-    env: _GoExecEnv,
+    file_path: str, node: ts.Node, env: _GoExecEnv
 ) -> list[RawDiscrepancy]:
-    type_node = node.child_by_field_name("type")
-    body = node.child_by_field_name("body")
+    type_node, body = node.child_by_field_name("type"), node.child_by_field_name("body")
     if type_node is None or body is None:
         return []
     resolved_type = _resolve_go_alias_str(re.sub(r"\s+", "", node_text(type_node)), env.aliases)
@@ -870,24 +867,34 @@ def _check_go_cmd_composite_node(
                 path_tok = _resolve_go_str_arg(val_node, env.aliases, env.str_consts)
             elif key == "Args":
                 args_toks = _resolve_go_slice_arg(val_node, env)
-    if _has_go_path_argv_shell(path_tok, args_toks):
-        msg = "Struct literal 'exec.Cmd{...}' configures shell '-c' execution."
-        return [
-            _go_disc(
-                "JBC-SEC-001",
-                node_span(file_path, node),
-                msg,
-                "Execute target binary directly with discrete non-shell Args.",
-            )
-        ]
-    return []
+    if not _has_go_path_argv_shell(path_tok, args_toks):
+        return []
+    msg = "Struct literal 'exec.Cmd{...}' configures shell '-c' execution."
+    rem = "Execute target binary directly with discrete non-shell Args."
+    return [_go_disc("JBC-SEC-001", node_span(file_path, node), msg, rem)]
+
+
+_GO_SINK_REFS: Final[frozenset[str]] = GO_EXEC_ARGV_CALLS | {"exec.Command", "exec.CommandContext"}
+
+
+def _check_go_sink_ref_node(file_path: str, node: ts.Node, env: _GoExecEnv) -> list[RawDiscrepancy]:
+    p = node.parent
+    if p is None or p.type in {"selector_expression", "import_spec"}:
+        return []
+    if p.type == "call_expression" and p.child_by_field_name("function") == node:
+        return []
+    if node.type == "identifier" and node_text(node).strip() not in env.aliases:
+        return []
+    resolved = _resolve_go_alias_str(re.sub(r"\s+", "", node_text(node)), env.aliases)
+    if resolved not in _GO_SINK_REFS:
+        return []
+    msg = f"Process sink '{resolved}' referenced as a first-class callable."
+    rem = "Invoke target binary directly at call site with static argument slices."
+    return [_go_disc("JBC-SEC-001", node_span(file_path, node), msg, rem)]
 
 
 def _check_go_call_node(
-    file_path: str,
-    call: ts.Node,
-    is_test: bool,
-    env: _GoExecEnv,
+    file_path: str, call: ts.Node, is_test: bool, env: _GoExecEnv
 ) -> list[RawDiscrepancy]:
     callee = _resolve_go_alias_str(_go_callee_name(call), env.aliases)
     args_node = call.child_by_field_name("arguments")
@@ -956,14 +963,8 @@ def _check_go_cmd_field_mut(file_path: str, node: ts.Node, env: _GoExecEnv) -> l
     if not is_sh:
         return []
     msg = f"Field mutation '{lhs_txt}' configures shell '-c' execution."
-    return [
-        _go_disc(
-            "JBC-SEC-001",
-            node_span(file_path, node),
-            msg,
-            "Assign discrete non-shell binary arguments to Cmd.Args.",
-        )
-    ]
+    rem = "Assign discrete non-shell binary arguments to Cmd.Args."
+    return [_go_disc("JBC-SEC-001", node_span(file_path, node), msg, rem)]
 
 
 @jezz_callable
@@ -983,6 +984,8 @@ def scan_go_cst_hazards(
         if node.type == "composite_literal":
             out.extend(_check_go_cmd_composite_node(file_path, node, env))
             continue
+        if node.type in {"selector_expression", "identifier"}:
+            out.extend(_check_go_sink_ref_node(file_path, node, env))
         if node.type == "assignment_statement":
             out.extend(_check_go_cmd_field_mut(file_path, node, env))
         scanner = _GO_NODE_SCANNERS.get(node.type)

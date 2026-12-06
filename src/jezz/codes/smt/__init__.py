@@ -5,6 +5,7 @@ import hashlib
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Annotated, Final, Self
 
 import icontract
@@ -28,8 +29,11 @@ from jezz.codes.polyglot_ir import (
     class_has_self_mutator,
     classify_py_decorators,
     collect_external_attr_mutations,
+    collect_test_nested_ast_ids,
     collect_unit_shared_contracts,
     extract_init_self_assigns,
+    extract_stmt_cls_alias_specs,
+    should_index_smt_py_unit,
 )
 from jezz.codes.smt.ir import (
     SMT_SCHEMA_VERSION,
@@ -376,40 +380,6 @@ def _bind_unique_cls_key(
         by_key[key] = target
 
 
-def _extract_import_cls_specs(
-    unit: SourceUnit, stmt: ast.ImportFrom
-) -> list[tuple[str, tuple[str, ...]]]:
-    out: list[tuple[str, tuple[str, ...]]] = []
-    for it in stmt.names:
-        if it.name != "*":
-            nm = it.asname or it.name
-            res = unit.bindings.sym_aliases.get(nm, "")
-            out.append((nm, (res,) if res else ()))
-    return out
-
-
-def _extract_stmt_cls_alias_specs(
-    unit: SourceUnit, stmt: ast.stmt
-) -> list[tuple[str, tuple[str, ...]]]:
-    if isinstance(stmt, ast.ImportFrom):
-        return _extract_import_cls_specs(unit, stmt)
-    val: ast.expr | None = None
-    if isinstance(stmt, ast.Assign):
-        lhs_names, val = [t.id for t in stmt.targets if isinstance(t, ast.Name)], stmt.value
-    elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-        lhs_names, val = [stmt.target.id], stmt.value
-    else:
-        return []
-    if not lhs_names or val is None:
-        return []
-    cands: tuple[str, ...] = ()
-    if isinstance(val, ast.Name | ast.Attribute):
-        r_res = resolve_aliased_dotted_name(val, unit.bindings.sym_aliases)
-        r_raw = dotted_expr_name(val)
-        cands = (f"{unit.file_path}::{r_raw}", r_res, f"{unit.module_name}.{r_raw}")
-    return [(nm, cands) for nm in lhs_names]
-
-
 def _record_cls_alias_entry(
     lk: str,
     cands: tuple[str, ...],
@@ -433,7 +403,7 @@ def _collect_cls_alias_entries(
     ambig: set[str] = set()
     for unit in py_units:
         for stmt in unit.tree.body:
-            for nm, cands in _extract_stmt_cls_alias_specs(unit, stmt):
+            for nm, cands in extract_stmt_cls_alias_specs(unit, stmt):
                 fk = f"{unit.file_path}::{nm}"
                 _record_cls_alias_entry(fk, cands, by_key, seen_keys, ambig, entries)
                 if unit.module_name:
@@ -478,16 +448,19 @@ def _index_unit_classes(
             nested_ids.add(id(cls_n))
 
 
-def _build_py_workspace_registry(py_units: Sequence[SourceUnit]) -> _PyWorkspaceRegistry:
-    non_test = [u for u in py_units if not u.is_test_file]
-    mod_ctxs = {u.file_path: build_py_module_smt_context(u) for u in non_test}
+def _build_py_workspace_registry(
+    py_units: Sequence[SourceUnit],
+    shared_contracts: Mapping[str, SharedContractSpec] = MappingProxyType({}),
+) -> _PyWorkspaceRegistry:
+    indexed = [u for u in py_units if should_index_smt_py_unit(u, shared_contracts)]
+    mod_ctxs = {u.file_path: build_py_module_smt_context(u) for u in indexed}
     by_key: dict[str, _ClsRecord] = {}
     seen_keys: set[str] = set()
     all_recs: list[_ClsRecord] = []
     nested_ids: set[int] = set()
-    for unit in non_test:
+    for unit in indexed:
         _index_unit_classes(unit, mod_ctxs[unit.file_path], by_key, seen_keys, all_recs, nested_ids)
-    _register_module_cls_aliases(non_test, by_key, seen_keys)
+    _register_module_cls_aliases(indexed, by_key, seen_keys)
     by_cls_id = {
         id(rec.cls_node): (
             _ResolvedHierarchy(h.lineage, h.is_dbc, True)
@@ -498,10 +471,7 @@ def _build_py_workspace_registry(py_units: Sequence[SourceUnit]) -> _PyWorkspace
         if (h := _resolve_cls_hierarchy(rec, by_key)) is not None
     }
     return _PyWorkspaceRegistry(
-        mod_ctxs=mod_ctxs,
-        by_key=by_key,
-        by_cls_id=by_cls_id,
-        ext_muts=collect_external_attr_mutations(py_units),
+        mod_ctxs, by_key, by_cls_id, collect_external_attr_mutations(py_units)
     )
 
 
@@ -665,7 +635,8 @@ def _collect_single_method_specs(
     had_req = False
     op_pre = False
     op_post = False
-    specs = classify_py_decorators(fn_node.decorator_list, owner_unit, shared_contracts)
+    raw_specs = classify_py_decorators(fn_node.decorator_list, owner_unit, shared_contracts)
+    specs = [s for s in raw_specs if s[0] != "opaque"] if owner_unit.is_test_file else raw_specs
     for kind, lam in specs:
         if kind not in {"require", "ensure"}:
             op_post = True
@@ -799,7 +770,10 @@ def _build_py_callable_obligation(
     )
     ret_spec = frame.ret_spec
     has_ret_bound = (
-        ret_spec is not None and ret_spec.has_explicit_bound and ret_spec.sort != SmtSort.STRING
+        not unit.is_test_file
+        and ret_spec is not None
+        and ret_spec.has_explicit_bound
+        and ret_spec.sort != SmtSort.STRING
     )
     if not (acc.has_contract or has_ret_bound):
         return None
@@ -829,44 +803,59 @@ def _build_py_callable_obligation(
     )
 
 
+def _extract_single_py_cls_ob(
+    unit: SourceUnit,
+    cls_n: ast.ClassDef,
+    mod_ctx: ModuleSmtContext,
+    reg: _PyWorkspaceRegistry,
+    shared_contracts: Mapping[str, SharedContractSpec],
+) -> tuple[ContractObligation | None, ContractObligation | None]:
+    hier = reg.by_cls_id[id(cls_n)]
+    rec = hier.lineage[-1]
+    owned_specs = [
+        (r, spec)
+        for r in hier.lineage
+        for spec in classify_py_decorators(r.cls_node.decorator_list, r.unit, shared_contracts)
+        if not r.unit.is_test_file or spec[0] != "opaque"
+    ]
+    if owned_specs:
+        return _extract_invariant_cls_ob(rec, hier, owned_specs, reg), None
+    if unit.is_test_file:
+        return None, None
+    sc = extract_pydantic_schema_obligation(unit.file_path, cls_n, mod_ctx.type_aliases)
+    if sc is not None:
+        return None, sc
+    if hier.has_unresolved_base and rec.methods:
+        msg = "Base class outside workspace; inherited contracts unverified."
+        return _opaque_py_cls_ob(unit, cls_n, msg), None
+    return None, None
+
+
 def _extract_py_unit_with_registry(
     unit: SourceUnit,
     reg: _PyWorkspaceRegistry,
     shared_contracts: Mapping[str, SharedContractSpec],
 ) -> tuple[ContractObligation, ...]:
-    if unit.is_test_file:
+    mod_ctx = reg.mod_ctxs.get(unit.file_path)
+    if mod_ctx is None:
         return ()
-    mod_ctx = reg.mod_ctxs[unit.file_path]
+    skip_ids = collect_test_nested_ast_ids(unit)
     cls_obs: list[ContractObligation] = []
     schemas: list[ContractObligation] = []
     for cls_n in unit.classes:
-        hier = reg.by_cls_id[id(cls_n)]
-        rec = hier.lineage[-1]
-        owned_specs = [
-            (r, spec)
-            for r in hier.lineage
-            for spec in classify_py_decorators(r.cls_node.decorator_list, r.unit, shared_contracts)
-        ]
-        if owned_specs:
-            cls_obs.append(_extract_invariant_cls_ob(rec, hier, owned_specs, reg))
+        if id(cls_n) in skip_ids:
             continue
-        sc = extract_pydantic_schema_obligation(unit.file_path, cls_n, mod_ctx.type_aliases)
-        if sc is not None:
-            schemas.append(sc)
-            continue
-        if hier.has_unresolved_base and rec.methods:
-            cls_obs.append(
-                _opaque_py_cls_ob(
-                    unit,
-                    cls_n,
-                    "Base class outside workspace; inherited contracts unverified.",
-                )
-            )
+        c_ob, s_ob = _extract_single_py_cls_ob(unit, cls_n, mod_ctx, reg, shared_contracts)
+        if c_ob is not None:
+            cls_obs.append(c_ob)
+        elif s_ob is not None:
+            schemas.append(s_ob)
     helpers: dict[str, PureHelperSpec] = {}
     fns = [
         ob
         for ctx in unit.callables
         if not ctx.in_type_checking
+        and id(ctx.node) not in skip_ids
         and (
             ob := _build_py_callable_obligation(unit, ctx, mod_ctx, reg, helpers, shared_contracts)
         )
@@ -882,10 +871,8 @@ def extract_python_unit_obligations(
     | None = None,
 ) -> tuple[ContractObligation, ...]:
     """Extract class invariant, schema, and callable ``ContractObligation`` items from ``unit``."""
-    if unit.is_test_file:
-        return ()
     eff = collect_unit_shared_contracts(unit) if shared_contracts is None else shared_contracts
-    reg = _build_py_workspace_registry((unit,))
+    reg = _build_py_workspace_registry((unit,), eff)
     return _extract_py_unit_with_registry(unit, reg, eff)
 
 
@@ -916,7 +903,7 @@ def extract_workspace_obligations(
     )
     py_units = [u for u in units if isinstance(u, SourceUnit)]
     shared_contracts = build_workspace_shared_contracts(py_units)
-    py_reg = _build_py_workspace_registry(py_units)
+    py_reg = _build_py_workspace_registry(py_units, shared_contracts)
     collected: list[ContractObligation] = []
     for unit in sorted(units, key=lambda item: item.file_path):
         unit_obs = (
