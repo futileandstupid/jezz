@@ -185,7 +185,7 @@ def test_release_version_and_pyproject_metadata_parity() -> None:
     project = pyproject["project"]
     assert project["name"] == "jezz"
     assert project["version"] == __version__
-    assert __version__ == "0.8.0"
+    assert __version__ == "0.8.1"
     assert __version__ == SERVER_VERSION
     assert project["requires-python"] == ">=3.14"
     assert project["scripts"]["jezz"] == "jezz.cli:main"
@@ -196,14 +196,14 @@ def test_release_version_and_pyproject_metadata_parity() -> None:
     bp_pkg = read_bounded_text(
         ContainedPath.from_parts(root, "packages/jezz-blueprint/package.json")
     )
-    assert 'version: "0.8.0"' in citation
-    assert '"version": "0.8.0"' in bp_pkg
+    assert 'version: "0.8.1"' in citation
+    assert '"version": "0.8.1"' in bp_pkg
 
-    rel_ok = "gh release create v0.8.0 --target main --title 'jezz v0.8.0' --notes-file notes.md"
+    rel_ok = "gh release create v0.8.1 --target main --title 'jezz v0.8.1' --notes-file notes.md"
     assert classify_shell_command(rel_ok)[0] is True
-    assert classify_shell_command("gh release view v0.8.0") == (False, (), False)
-    assert classify_shell_command("gh release create v0.8.0 .env")[0] is True
-    assert classify_shell_command("gh release delete v0.8.0")[0] is True
+    assert classify_shell_command("gh release view v0.8.1") == (False, (), False)
+    assert classify_shell_command("gh release create v0.8.1 .env")[0] is True
+    assert classify_shell_command("gh release delete v0.8.1")[0] is True
 
 
 def test_composite_github_action_and_workflow_dogfood_hygiene() -> None:

@@ -369,6 +369,17 @@
       "contract_symbols": [
         "jezz.codes.polyglot_ts_hazards.scan_typescript_cst_hazards"
       ]
+    },
+    {
+      "mandate_id": "MND-REL-081",
+      "title": "Bump package, CAD blueprint, starter template, and documentation version to 0.8.1",
+      "artifact_digest": "2eb9ea500e7f669c031ede7db6dc2a9b7e2485c8d72d2c7f62cd61f6285bad85",
+      "invariants": [
+        "INV-0810 (tests.test_track12_packaging_and_action.test_release_version_and_pyproject_metadata_parity): Package version 0.8.1 matches across pyproject.toml, jezz.__version__, SERVER_VERSION, CITATION.cff, @jezz/blueprint, uv.lock, and starter template @v0.8.1 pins."
+      ],
+      "contract_symbols": [
+        "jezz.__version__"
+      ]
     }
   ],
   "architectural_notes": [],
