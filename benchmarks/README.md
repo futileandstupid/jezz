@@ -80,6 +80,6 @@ Live head-to-head trials pit **Control Arm (Tool-Enabled `Prose SDD` — `spec.m
 [`Containerfile`](Containerfile) packages Python 3.14, Node 22 (`typescript` / `tsc`), Rust stable, Go 1.23, and locked `uv` / `npm` dependencies:
 
 ```bash
-docker build -f benchmarks/Containerfile -t jezz-repro:0.8.1 .
-docker run --rm jezz-repro:0.8.1
+docker build -f benchmarks/Containerfile -t jezz-repro:0.8.2 .
+docker run --rm jezz-repro:0.8.2
 ```

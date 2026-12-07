@@ -8,7 +8,7 @@ Tracks 1–11 closed all four architectural pillars of `jezz` across **Python, T
 
 ## 2. Reusable Composite GitHub Action (`action.yml`)
 
-Root `action.yml` exposes **Jezz Software Building Code (`JBC` Edition 1.2; upgraded through `v0.8.1` to Edition 1.3 with `final-gates`, `blueprint-target`, `prove`, and `prove-symbol`) & `PCE` Statutory Gate** as a zero-boilerplate composite GitHub Action consumable by any Python, TypeScript, Rust, Go, or polyglot repository:
+Root `action.yml` exposes **Jezz Software Building Code (`JBC` Edition 1.2; upgraded through `v0.8.2` to Edition 1.3 with `final-gates`, `blueprint-target`, `prove`, and `prove-symbol`) & `PCE` Statutory Gate** as a zero-boilerplate composite GitHub Action consumable by any Python, TypeScript, Rust, Go, or polyglot repository:
 
 ```yaml
 - name: Enforce JBC Edition 1.2 Differential Occupancy Ratchet
