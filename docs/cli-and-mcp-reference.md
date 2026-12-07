@@ -82,6 +82,8 @@ anthropic = "op://Engineering/Anthropic/credential"
 
 [pretool]
 permit_open_decision = "ask" # ask (default) | allow (headless benchmarks) | deny (hard-DENY always wins when JEZZ_PERMIT_HMAC_KEY or JEZZ_PERMIT_SUPERVISOR_LOCK=1 is set)
+readonly_mcp_tools = ["assayer_review_diff"] # Optional workspace-scoped read-only MCP tool stems (core file-mutation, shell, permit, and wildcard entries rejected)
+ask_mcp_tools = ["assayer_publish_pr"]       # Optional workspace-scoped human-ASK MCP tool stems (precedence over readonly_mcp_tools)
 
 [sec_001.allowed_binaries.gh] # Validated BinaryExecSpec (shells, wrappers, & interpreters rejected)
 allowed_subcommands = ["pr", "issue"]

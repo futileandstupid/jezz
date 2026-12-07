@@ -380,6 +380,24 @@
       "contract_symbols": [
         "jezz.__version__"
       ]
+    },
+    {
+      "mandate_id": "MND-PRETOOL-CONTROL-PLANE-01",
+      "title": "Control-plane PreToolUse allowlists and shell-guard decomposition",
+      "artifact_digest": "c2b8f5d7c1cb2483188d2a9dd9123f1830ffedd9a263d5f6b4cdc968db789aa6",
+      "invariants": [
+        "INV-001 (tests.test_control_plane_pretool.test_pretool_policy_decomposition_and_exports): Decomposing shell-lexer and flag-spec primitives into src/jezz/guards.py keeps src/jezz within 100 modules and every src/jezz/**/*.py <= 1000 LOC, preserves jezz.plugin exports, and introduces zero cycles.",
+        "INV-002 (tests.test_control_plane_pretool.test_steward_and_configured_mcp_pretool_policy): evaluate_pretool_hook returns ALLOW for read-only steward MCP tools and apply=False dry-runs, returns ASK on apply=True or truncation, and honors [pretool] MCP config while rejecting core tools.",
+        "INV-003 (tests.test_control_plane_pretool.test_steward_cli_closed_positive_allowlist): classify_shell_command and is_human_gated_vcs_command allow read-only steward CLI commands, scope steward index and seal with unscoped=False, ASK-gate --apply, and fail closed otherwise.",
+        "INV-004 (tests.test_control_plane_pretool.test_gh_issue_label_and_repo_create_gates): _classify_gh allows gh issue list/view/status and gh label list; _is_gated_gh_segment ASK-gates gh issue create/close/comment/edit, gh label create, and gh repo create under closed flags.",
+        "INV-005 (tests.test_control_plane_pretool.test_jezz_init_sibling_bootstrap_ask_gate): is_bootstrap_init_shell_cmd and evaluate_pretool_hook route standalone jezz init (direct, uv run, or canonical uvx) to ASK and DENY when supervisor-locked against the active workspace."
+      ],
+      "contract_symbols": [
+        "jezz.plugin.classify_shell_command",
+        "jezz.plugin.is_human_gated_vcs_command",
+        "jezz.plugin.is_bootstrap_init_shell_cmd",
+        "jezz.hooks.evaluate_pretool_hook"
+      ]
     }
   ],
   "architectural_notes": [],

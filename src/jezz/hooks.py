@@ -4,7 +4,6 @@ import argparse
 import io
 import json
 import os
-import shlex
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
@@ -13,12 +12,15 @@ from typing import TYPE_CHECKING, Annotated, Final
 from pydantic import TypeAdapter, ValidationError
 
 from jezz.guards import (
+    UNSCOPED_PATCH_SENTINEL,
     BoundedText,
     BudgetExceededError,
     ContainedPath,
     IdentifierStr,
     InstanceGuard,
     LoopBudget,
+    contains_decoded_nul,
+    extract_patch_paths,
     is_supported_source_path,
     jezz_callable,
     read_bounded_text,
@@ -55,10 +57,15 @@ from jezz.plugin import (
     FILE_MUTATION_TOOLS,
     PERMIT_ISSUANCE_TOOLS,
     READONLY_TOOL_ALLOWLIST,
+    STEWARD_CONDITIONAL_MCP_TOOLS,
+    bootstrap_init_targets_active_workspace,
     classify_shell_command,
+    is_bootstrap_init_shell_cmd,
     is_human_gated_vcs_command,
     is_permit_issuance_shell_cmd,
+    is_supervisor_permit_locked,
     resolve_permit_open_decision_name,
+    resolve_workspace_mcp_tool_policy,
 )
 
 if TYPE_CHECKING:
@@ -79,7 +86,7 @@ def _word_tuple(spec: str) -> tuple[str, ...]:
     return tuple(spec.split())
 
 
-_UNSCOPED_SENTINEL: Final[str] = "__JEZZ_UNSCOPED_OVERFLOW__"
+_UNSCOPED_SENTINEL: Final[str] = UNSCOPED_PATCH_SENTINEL
 _GOVERNED_MANIFEST_NAMES: Final[frozenset[str]] = _words(
     "pyproject.toml jezz.toml package.json Cargo.toml go.mod action.yml"
 )
@@ -111,11 +118,18 @@ _RAW_HOOK_MAP_ADAPTER: Final[TypeAdapter[dict[BoundedText, object]]] = TypeAdapt
 def _extract_nested_mcp_args(
     tool_name: str, args_obj: Mapping[str, object]
 ) -> tuple[str, Mapping[str, object]]:
-    if tool_name == "call_mcp_tool":
-        sub_tool = str(args_obj.get("ToolName") or args_obj.get("tool_name") or tool_name)
-        sub_args = args_obj.get("Arguments")
-        return sub_tool, (sub_args if isinstance(sub_args, Mapping) else args_obj)
-    return tool_name, args_obj
+    if tool_name != "call_mcp_tool":
+        return tool_name, args_obj
+    sub_tool = str(args_obj.get("ToolName") or args_obj.get("tool_name") or tool_name)
+    sub_args = args_obj.get("Arguments")
+    if isinstance(sub_args, Mapping):
+        return sub_tool, sub_args
+    if isinstance(sub_args, str) and len(sub_args) <= 65_536:
+        try:
+            return sub_tool, _RAW_HOOK_MAP_ADAPTER.validate_json(sub_args)
+        except ValidationError, ValueError:
+            return sub_tool, {"apply": "__unparsed__"}
+    return sub_tool, ({} if sub_args is None else args_obj)
 
 
 def _direct_map_paths(args_map: Mapping[str, object]) -> list[str]:
@@ -124,52 +138,6 @@ def _direct_map_paths(args_map: Mapping[str, object]) -> list[str]:
         for key in _PATH_ARG_KEYS
         if isinstance(val := args_map.get(key), str) and val.strip()
     ]
-
-
-def _unquote_patch_path(raw_spec: str) -> str:
-    txt = raw_spec.split("\t", maxsplit=1)[0].strip()
-    if len(txt) >= 2 and txt.startswith('"') and txt.endswith('"'):
-        txt = txt[1:-1].replace('\\"', '"').replace("\\\\", "\\")
-    if not txt or txt == "/dev/null":
-        return ""
-    return (txt[2:] if txt.startswith(("a/", "b/")) else txt)[:4096]
-
-
-def _parse_diff_git_line(rest: str) -> list[str]:
-    if rest.startswith('"'):
-        try:
-            toks = shlex.split(rest)
-        except ValueError:
-            return [_UNSCOPED_SENTINEL]
-        return [p for tok in toks[:2] if (p := _unquote_patch_path(tok))]
-    if " b/" in rest:
-        left, right = rest.split(" b/", maxsplit=1)
-        return [p for p in (_unquote_patch_path(left), _unquote_patch_path(f"b/{right}")) if p]
-    return [p for tok in rest.split()[:2] if (p := _unquote_patch_path(tok))]
-
-
-def _extract_patch_line_paths(line: str) -> list[str]:
-    if line.startswith(("--- ", "+++ ")):
-        p = _unquote_patch_path(line[4:])
-        return [p] if p else []
-    for pfx in ("rename from ", "rename to ", "copy from ", "copy to "):
-        if line.startswith(pfx):
-            p = _unquote_patch_path(line[len(pfx) :])
-            return [p] if p else []
-    if line.startswith("diff --git "):
-        return _parse_diff_git_line(line[11:])
-    return []
-
-
-def _extract_patch_paths(patch_txt: str) -> list[str]:
-    if len(patch_txt) > 1_048_576 or "GIT binary patch" in patch_txt:
-        return [_UNSCOPED_SENTINEL]
-    out: list[str] = []
-    budget = LoopBudget(max_steps=100_000)
-    for line in patch_txt.splitlines():
-        budget.tick()
-        out.extend(_extract_patch_line_paths(line))
-    return out if out else [_UNSCOPED_SENTINEL]
 
 
 def _collect_nested_edit_paths(nested: Sequence[object]) -> list[str]:
@@ -189,24 +157,11 @@ def _collect_raw_arg_paths(args_map: Mapping[str, object]) -> list[str]:
     for patch_key in _PATCH_TEXT_KEYS:
         patch_txt = args_map.get(patch_key)
         if isinstance(patch_txt, str):
-            found.extend(_extract_patch_paths(patch_txt))
+            if len(patch_txt) > 1_048_576:
+                found.append(_UNSCOPED_SENTINEL)
+            else:
+                found.extend(extract_patch_paths(patch_txt))
     return [*found[:255], _UNSCOPED_SENTINEL] if len(found) > 256 else found
-
-
-def _contains_decoded_nul(root: object) -> bool:
-    stack: list[object] = [root]
-    budget = LoopBudget(max_steps=50_000)
-    while stack:
-        budget.tick()
-        cur = stack.pop()
-        if isinstance(cur, str) and "\x00" in cur:
-            return True
-        if isinstance(cur, Mapping):
-            stack.extend(cur.keys())
-            stack.extend(cur.values())
-        elif isinstance(cur, Sequence) and not isinstance(cur, str | bytes | bytearray):
-            stack.extend(cur)
-    return False
 
 
 def _extract_wire_envelope_meta(
@@ -250,7 +205,7 @@ def parse_pretool_hook_json(raw_json: HookWireJson) -> PreToolHookInput:
     serialized_args = json.dumps(eff_args)
     ws_tuple, conv_id, step_val, cwd_val = _extract_wire_envelope_meta(decoded)
     raw_cmd = str(eff_args.get("CommandLine") or eff_args.get("command") or "")
-    cmd_val = "\x00" if _contains_decoded_nul(decoded) else raw_cmd[:65_536]
+    cmd_val = "\x00" if contains_decoded_nul(decoded) else raw_cmd[:65_536]
     return PreToolHookInput(
         tool_name=eff_name[:256],
         tool_args_json=serialized_args[:65_536],
@@ -301,9 +256,7 @@ def has_jezz_workspace_marker(repo_root: Path) -> bool:
         if ContainedPath.from_parts(resolved, marker_rel).resolved_path.is_file():
             return True
     pyproject = ContainedPath.from_parts(resolved, "pyproject.toml")
-    if not pyproject.resolved_path.is_file():
-        return False
-    return "[tool.jezz" in read_bounded_text(pyproject)
+    return pyproject.resolved_path.is_file() and "[tool.jezz" in read_bounded_text(pyproject)
 
 
 def _resolve_workspace_from_paths(
@@ -315,10 +268,8 @@ def _resolve_workspace_from_paths(
         return _safe_resolve_dir(override)
     for raw_path in workspace_paths:
         stripped = raw_path.strip()
-        if stripped and "\x00" not in stripped:
-            cand = _safe_resolve_dir(Path(stripped))
-            if cand is not None:
-                return cand
+        if stripped and "\x00" not in stripped and (cand := _safe_resolve_dir(Path(stripped))):
+            return cand
     if cwd is not None and cwd.strip() and "\x00" not in cwd:
         return _safe_resolve_dir(Path(cwd.strip()))
     return None
@@ -636,6 +587,26 @@ def _decide_permit_issuance(repo_root: Path, cfg: PreToolHookConfig) -> PreToolH
     return _record_and_return_pretool(repo_root, PreToolHookOutput(decision=dec, reason=reason))
 
 
+def _decide_bootstrap_init(repo_root: Path, cwd_anchor: Path, cmd_str: str) -> PreToolHookOutput:
+    if is_supervisor_permit_locked() and bootstrap_init_targets_active_workspace(
+        cmd_str, repo_root, cwd_anchor
+    ):
+        msg = (
+            "JBC/PCE PreToolUse Gate (SUPERVISOR_LOCKED_BOOTSTRAP): Workspace or global "
+            "jezz init is prohibited while JEZZ_PERMIT_HMAC_KEY or supervisor lock is set."
+        )
+        return _record_and_return_pretool(
+            repo_root, PreToolHookOutput(decision=PreToolDecisionKind.DENY, reason=msg)
+        )
+    msg = (
+        "JBC/PCE PreToolUse Gate (WORKSPACE_BOOTSTRAP_CONFIRMATION): Human confirmation "
+        "required to scaffold or initialize a workspace via jezz init."
+    )
+    return _record_and_return_pretool(
+        repo_root, PreToolHookOutput(decision=PreToolDecisionKind.ASK, reason=msg)
+    )
+
+
 def _evaluate_command_pretool(
     repo_root: Path,
     cwd_anchor: Path,
@@ -653,10 +624,12 @@ def _evaluate_command_pretool(
         )
     if not payload.args_truncated and is_permit_issuance_shell_cmd(cmd_str):
         return _decide_permit_issuance(repo_root, cfg)
+    if not payload.args_truncated and is_bootstrap_init_shell_cmd(cmd_str):
+        return _decide_bootstrap_init(repo_root, cwd_anchor, cmd_str)
     if not payload.args_truncated and is_human_gated_vcs_command(cmd_str):
         msg = (
             "JBC/PCE PreToolUse Gate (VCS_RELEASE_CONFIRMATION): Human confirmation required "
-            "for Git history, push, pull-request, or release operation."
+            "for Git history, push, pull-request, issue, release, or fleet apply operation."
         )
         return _record_and_return_pretool(
             repo_root, PreToolHookOutput(decision=PreToolDecisionKind.ASK, reason=msg)
@@ -669,6 +642,76 @@ def _evaluate_command_pretool(
     out = _evaluate_governed_targets(
         repo_root, cmd_targets, unscoped or payload.args_truncated, cfg.mode
     )
+    return _record_and_return_pretool(repo_root, out)
+
+
+def _evaluate_control_plane_mcp_tool(
+    repo_root: Path,
+    norm_tool: str,
+    payload: PreToolHookInput,
+    args_obj: Mapping[str, object],
+    args_parse_failed: bool,
+) -> PreToolHookOutput | None:
+    if norm_tool in STEWARD_CONDITIONAL_MCP_TOOLS:
+        if (
+            not payload.args_truncated
+            and not args_parse_failed
+            and args_obj.get("apply", False) is False
+        ):
+            return _allow_pretool()
+        msg = (
+            f"JBC/PCE PreToolUse Gate (CONTROL_PLANE_APPLY_CONFIRMATION): Human confirmation "
+            f"required to execute mutating control-plane tool '{norm_tool}'."
+        )
+        return _record_and_return_pretool(
+            repo_root, PreToolHookOutput(decision=PreToolDecisionKind.ASK, reason=msg)
+        )
+    mcp_policy = resolve_workspace_mcp_tool_policy(repo_root)
+    if norm_tool in mcp_policy.ask_tools:
+        msg = (
+            f"JBC/PCE PreToolUse Gate (CONFIGURED_MCP_CONFIRMATION): Human confirmation "
+            f"required for configured [pretool].ask_mcp_tools tool '{norm_tool}'."
+        )
+        return _record_and_return_pretool(
+            repo_root, PreToolHookOutput(decision=PreToolDecisionKind.ASK, reason=msg)
+        )
+    return _allow_pretool() if norm_tool in mcp_policy.readonly_tools else None
+
+
+def _evaluate_non_allowlist_tool(
+    repo_root: Path,
+    norm_tool: str,
+    payload: PreToolHookInput,
+    cfg: PreToolHookConfig,
+) -> PreToolHookOutput:
+    cwd_anchor = _resolve_cwd_anchor(repo_root, payload.cwd)
+    args_obj, args_parse_failed = _parse_hook_args_map(payload)
+    if norm_tool.endswith("onboard_custom_code"):
+        if payload.args_truncated or args_parse_failed or bool(args_obj.get("persist")):
+            out = _evaluate_governed_targets(
+                repo_root, [".jezz/codes/onboarded.toml"], False, cfg.mode
+            )
+            return _record_and_return_pretool(repo_root, out)
+        return _allow_pretool()
+    if norm_tool in FILE_MUTATION_TOOLS or norm_tool.endswith(FILE_MUTATION_SUFFIXES):
+        had_raw, hit_root, targets = _resolve_file_tool_targets(
+            repo_root, cwd_anchor, payload, args_obj
+        )
+        out = _evaluate_governed_targets(
+            repo_root, targets, (not had_raw) or hit_root or args_parse_failed, cfg.mode
+        )
+        return _record_and_return_pretool(repo_root, out)
+    if norm_tool in COMMAND_TOOLS:
+        return _evaluate_command_pretool(
+            repo_root, cwd_anchor, payload, args_obj, args_parse_failed, cfg
+        )
+    mcp_dec = _evaluate_control_plane_mcp_tool(
+        repo_root, norm_tool, payload, args_obj, args_parse_failed
+    )
+    if mcp_dec is not None:
+        return mcp_dec
+    _, _, unk_targets = _resolve_file_tool_targets(repo_root, cwd_anchor, payload, args_obj)
+    out = _evaluate_governed_targets(repo_root, unk_targets, True, cfg.mode)
     return _record_and_return_pretool(repo_root, out)
 
 
@@ -689,41 +732,12 @@ def evaluate_pretool_hook(
     )
     if repo_root is None or (cfg.require_jezz_marker and not has_jezz_workspace_marker(repo_root)):
         return _allow_pretool()
-
-    cwd_anchor = _resolve_cwd_anchor(repo_root, payload.cwd)
-    args_obj, args_parse_failed = _parse_hook_args_map(payload)
     norm_tool = payload.tool_name.rsplit(":", maxsplit=1)[-1].rsplit("__", maxsplit=1)[-1].lower()
-
     if norm_tool in READONLY_TOOL_ALLOWLIST:
         return _allow_pretool()
     if norm_tool in PERMIT_ISSUANCE_TOOLS:
         return _decide_permit_issuance(repo_root, cfg)
-
-    if norm_tool.endswith("onboard_custom_code"):
-        if payload.args_truncated or args_parse_failed or bool(args_obj.get("persist")):
-            out = _evaluate_governed_targets(
-                repo_root, [".jezz/codes/onboarded.toml"], False, cfg.mode
-            )
-            return _record_and_return_pretool(repo_root, out)
-        return _allow_pretool()
-
-    if norm_tool in FILE_MUTATION_TOOLS or norm_tool.endswith(FILE_MUTATION_SUFFIXES):
-        had_raw, hit_root, targets = _resolve_file_tool_targets(
-            repo_root, cwd_anchor, payload, args_obj
-        )
-        out = _evaluate_governed_targets(
-            repo_root, targets, (not had_raw) or hit_root or args_parse_failed, cfg.mode
-        )
-        return _record_and_return_pretool(repo_root, out)
-
-    if norm_tool in COMMAND_TOOLS:
-        return _evaluate_command_pretool(
-            repo_root, cwd_anchor, payload, args_obj, args_parse_failed, cfg
-        )
-
-    _, _, unk_targets = _resolve_file_tool_targets(repo_root, cwd_anchor, payload, args_obj)
-    out = _evaluate_governed_targets(repo_root, unk_targets, True, cfg.mode)
-    return _record_and_return_pretool(repo_root, out)
+    return _evaluate_non_allowlist_tool(repo_root, norm_tool, payload, cfg)
 
 
 def _decide_pretool_stdio(raw_chunk: str, cfg: PreToolHookConfig) -> PreToolHookOutput:
