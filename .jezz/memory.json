@@ -398,6 +398,17 @@
         "jezz.plugin.is_bootstrap_init_shell_cmd",
         "jezz.hooks.evaluate_pretool_hook"
       ]
+    },
+    {
+      "mandate_id": "MND-REL-082",
+      "title": "Bump package, blueprint, and starter template pins to v0.8.2",
+      "artifact_digest": "7b55997ba8c5d167710982d2fee0934c2b4c32b30bc8af7159dfe31708aabbdf",
+      "invariants": [
+        "INV-0820 (tests.test_track12_packaging_and_action.test_release_version_and_pyproject_metadata_parity): Package version 0.8.2 matches across pyproject.toml, jezz.__version__, SERVER_VERSION, CITATION.cff, @jezz/blueprint, uv.lock, and starter template @v0.8.2 pins."
+      ],
+      "contract_symbols": [
+        "jezz.__version__"
+      ]
     }
   ],
   "architectural_notes": [],
