@@ -3,7 +3,6 @@
 import argparse
 import io
 import json
-import os
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
@@ -24,6 +23,11 @@ from jezz.guards import (
     is_supported_source_path,
     jezz_callable,
     read_bounded_text,
+)
+from jezz.mcp_reload import (
+    is_authorized_permit_directory_target,
+    is_repo_root_token,
+    to_repo_rel_candidates,
 )
 from jezz.methodology.mandate import (
     ACTIVE_WORK_PERMIT_RELPATH,
@@ -61,6 +65,7 @@ from jezz.plugin import (
     bootstrap_init_targets_active_workspace,
     classify_shell_command,
     is_bootstrap_init_shell_cmd,
+    is_deletion_only_shell_cmd,
     is_human_gated_vcs_command,
     is_permit_issuance_shell_cmd,
     is_supervisor_permit_locked,
@@ -106,6 +111,9 @@ _NESTED_EDIT_LIST_KEYS: Final[tuple[str, ...]] = ("edits", "files", "chunks", "r
 _PATCH_TEXT_KEYS: Final[tuple[str, ...]] = ("patch", "diff", "patchText")
 _GOVERNED_DIR_ROOTS: Final[frozenset[str]] = _words(
     "src tests packages crates cmd internal pkg templates"
+)
+_PROTECTED_TOP_DIR_ROOTS: Final[frozenset[str]] = _GOVERNED_DIR_ROOTS | _words(
+    ".agents .github .jezz"
 )
 
 type GuardedHookStream = Annotated[io.TextIOBase, InstanceGuard(io.TextIOBase)]
@@ -284,64 +292,6 @@ def _resolve_cwd_anchor(repo_root: Path, cwd: str | None) -> Path:
     return resolved_root
 
 
-def _rel_if_under_root(candidate_abs: Path, resolved_root: Path) -> str | None:
-    try:
-        rel = candidate_abs.relative_to(resolved_root).as_posix()
-    except ValueError:
-        return None
-    return rel if rel and rel != "." else None
-
-
-def _lexical_abs_preserving_leaf(raw_path: Path, anchor: Path) -> Path | None:
-    try:
-        joined = raw_path if raw_path.is_absolute() else (anchor / raw_path)
-        normed = Path(os.path.normpath(str(joined)))
-        parent_res = normed.parent.resolve()
-        return parent_res / normed.name if normed.name else parent_res
-    except OSError, ValueError:
-        return None
-
-
-def _to_repo_rel_candidates(
-    repo_root: Path,
-    candidate_str: str,
-    base_dir: Path | None = None,
-) -> tuple[str, ...]:
-    cleaned = candidate_str.strip().strip("'\"")
-    if not cleaned or "\x00" in cleaned or cleaned.startswith(("/dev/", "&", "-")):
-        return ()
-    resolved_root = repo_root.resolve()
-    anchor = base_dir.resolve() if base_dir is not None else resolved_root
-    raw_path = Path(cleaned)
-    found: list[str] = []
-    lex_abs = _lexical_abs_preserving_leaf(raw_path, anchor)
-    if lex_abs is not None and (lex_rel := _rel_if_under_root(lex_abs, resolved_root)) is not None:
-        found.append(lex_rel)
-    try:
-        res_abs = raw_path.resolve() if raw_path.is_absolute() else (anchor / raw_path).resolve()
-    except OSError, ValueError:
-        res_abs = None
-    if (
-        res_abs is not None
-        and (res_rel := _rel_if_under_root(res_abs, resolved_root)) is not None
-        and res_rel not in found
-    ):
-        found.append(res_rel)
-    return tuple(found)
-
-
-def _is_repo_root_token(repo_root: Path, cand: str, anchor: Path) -> bool:
-    cleaned = cand.strip().strip("'\"")
-    if not cleaned or "\x00" in cleaned or cleaned.startswith(("/dev/", "&", "-")):
-        return False
-    raw_path = Path(cleaned)
-    try:
-        full = raw_path.resolve() if raw_path.is_absolute() else (anchor / raw_path).resolve()
-    except OSError, ValueError:
-        return False
-    return full == repo_root.resolve()
-
-
 def _is_tamper_protected_path(rel_posix: str) -> bool:
     norm = rel_posix.strip("/")
     if (PurePosixPath(norm).parts[0] if norm else "") in {".venv", ".git"}:
@@ -403,18 +353,38 @@ def _extract_command_mutation_targets(
     resolved_targets: list[str] = []
     hits_root = False
     for raw_tok in raw_targets:
-        if _is_repo_root_token(repo_root, raw_tok, anchor):
+        if is_repo_root_token(repo_root, raw_tok, anchor):
             hits_root = True
             continue
-        for rel in _to_repo_rel_candidates(repo_root, raw_tok, base_dir=anchor):
+        for rel in to_repo_rel_candidates(repo_root, raw_tok, base_dir=anchor):
             if rel not in resolved_targets:
                 resolved_targets.append(rel)
     return True, resolved_targets, (unscoped or hits_root)
 
 
-def _validate_target_against_permit(rel_posix: str, permit: ActiveWorkPermit) -> str | None:
+def _is_target_in_scope(
+    repo_root: Path,
+    rel_posix: str,
+    scope: frozenset[str],
+    *,
+    allow_dir: bool,
+) -> bool:
+    if rel_posix in scope:
+        return True
+    return allow_dir and is_authorized_permit_directory_target(
+        repo_root, rel_posix, scope, _PROTECTED_TOP_DIR_ROOTS, _is_exempt_artifact_relpath
+    )
+
+
+def _validate_target_against_permit(
+    repo_root: Path,
+    rel_posix: str,
+    permit: ActiveWorkPermit,
+    *,
+    allow_dir_target: bool = True,
+) -> str | None:
     authorized = permit.all_authorized_paths()
-    if rel_posix not in authorized:
+    if not _is_target_in_scope(repo_root, rel_posix, authorized, allow_dir=allow_dir_target):
         return (
             f"JBC/PCE PreToolUse Gate (OUT_OF_SCOPE_MUTATION on '{rel_posix}'): "
             f"ActiveWorkPermit '{permit.permit_id}' authorizes only {sorted(authorized)[:12]}. "
@@ -423,7 +393,9 @@ def _validate_target_against_permit(rel_posix: str, permit: ActiveWorkPermit) ->
     if (
         permit.require_red_first
         and permit.phase == WorkPermitPhase.INSTRUMENT_RED
-        and rel_posix not in permit.test_files
+        and not _is_target_in_scope(
+            repo_root, rel_posix, permit.test_files, allow_dir=allow_dir_target
+        )
     ):
         return (
             f"JBC/PCE PreToolUse Gate (PHASE_LOCK_VIOLATION on '{rel_posix}'): "
@@ -469,6 +441,8 @@ def _evaluate_governed_targets(
     targets: Sequence[str],
     require_permit_even_without_path: bool,
     mode: PreToolEnforcementMode,
+    *,
+    allow_dir_targets: bool = False,
 ) -> PreToolHookOutput:
     for rel in targets:
         if _is_tamper_protected_path(rel):
@@ -506,7 +480,9 @@ def _evaluate_governed_targets(
     budget = LoopBudget(max_steps=256)
     for rel in governed:
         budget.tick()
-        violation = _validate_target_against_permit(rel, permit_or_err)
+        violation = _validate_target_against_permit(
+            repo_root, rel, permit_or_err, allow_dir_target=allow_dir_targets
+        )
         if violation is not None:
             return _reject_pretool(violation, mode)
     return _allow_pretool()
@@ -549,10 +525,10 @@ def _resolve_file_tool_targets(
     resolved: list[str] = []
     hit_root = overflow
     for raw_p in raw_candidates:
-        if _is_repo_root_token(repo_root, raw_p, cwd_anchor):
+        if is_repo_root_token(repo_root, raw_p, cwd_anchor):
             hit_root = True
             continue
-        for rel in _to_repo_rel_candidates(repo_root, raw_p, base_dir=cwd_anchor):
+        for rel in to_repo_rel_candidates(repo_root, raw_p, base_dir=cwd_anchor):
             if rel not in resolved:
                 resolved.append(rel)
     return bool(raw_candidates), hit_root, resolved
@@ -639,8 +615,13 @@ def _evaluate_command_pretool(
     )
     if not is_mutating and not payload.args_truncated:
         return _allow_pretool()
+    allow_dirs = not payload.args_truncated and is_deletion_only_shell_cmd(cmd_str)
     out = _evaluate_governed_targets(
-        repo_root, cmd_targets, unscoped or payload.args_truncated, cfg.mode
+        repo_root,
+        cmd_targets,
+        unscoped or payload.args_truncated,
+        cfg.mode,
+        allow_dir_targets=allow_dirs,
     )
     return _record_and_return_pretool(repo_root, out)
 
@@ -698,7 +679,11 @@ def _evaluate_non_allowlist_tool(
             repo_root, cwd_anchor, payload, args_obj
         )
         out = _evaluate_governed_targets(
-            repo_root, targets, (not had_raw) or hit_root or args_parse_failed, cfg.mode
+            repo_root,
+            targets,
+            (not had_raw) or hit_root or args_parse_failed,
+            cfg.mode,
+            allow_dir_targets=(norm_tool == "delete_file"),
         )
         return _record_and_return_pretool(repo_root, out)
     if norm_tool in COMMAND_TOOLS:

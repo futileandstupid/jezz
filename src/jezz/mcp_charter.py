@@ -1,6 +1,5 @@
 """MCP tool handlers and stateful lifecycle controllers for PCE charters and WorkPermits."""
 
-import ast
 import hashlib
 import json
 import os
@@ -48,10 +47,9 @@ from jezz.guards import (
     ShortText,
     is_supported_source_path,
     jezz_callable,
-    read_bounded_text,
 )
 from jezz.hooks import is_governed_workspace_path
-from jezz.mcp_reload import HotReloadSupervisor
+from jezz.mcp_reload import HotReloadSupervisor, resolve_verifiable_permit_test_files
 from jezz.methodology.charter import (
     CharterIntakeSession,
     CharterSealInput,
@@ -398,40 +396,6 @@ def _require_valid_active_permit(resolved_root: Path) -> ActiveWorkPermit:
     return permit
 
 
-def _assert_py_test_has_functions(tree: ast.Module, rel: str) -> None:
-    has_test = any(
-        isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name.startswith("test_")
-        for node in ast.walk(tree)
-    )
-    if not has_test:
-        msg = f"Test module '{rel}' defines zero test_* functions (vacuous RED suite)."
-        raise ValueError(msg)
-
-
-def _verify_test_files_exist_and_parse(
-    resolved_root: Path,
-    test_files: frozenset[str],
-) -> list[str]:
-    ordered = sorted(test_files)
-    missing = [
-        rel
-        for rel in ordered
-        if not ContainedPath.from_parts(resolved_root, rel).resolved_path.is_file()
-    ]
-    if missing:
-        msg = (
-            f"Declared test_files {missing} do not exist on disk yet; "
-            "write all permitted reproduction/property test files before verification."
-        )
-        raise ValueError(msg)
-    for rel in ordered:
-        if rel.endswith(".py"):
-            target = ContainedPath.from_parts(resolved_root, rel)
-            tree = ast.parse(read_bounded_text(target), filename=rel)
-            _assert_py_test_has_functions(tree, rel)
-    return ordered
-
-
 def _ensure_impl_files_unmodified(resolved_root: Path, permit: ActiveWorkPermit) -> None:
     if not permit.impl_files:
         return
@@ -525,7 +489,12 @@ def verify_permit_red_baseline(
     resolved = repo_root.resolve()
     permit = _require_valid_active_permit(resolved)
     _ensure_impl_files_unmodified(resolved, permit)
-    existing_tests = _verify_test_files_exist_and_parse(resolved, permit.test_files)
+    existing_tests = resolve_verifiable_permit_test_files(
+        resolved,
+        permit.test_files,
+        permit.head_sha,
+        require_surviving=True,
+    )
     is_default_py = all(p.endswith(".py") for p in existing_tests)
     proc = _run_permit_test_command(resolved, existing_tests, timeout_sec)
     _validate_red_failure_exit(permit.permit_id, proc, is_default_py)
@@ -652,13 +621,19 @@ def seal_active_work_permit(
 
     green_digest = _sha256_text("no_test_files")
     if permit.test_files:
-        existing_tests = _verify_test_files_exist_and_parse(resolved, permit.test_files)
-        proc = _run_permit_test_command(resolved, existing_tests, timeout_sec)
-        if proc.returncode != 0:
-            snippet = (proc.stdout + "\n" + proc.stderr).strip()[:600]
-            msg = f"Cannot seal permit '{permit.permit_id}': tests failed ({snippet})."
-            raise ValueError(msg)
-        green_digest = _sha256_text(f"exit=0\n{proc.stdout}\n{proc.stderr}")
+        existing_tests = resolve_verifiable_permit_test_files(
+            resolved,
+            permit.test_files,
+            permit.head_sha,
+            require_surviving=permit.require_red_first,
+        )
+        if existing_tests:
+            proc = _run_permit_test_command(resolved, existing_tests, timeout_sec)
+            if proc.returncode != 0:
+                snippet = (proc.stdout + "\n" + proc.stderr).strip()[:600]
+                msg = f"Cannot seal permit '{permit.permit_id}': tests failed ({snippet})."
+                raise ValueError(msg)
+            green_digest = _sha256_text(f"exit=0\n{proc.stdout}\n{proc.stderr}")
 
     ob_count, art_digest = _verify_occupancy_and_contracts_for_seal(resolved, permit, permit_path)
     sealed_at = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
