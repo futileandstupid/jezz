@@ -428,6 +428,17 @@
         "jezz.mcp_charter.verify_permit_red_baseline",
         "jezz.mcp_charter.seal_active_work_permit"
       ]
+    },
+    {
+      "mandate_id": "MND-REL-083",
+      "title": "Bump package, blueprint, and starter template pins to v0.8.3",
+      "artifact_digest": "a36a27d6e7838edfc5a3165bf54ca792953c3899ccce0f91c35c863db4d87de1",
+      "invariants": [
+        "INV-0830 (tests.test_track12_packaging_and_action.test_release_version_and_pyproject_metadata_parity): Package version 0.8.3 matches across pyproject.toml, jezz.__version__, SERVER_VERSION, CITATION.cff, @jezz/blueprint, uv.lock, and starter template @v0.8.3 pins."
+      ],
+      "contract_symbols": [
+        "jezz.__version__"
+      ]
     }
   ],
   "architectural_notes": [],

@@ -197,7 +197,7 @@ With Pillars 1–4 implemented, self-audited, and passing (`jezz.behaviors`, `je
 
 ---
 
-## Tracks 32–35 & Rounds 5–6 Remediation (`v0.8.2`) — *Completed*
+## Tracks 32–35 & Rounds 5–6 Remediation (`v0.8.3`) — *Completed*
 
 - **Track 32 — Mechanical `PreToolUse` & `Stop` WorkPermit Gate (`src/jezz/plugin.py`, `src/jezz/hooks.py`, `src/jezz/methodology/mandate.py`, `jezz permit`, `jezz hook pre-tool`):** Enforced stateful integrity-hashed (or `JEZZ_PERMIT_HMAC_KEY` HMAC-SHA256-authenticated) `.jezz/active_permit.json` leases (`ActiveWorkPermit`), mandatory `INSTRUMENT_RED -> SYNTHESIZE_GREEN` phase locks verified via `pce_verify_red_test` (`require_red_first=False` forbidden on production `.py`/`.ts`/`.tsx`/`.rs`/`.go` targets), `TAMPER_GUARD` protection on `.venv/**`, `.git/**`, `.jezz/active_permit.json`, and `.jezz/dossiers/**`, and quote-tokenized default-deny shell command classification (`classify_shell_command`, allowing safe `git fetch`/`switch -c`, feature-branch `git push`, and non-admin `gh pr merge --squash [--auto]`).
 - **Track 33 — Declarative Custom Building Codes & Repo Onboarding (`src/jezz/codes/custom_codes.py`, `src/jezz/codes/custom_onboarding.py`, `jezz codes`, `jbc_verify_custom_code`, `jbc_onboard_custom_code`):** Added `.jezz/codes/*.toml` custom provisions evaluated alongside `CODE_BOOK` across five zero-exec polyglot matchers (`ast_call_or_attr`, `cst_query`, `import_boundary`, `callable_contract`, `lexical_pattern`) plus opt-in `pinned_python_plugin` rules gated by `JEZZ_ALLOW_CUSTOM_PLUGINS=1` / `--allow-custom-plugins` and SHA-256 `[custom_plugins.pins]` allowlists, with mandatory `invalid_fixtures` + `valid_fixtures` self-verification.
