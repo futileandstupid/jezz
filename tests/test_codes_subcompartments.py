@@ -6,9 +6,11 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import jezz.behaviors as behaviors_pkg
+import jezz.codes as codes_pkg
 import jezz.codes.blueprint as blueprint_pkg
 import jezz.evals as evals_pkg
 from jezz.codes import (
+    BlueprintGraph,
     PermitProfile,
     analyze_workspace_compartments,
     check_cog_006,
@@ -17,8 +19,10 @@ from jezz.codes import (
     parse_source_unit,
     prove_workspace_contracts,
 )
+from jezz.codes.blueprint_lvs import verify_blueprint_lvs
+from jezz.codes.polyglot_ir import InspectedUnit
 from jezz.codes.smt import ContractProofStatus
-from jezz.guards import ContainedPath
+from jezz.guards import ContainedPath, read_bounded_text
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -199,4 +203,45 @@ def test_rules_subcompartment_portal_and_final_polyglot_leaves() -> None:
     rules_comp = by_key[".:jezz/codes/rules"]
     assert rules_comp.subtree_module_count == 6
     assert rules_comp.external_portal_count == 1
+
+
+def test_final_codes_subcompartment_topology_and_blueprint_lvs() -> None:
+    """INV-0177: 98/100 modules, codes=20, polyglot=10 (portal 0.10), rules=6, and clean LVS."""
+    assert callable(verify_blueprint_lvs)
+    assert InspectedUnit is not None
+    assert ContainedPath.from_parts(
+        REPO_ROOT, "src/jezz/codes/polyglot/__init__.py"
+    ).resolved_path.is_file()
+    assert ContainedPath.from_parts(
+        REPO_ROOT, "src/jezz/codes/blueprint_lvs.py"
+    ).resolved_path.is_file()
+    assert ContainedPath.from_parts(
+        REPO_ROOT, "src/jezz/codes/polyglot_ir.py"
+    ).resolved_path.is_file()
+    assert len(codes_pkg.__all__) >= 140
+    assert all(hasattr(codes_pkg, sym) for sym in codes_pkg.__all__)
+
+    units = discover_workspace_units(REPO_ROOT)
+    assert check_cog_006(units, profile=PermitProfile.STANDARD) == []
+    strict_hits = check_cog_006(units, profile=PermitProfile.STRICT_INTERNAL)
+    assert [d.location.file_path for d in strict_hits] == ["src/jezz/__init__.py"]
+
+    summary = analyze_workspace_compartments(units)
+    pkg_counts = {p.package_key: p.module_count for p in summary.packages}
+    assert pkg_counts[".:jezz"] == 98
+    by_key = {m.compartment_key: m for m in summary.compartments}
+    assert by_key[".:jezz/codes"].direct_module_count == 20
+    assert all(m.direct_module_count <= 20 for m in summary.compartments)
+    assert by_key[".:jezz/codes/polyglot"].subtree_module_count == 10
+    assert by_key[".:jezz/codes/polyglot"].external_portal_count == 1
+    assert by_key[".:jezz/codes/polyglot"].portal_ratio == 0.10
+    assert by_key[".:jezz/codes/rules"].subtree_module_count == 6
+    assert by_key[".:jezz/codes/rules"].external_portal_count == 1
+
+    actual_bp = extract_blueprint(units, title="Jezz Self-Hosted Architecture")
+    assert all(b.has_breaker_guard for b in actual_bp.buses)
+    bp_raw = read_bounded_text(ContainedPath.from_parts(REPO_ROOT, "blueprint.json"))
+    target_bp = BlueprintGraph.model_validate_json(bp_raw)
+    assert verify_blueprint_lvs(actual_bp, target_bp, units=units).digest_exact_match is True
+
 

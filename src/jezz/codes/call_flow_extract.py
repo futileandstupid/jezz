@@ -11,10 +11,17 @@ import tree_sitter_go
 import tree_sitter_rust
 import tree_sitter_typescript
 
-from jezz.codes.polyglot.cst import iter_cst_nodes, iter_local_cst_nodes, node_text
-from jezz.codes.polyglot.go_hazards import GO_RAW_FS_CALLS, GO_SCOPE_BOUNDARIES
-from jezz.codes.polyglot.rust_hazards import RS_RAW_PATH_SINKS, RS_SCOPE_BOUNDARIES
-from jezz.codes.polyglot.ts_hazards import TS_RAW_FS_SINKS, TS_SCOPE_BOUNDARIES
+from jezz.codes.polyglot import (
+    GO_RAW_FS_CALLS,
+    GO_SCOPE_BOUNDARIES,
+    RS_RAW_PATH_SINKS,
+    RS_SCOPE_BOUNDARIES,
+    TS_RAW_FS_SINKS,
+    TS_SCOPE_BOUNDARIES,
+    iter_cst_nodes,
+    iter_local_cst_nodes,
+    node_text,
+)
 from jezz.codes.polyglot_ir import (
     GuardedPolyglotUnit,
     PolyglotCallable,

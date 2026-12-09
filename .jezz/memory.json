@@ -508,6 +508,20 @@
         "jezz.codes.polyglot.ts.parse_typescript_unit",
         "jezz.codes.polyglot.rules.check_polyglot_unit_code"
       ]
+    },
+    {
+      "mandate_id": "MND-CODES-POLYGLOT-PORTAL-01",
+      "title": "Create jezz.codes.polyglot single-portal boundary and refresh self-hosted blueprint",
+      "artifact_digest": "cdbe6c75500d2cca2645379e39b4fb836040555f7760e487df4e33b3e8e974b8",
+      "invariants": [
+        "INV-0177 (tests.test_codes_subcompartments.test_final_codes_subcompartment_topology_and_blueprint_lvs): Package jezz has 98 production modules, jezz/codes has 20 direct modules, jezz/codes/polyglot has 10 modules with portal_ratio == 0.10, jezz/codes/rules has 6 modules with single-portal access, and blueprint LVS passes with 100% guarded buses."
+      ],
+      "contract_symbols": [
+        "jezz.codes.polyglot.parse_typescript_unit",
+        "jezz.codes.polyglot.parse_rust_unit",
+        "jezz.codes.polyglot.parse_go_unit",
+        "jezz.codes.polyglot.check_polyglot_unit_code"
+      ]
     }
   ],
   "architectural_notes": [],

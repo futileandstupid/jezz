@@ -37,12 +37,13 @@ from jezz.codes.permits import (
     Sec001AllowlistPolicy,
     issue_certificate,
 )
-from jezz.codes.polyglot.manifests import (
+from jezz.codes.polyglot import (
+    check_polyglot_cog_003,
+    check_polyglot_unit_code,
     load_cargo_toml_manifest,
     load_go_mod_manifest,
     load_package_json_manifest,
 )
-from jezz.codes.polyglot.rules import check_polyglot_cog_003, check_polyglot_unit_code
 from jezz.codes.polyglot_ir import (
     EcosystemManifest,
     InspectedUnit,

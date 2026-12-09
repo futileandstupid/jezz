@@ -34,7 +34,7 @@ from jezz.codes.complexity import (
     subst_python_seq_elt,
 )
 from jezz.codes.permits import Sec001AllowlistPolicy
-from jezz.codes.polyglot.cst import extract_env_kv_prefix, has_shell_exec_vector
+from jezz.codes.polyglot import extract_env_kv_prefix, has_shell_exec_vector
 from jezz.codes.rules.dbc import (
     bind_helper_call_params,
     check_banned_exec_subclasses,

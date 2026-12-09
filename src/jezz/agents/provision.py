@@ -21,7 +21,7 @@ from jezz.codes.inspector import (
     ManifestDependencies,
     normalize_pep508_to_import_root,
 )
-from jezz.codes.polyglot.manifests import is_go_import_grounded
+from jezz.codes.polyglot import is_go_import_grounded
 from jezz.codes.polyglot_ir import EcosystemManifest, PolyglotManifest, SupportedLanguage
 from jezz.guards import (
     BoundedText,
