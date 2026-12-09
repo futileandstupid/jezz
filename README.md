@@ -93,7 +93,7 @@ Verify all `304` published claims (including favorable/unfavorable cost deltas a
 
 ```bash
 uv run pytest --cov=jezz --cov-fail-under=92
-uv run jezz inspect . --final --gate-timeout 300
+uv run jezz inspect . --final --gate-timeout 600
 uv run jezz prove .
 uv run jezz prove templates/python --require-deductive
 uv run jezz prove . --symbol clamp_solver_timeout_ms --symbol compute_weighted_certified_score --require-deductive

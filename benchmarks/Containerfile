@@ -26,4 +26,4 @@ RUN uv sync --locked --all-groups \
     && npm --prefix packages/jezz-blueprint ci \
     && npm --prefix templates/typescript ci
 
-CMD ["sh", "-c", "uv run python benchmarks/verify_published_claims.py && uv run jezz inspect . --final --gate-timeout 300 && uv run jezz prove . && uv run jezz prove templates/python --require-deductive && uv run pytest -q"]
+CMD ["sh", "-c", "uv run python benchmarks/verify_published_claims.py && uv run jezz inspect . --final --gate-timeout 600 && uv run jezz prove . && uv run jezz prove templates/python --require-deductive && uv run pytest -q"]

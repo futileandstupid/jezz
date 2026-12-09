@@ -607,6 +607,17 @@
         "jezz.__version__",
         "jezz.plugin.resolve_scaffold_template_dir"
       ]
+    },
+    {
+      "mandate_id": "MND-CI-FINAL-GATE-TIMEOUT-600",
+      "title": "Raise self-hosted final occupancy dynamic gate timeout from 300s to 600s across CI and release workflows",
+      "artifact_digest": "26dc7ef04d4feae1d543bfb3c3066807bd152d1deaf8e4d676faf496450f738b",
+      "invariants": [
+        "INV-0841 (tests.test_track12_packaging_and_action.test_composite_github_action_and_workflow_dogfood_hygiene): Self-hosted CI (.github/workflows/jbc-gate.yml), release (.github/workflows/release.yml), container reproducer (benchmarks/Containerfile), and pyproject.toml [tool.jezz.gates] configure a 600s final occupancy dynamic gate watchdog matching GateTimeoutSec ceiling."
+      ],
+      "contract_symbols": [
+        "jezz.agents.routing.resolve_gate_timeout_sec"
+      ]
     }
   ],
   "architectural_notes": [],

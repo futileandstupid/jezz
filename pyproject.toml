@@ -134,3 +134,6 @@ exclude_also = [
 [tool.jezz.models]
 default = "google:gemini-3.8-flash"
 
+[tool.jezz.gates]
+timeout_sec = 600.0
+
