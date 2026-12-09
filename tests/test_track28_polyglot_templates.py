@@ -26,6 +26,30 @@ from jezz.plugin import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _HOST_ROOT_TOKENS = ("/" + "Users" + "/", "/" + "home" + "/", "C:" + "\\\\")
+_EXPECTED_DEPENDABOT_ECOSYSTEM: dict[ScaffoldTemplate, tuple[str, str]] = {
+    ScaffoldTemplate.PYTHON: ("uv", "python-dependencies"),
+    ScaffoldTemplate.TYPESCRIPT: ("npm", "typescript-dependencies"),
+    ScaffoldTemplate.RUST: ("cargo", "rust-dependencies"),
+    ScaffoldTemplate.GO: ("gomod", "go-dependencies"),
+}
+
+
+def _assert_template_dependabot_config(tpl_dir: Path, template: ScaffoldTemplate) -> None:
+    dep_file = ContainedPath.from_parts(tpl_dir, ".github/dependabot.yml")
+    assert dep_file.resolved_path.is_file(), f"Missing .github/dependabot.yml in {template}"
+    dep_txt = read_bounded_text(dep_file)
+    ecosystem, group_name = _EXPECTED_DEPENDABOT_ECOSYSTEM[template]
+    for expected_token in (
+        "version: 2",
+        f'package-ecosystem: "{ecosystem}"',
+        f"{group_name}:",
+        'package-ecosystem: "github-actions"',
+        "workflow-actions:",
+        'interval: "weekly"',
+        'day: "monday"',
+        '- "*"',
+    ):
+        assert expected_token in dep_txt, f"Missing {expected_token!r} in {template} dependabot.yml"
 
 
 def _extract_composite_gate_script(action_text: str) -> str:
@@ -42,6 +66,7 @@ def test_all_four_starter_templates_pass_jbc_smt_and_blueprint_lvs() -> None:
     for template in ScaffoldTemplate:
         tpl_dir = resolve_scaffold_template_dir(template)
         assert tpl_dir.is_dir()
+        _assert_template_dependabot_config(tpl_dir, template)
 
         out_ins, err_ins = io.StringIO(), io.StringIO()
         assert run_cli(("inspect", str(tpl_dir)), stdout=out_ins, stderr=err_ins) == 0, (
@@ -116,6 +141,7 @@ def test_cli_init_scaffold_materializes_all_four_languages(tmp_path: Path) -> No
         assert ContainedPath.from_parts(
             dest, ".github/workflows/jbc-gate.yml"
         ).resolved_path.is_file()
+        assert ContainedPath.from_parts(dest, ".github/dependabot.yml").resolved_path.is_file()
 
         # Re-running without --overwrite preserves existing files
         out_second = io.StringIO()

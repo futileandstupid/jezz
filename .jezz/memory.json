@@ -594,6 +594,19 @@
         "jezz.codes.ast_graph.WorkspaceAstGraph",
         "jezz.codes.cohesion.compute_class_cohesion"
       ]
+    },
+    {
+      "mandate_id": "MND-TEMPLATES-DEPENDABOT-V084-01",
+      "title": "Add grouped weekly Dependabot configs to polyglot starter templates and bump jezz to v0.8.4",
+      "artifact_digest": "9836084ac0ee8ae5c82578ff8ba8704ae33259f8a4f0d213b14fb093871dfdd0",
+      "invariants": [
+        "INV-0191 (tests.test_track28_polyglot_templates.test_all_four_starter_templates_pass_jbc_smt_and_blueprint_lvs): Every canonical starter template (python, typescript, rust, go) contains .github/dependabot.yml with weekly Monday grouped updates for its native package ecosystem (uv, npm, cargo, gomod) and github-actions, materialized verbatim by jezz init --scaffold without host-path leakage.",
+        "INV-0192 (tests.test_track12_packaging_and_action.test_release_version_and_pyproject_metadata_parity): Package version 0.8.4 matches across pyproject.toml, jezz.__version__, SERVER_VERSION, CITATION.cff, @jezz/blueprint package manifests, uv.lock, starter template @v0.8.4 pins, and user documentation."
+      ],
+      "contract_symbols": [
+        "jezz.__version__",
+        "jezz.plugin.resolve_scaffold_template_dir"
+      ]
     }
   ],
   "architectural_notes": [],
