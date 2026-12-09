@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from typing import Annotated, Final, Self
 
@@ -16,6 +16,7 @@ from jezz.guards import (
     BoundedText,
     IdentifierStr,
     NonNegativeInt,
+    RecursionBudget,
     ShortText,
     jezz_callable,
 )
@@ -51,8 +52,24 @@ class MutationPosture(StrEnum):
     TRANSACTIONAL_ROLLBACK = "transactional_rollback"
 
 
+def _canonicalize_for_hash(value: object, budget: RecursionBudget) -> object:
+    with budget:
+        if isinstance(value, Mapping):
+            return {str(k): _canonicalize_for_hash(v, budget) for k, v in value.items()}
+        if isinstance(value, set | frozenset):
+            items = [_canonicalize_for_hash(v, budget) for v in value]
+            return sorted(
+                items,
+                key=lambda x: json.dumps(x, sort_keys=True, separators=(",", ":")),
+            )
+        if isinstance(value, list | tuple):
+            return [_canonicalize_for_hash(v, budget) for v in value]
+        return value
+
+
 def _sha256_canonical_json(payload: object) -> str:
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    canonical = _canonicalize_for_hash(payload, RecursionBudget(max_depth=64))
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
 
 
@@ -659,6 +676,26 @@ class ProjectCharter(BaseModel):
         return "\n".join(lines)[:65_536]
 
 
+@jezz_callable
+def compute_charter_seal(charter: ProjectCharter) -> IdentifierStr:
+    """Recompute the canonical SHA-256 ``charter_seal`` for ``charter``."""
+    core = build_charter_seal_base(
+        charter.charter_id,
+        charter.reality_probe.evidence_digest,
+        charter.detected_triggers,
+        charter.resolutions,
+        charter.hazard_policy,
+        charter.mandate_queue,
+    )
+    return finalize_charter_seal(
+        core,
+        charter.title,
+        charter.vision,
+        charter.scope_exclusions,
+        charter.mandate_dependencies,
+    )
+
+
 __all__ = [
     "AUTHORIZED_URI_SCHEMES",
     "REQUIRED_ELICITATION_AXES",
@@ -673,6 +710,7 @@ __all__ = [
     "ProjectCharter",
     "RealityProbeEvidence",
     "build_charter_seal_base",
+    "compute_charter_seal",
     "compute_reality_base_digest",
     "compute_reality_probe_digest",
     "finalize_charter_seal",

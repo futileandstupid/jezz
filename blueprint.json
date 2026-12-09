@@ -50,8 +50,8 @@
       "wall_rating": "compartment_wall",
       "module_count": 20,
       "max_modules": 35,
-      "public_symbol_count": 407,
-      "breaker_count": 354,
+      "public_symbol_count": 408,
+      "breaker_count": 355,
       "topological_rank": 1,
       "redline_status": "existing"
     },
@@ -76,8 +76,8 @@
       "wall_rating": "compartment_wall",
       "module_count": 6,
       "max_modules": 35,
-      "public_symbol_count": 68,
-      "breaker_count": 58,
+      "public_symbol_count": 69,
+      "breaker_count": 59,
       "topological_rank": 1,
       "redline_status": "existing"
     },
@@ -3725,6 +3725,14 @@
       "redline_status": "existing"
     },
     {
+      "pin_id": "jezz/codes::in:resolve_unit_pydantic_classes",
+      "room_id": "jezz/codes",
+      "symbol_name": "resolve_unit_pydantic_classes",
+      "direction": "inbound_port",
+      "has_circuit_breaker": true,
+      "redline_status": "existing"
+    },
+    {
       "pin_id": "jezz/codes::in:resolve_unit_room_id",
       "room_id": "jezz/codes",
       "symbol_name": "resolve_unit_room_id",
@@ -4712,6 +4720,14 @@
       "pin_id": "jezz/methodology::in:compile_phased_mandate_queue",
       "room_id": "jezz/methodology",
       "symbol_name": "compile_phased_mandate_queue",
+      "direction": "inbound_port",
+      "has_circuit_breaker": true,
+      "redline_status": "existing"
+    },
+    {
+      "pin_id": "jezz/methodology::in:compute_charter_seal",
+      "room_id": "jezz/methodology",
+      "symbol_name": "compute_charter_seal",
       "direction": "inbound_port",
       "has_circuit_breaker": true,
       "redline_status": "existing"
@@ -9491,6 +9507,12 @@
       "guard_kind": "jezz_callable"
     },
     {
+      "breaker_id": "jezz/codes::cb:resolve_unit_pydantic_classes",
+      "room_id": "jezz/codes",
+      "symbol_name": "resolve_unit_pydantic_classes",
+      "guard_kind": "jezz_callable"
+    },
+    {
       "breaker_id": "jezz/codes::cb:resolve_unit_room_id",
       "room_id": "jezz/codes",
       "symbol_name": "resolve_unit_room_id",
@@ -10295,6 +10317,12 @@
       "guard_kind": "jezz_callable"
     },
     {
+      "breaker_id": "jezz/methodology::cb:compute_charter_seal",
+      "room_id": "jezz/methodology",
+      "symbol_name": "compute_charter_seal",
+      "guard_kind": "jezz_callable"
+    },
+    {
       "breaker_id": "jezz/methodology::cb:compute_permit_receipt_seal",
       "room_id": "jezz/methodology",
       "symbol_name": "compute_permit_receipt_seal",
@@ -10917,7 +10945,7 @@
         "is_test_source_path",
         "read_bounded_text"
       ],
-      "call_count": 182,
+      "call_count": 185,
       "has_breaker_guard": true,
       "redline_status": "existing"
     },
@@ -11040,12 +11068,13 @@
       "port_symbols": [
         "InstanceGuard",
         "LoopBudget",
+        "RecursionBudget",
         "detect_language_for_path",
         "is_supported_source_path",
         "is_test_source_path",
         "read_bounded_text"
       ],
-      "call_count": 11,
+      "call_count": 12,
       "has_breaker_guard": true,
       "redline_status": "existing"
     },
@@ -11323,5 +11352,5 @@
   ],
   "invariant_pins": [],
   "redlines": [],
-  "netlist_digest": "sha256:5b6a483347cabb554c84e125d893fa77d449693cb4aec91848731e49e9df1cf8"
+  "netlist_digest": "sha256:4b2dc39297ea969ffb84838022d15038769ea3c1e48d582cf255e8d4b413e4f4"
 }

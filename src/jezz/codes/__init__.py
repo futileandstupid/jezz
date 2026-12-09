@@ -18,6 +18,7 @@ from jezz.codes.ast_graph import (
     WorkspaceAstGraph,
     build_workspace_ast_graph,
     extract_symbol_source_slice,
+    resolve_unit_pydantic_classes,
 )
 from jezz.codes.ast_utils import (
     CallableContext,
@@ -438,6 +439,7 @@ __all__ = [
     "resolve_complexity_limits",
     "resolve_git_changed_paths",
     "resolve_polyglot_import_target",
+    "resolve_unit_pydantic_classes",
     "resolve_unit_room_id",
     "validate_codebook_invariants",
     "validate_git_ref",

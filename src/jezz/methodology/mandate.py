@@ -12,7 +12,14 @@ from pathlib import Path, PurePosixPath
 from typing import Annotated, Final, Self
 
 import icontract
-from pydantic import AfterValidator, BaseModel, Field, TypeAdapter, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    Field,
+    TypeAdapter,
+    field_serializer,
+    model_validator,
+)
 
 from jezz.guards import (
     STRICT_FROZEN_CONFIG,
@@ -308,6 +315,10 @@ class ModuleWriteScope(BaseModel):
         WIRE_FROZENSET_VALIDATOR,
         Field(max_length=64),
     ] = frozenset()
+
+    @field_serializer("owned_files", "depends_on", when_used="json")
+    def _serialize_sorted_scope_sets(self, value: frozenset[str]) -> list[str]:
+        return sorted(value)
 
     @model_validator(mode="after")
     def _enforce_valid_contract_symbols(self) -> Self:
