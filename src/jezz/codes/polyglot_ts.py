@@ -35,7 +35,7 @@ from jezz.codes.polyglot_ir import (
     parse_cst_root,
 )
 from jezz.codes.polyglot_manifests import extract_npm_package_root
-from jezz.codes.polyglot_ts_hazards import (
+from jezz.codes.polyglot.ts_hazards import (
     TS_RAW_FS_SINKS,
     TS_SCOPE_BOUNDARIES,
     scan_typescript_cst_hazards,

@@ -192,7 +192,7 @@ from jezz.codes.ratchet import (
     resolve_git_changed_paths,
     validate_git_ref,
 )
-from jezz.codes.rules_cog import check_cog_003_for_paths
+from jezz.codes.rules.cog import check_cog_003_for_paths
 from jezz.codes.smt import (
     SMT_SCHEMA_VERSION,
     BoundedSolverTimeoutMs,

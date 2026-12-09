@@ -24,8 +24,8 @@ from jezz.codes.inspector import (
 from jezz.codes.permits import CodePermit, GateAttestation, InspectionReport
 from jezz.codes.polyglot_ir import InspectedUnit, PolyglotUnit, is_supported_source_path
 from jezz.codes.polyglot_rules import check_polyglot_cog_003_for_paths
-from jezz.codes.rules_cog import check_cog_003_for_paths
-from jezz.codes.rules_vrf import check_vrf_005, check_vrf_006
+from jezz.codes.rules.cog import check_cog_003_for_paths
+from jezz.codes.rules.vrf import check_vrf_005, check_vrf_006
 from jezz.codes.taxonomy import InspectionMethod
 from jezz.guards import (
     STRICT_FROZEN_CONFIG,

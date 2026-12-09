@@ -20,7 +20,7 @@ from jezz.codes import (
     prove_workspace_contracts,
 )
 from jezz.codes.polyglot_ir import SupportedLanguage
-from jezz.codes.rules_flt import check_flt_003
+from jezz.codes.rules.flt import check_flt_003
 from jezz.codes.rules_sec_obs import check_sec_001
 from jezz.evals.polyglot_tasks import build_non_python_benchmark_cases
 from jezz.evals.verifier import UvWorkspaceVerifier, provision_scratch_workspace

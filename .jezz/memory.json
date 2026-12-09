@@ -439,6 +439,47 @@
       "contract_symbols": [
         "jezz.__version__"
       ]
+    },
+    {
+      "mandate_id": "MND-CODES-COMPANIONS-01",
+      "title": "Consolidate companion module pairs and align Python cross-room bus breaker guards",
+      "artifact_digest": "d8face461ac38831ed64d22bff05b997a1c319f176e9a3eb2252b5718f8633ce",
+      "invariants": [
+        "INV-0171 (tests.test_codes_subcompartments.test_companion_consolidation_and_export_parity): Package jezz contains at most 98 production Python modules with zero cyclic imports, and jezz.behaviors, jezz.evals, and jezz.codes.blueprint preserve all public exports and explain_transition Z3 deductive proof.",
+        "INV-0172 (tests.test_codes_subcompartments.test_python_bus_breaker_guard_alignment): extract_blueprint marks every cross-room bus in jezz as has_breaker_guard True while flagging buses coupled to unclosed BaseModel schemas, mutable pure dataclasses, or undecorated public functions as has_breaker_guard False."
+      ],
+      "contract_symbols": [
+        "jezz.codes.blueprint.extract_blueprint",
+        "jezz.behaviors.taxonomy.explain_transition",
+        "jezz.evals.polyglot_tasks.build_non_python_benchmark_cases"
+      ]
+    },
+    {
+      "mandate_id": "MND-CODES-RULES-A-01",
+      "title": "Relocate cog, dbc, flt, and vrf Python rule modules into jezz.codes.rules",
+      "artifact_digest": "0e3d60a99c4787e4634185d1cc5178460b86b099e7d42db87f3b573c89ce90c3",
+      "invariants": [
+        "INV-0173 (tests.test_codes_subcompartments.test_rules_subcompartment_core_relocation): Modules cog, dbc, flt, and vrf reside under src/jezz/codes/rules/ with legacy rules_{cog,dbc,flt,vrf}.py removed and package jezz remaining at 96 production modules."
+      ],
+      "contract_symbols": [
+        "jezz.codes.rules.cog.check_cog_001",
+        "jezz.codes.rules.dbc.check_dbc_001",
+        "jezz.codes.rules.flt.check_flt_001",
+        "jezz.codes.rules.vrf.check_vrf_001"
+      ]
+    },
+    {
+      "mandate_id": "MND-CODES-POLYGLOT-HAZARDS-01",
+      "title": "Relocate polyglot hazard scanners into jezz.codes.polyglot",
+      "artifact_digest": "6ccbc1eb68983acec8f59ad25c74f67d54697deca6f5d49389de39882a38e745",
+      "invariants": [
+        "INV-0174 (tests.test_codes_subcompartments.test_polyglot_hazard_scanners_relocation): Modules go_hazards, rust_hazards, and ts_hazards reside under src/jezz/codes/polyglot/ with legacy polyglot_*_hazards.py removed and package jezz remaining at 96 production modules."
+      ],
+      "contract_symbols": [
+        "jezz.codes.polyglot.go_hazards.scan_go_cst_hazards",
+        "jezz.codes.polyglot.rust_hazards.scan_rust_cst_hazards",
+        "jezz.codes.polyglot.ts_hazards.scan_typescript_cst_hazards"
+      ]
     }
   ],
   "architectural_notes": [],

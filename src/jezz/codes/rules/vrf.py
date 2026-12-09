@@ -30,7 +30,7 @@ from jezz.codes.polyglot_cst import (
     HARDCODED_FS_PATH_RE,
     is_sensitive_identifier,
 )
-from jezz.codes.rules_dbc import extract_assign_pair
+from jezz.codes.rules.dbc import extract_assign_pair
 from jezz.guards import IdentifierStr, InstanceGuard, jezz_callable
 
 type _GDiscList = Annotated[list[RawDiscrepancy], InstanceGuard(list)]

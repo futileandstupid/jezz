@@ -44,7 +44,7 @@ from jezz.codes import (
     SupportedLanguage,
     discover_workspace_units,
 )
-from jezz.codes.rules_vrf import check_vrf_005, check_vrf_006
+from jezz.codes.rules.vrf import check_vrf_005, check_vrf_006
 from jezz.methodology import (
     DependencyRequirement,
     DomainInvariant,

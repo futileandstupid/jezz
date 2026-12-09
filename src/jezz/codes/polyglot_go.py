@@ -23,7 +23,7 @@ from jezz.codes.polyglot_cst import (
     scan_suppression_comments,
     unquote_cst_string,
 )
-from jezz.codes.polyglot_go_hazards import (
+from jezz.codes.polyglot.go_hazards import (
     GO_RAW_FS_CALLS,
     GO_SCOPE_BOUNDARIES,
     scan_go_cst_hazards,

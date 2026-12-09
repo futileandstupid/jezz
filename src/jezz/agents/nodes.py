@@ -84,14 +84,15 @@ from jezz.agents.specialists import (
     run_bounded_agent,
 )
 from jezz.agents.workspace import WorkspaceSandbox
-from jezz.behaviors.fibonacci import FIBONACCI_BASIS_CARDINALITY, is_fibonacci
-from jezz.behaviors.graph import verify_behavior_graph
-from jezz.behaviors.runtime import (
+from jezz.behaviors import (
+    FIBONACCI_BASIS_CARDINALITY,
     AgentExecutionState,
     AtomicBehaviorGraphNode,
+    BehaviorKind,
+    is_fibonacci,
     trace_to_behavior_graph,
+    verify_behavior_graph,
 )
-from jezz.behaviors.taxonomy import BehaviorKind
 from jezz.codes.ast_graph import build_workspace_ast_graph
 from jezz.codes.blueprint import extract_blueprint
 from jezz.codes.inspector import (

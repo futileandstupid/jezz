@@ -32,7 +32,7 @@ from jezz.codes.polyglot_ir import (
     SupportedLanguage,
     parse_cst_root,
 )
-from jezz.codes.polyglot_rust_hazards import (
+from jezz.codes.polyglot.rust_hazards import (
     RS_RAW_PATH_SINKS,
     RS_SCOPE_BOUNDARIES,
     scan_rust_cst_hazards,

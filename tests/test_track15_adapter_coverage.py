@@ -29,7 +29,7 @@ from pydantic_ai.usage import RunUsage
 import jezz.agents.agy_model as agy_mod
 import jezz.agents.providers as prov_mod
 import jezz.agents.workspace as ws_mod
-import jezz.behaviors.transitions as trans_mod
+import jezz.behaviors.taxonomy as trans_mod
 from jezz.agents import (
     AntigravityCliModel,
     InProcessProvisionRunner,

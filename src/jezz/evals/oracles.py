@@ -2,7 +2,7 @@
 
 from typing import Final
 
-from jezz.evals.polyglot_oracles import (
+from jezz.evals.polyglot_tasks import (
     ORACLE_GO_01_BPS_SPLIT,
     ORACLE_GO_02_STRICT_RECEIPT,
     ORACLE_RS_01_BPS_SPLIT,

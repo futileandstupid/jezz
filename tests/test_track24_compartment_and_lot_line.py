@@ -42,7 +42,7 @@ from jezz.codes import (
     parse_source_unit,
     parse_typescript_unit,
 )
-from jezz.codes.rules_cog import check_cog_003
+from jezz.codes.rules.cog import check_cog_003
 from jezz.guards import ContainedPath
 from jezz.mcp_server import build_jezz_mcp_server
 from jezz.methodology import (
