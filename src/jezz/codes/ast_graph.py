@@ -226,7 +226,7 @@ class WorkspaceAstGraph(BaseModel):
 
     @jezz_callable
     def pydantic_model_classes(self) -> frozenset[IdentifierStr]:
-        """Return qualified and file-scoped identifiers for all transitive Pydantic model classes."""
+        """Return qualified and file-scoped IDs for all transitive Pydantic model classes."""
         cls_syms = [s for s in self.symbols if s.kind == SymbolNodeKind.CLASS]
         if not cls_syms:
             return frozenset()

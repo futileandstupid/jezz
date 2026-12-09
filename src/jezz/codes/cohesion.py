@@ -107,7 +107,10 @@ def _class_performs_io(methods: Sequence[ast.FunctionDef | ast.AsyncFunctionDef]
             callee = dotted_expr_name(node.func)
             if callee in _EXTERNAL_IO_CALLS:
                 return True
-            if isinstance(node.func, ast.Attribute) and node.func.attr in {"execute", "executemany"}:
+            if isinstance(node.func, ast.Attribute) and node.func.attr in {
+                "execute",
+                "executemany",
+            }:
                 return True
     return False
 

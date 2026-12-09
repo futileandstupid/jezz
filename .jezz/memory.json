@@ -582,6 +582,18 @@
         "jezz.methodology.charter_schemas.compute_charter_seal",
         "jezz.methodology.mandate.ModuleWriteScope"
       ]
+    },
+    {
+      "mandate_id": "MND-CAL-RUFF-FMT-01",
+      "title": "Wrap 101-column lines in ast_graph.py and cohesion.py",
+      "artifact_digest": "7e85e263ace9f26732dde32bde8b117b0d15ddc6cd65cdffc416d4779506fca0",
+      "invariants": [
+        "INV-0225 (tests.test_transitive_basemodel_and_charter_seal.test_ast_graph_and_cohesion_column_and_line_bounds): Modules ast_graph.py and cohesion.py satisfy <= 100 column line lengths and <= 1,000 total lines."
+      ],
+      "contract_symbols": [
+        "jezz.codes.ast_graph.WorkspaceAstGraph",
+        "jezz.codes.cohesion.compute_class_cohesion"
+      ]
     }
   ],
   "architectural_notes": [],

@@ -362,3 +362,12 @@ def test_inv_cal_002_pythonhashseed_invariant_charter_seal(tmp_path: Path) -> No
         observed_seals.append(proc.stdout.strip())
 
     assert observed_seals == [charter.charter_seal, charter.charter_seal, charter.charter_seal]
+
+
+def test_ast_graph_and_cohesion_column_and_line_bounds() -> None:
+    """INV-0225: ast_graph.py and cohesion.py stay <= 100 columns and <= 1,000 total lines."""
+    root = Path(__file__).resolve().parents[1]
+    for rel in ("src/jezz/codes/ast_graph.py", "src/jezz/codes/cohesion.py"):
+        lines = read_bounded_text(ContainedPath.from_parts(root, rel)).splitlines()
+        assert len(lines) <= 1_000, f"{rel} has {len(lines)} lines"
+        assert all(len(ln) <= 100 for ln in lines), f"{rel} exceeds 100 columns"
