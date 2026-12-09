@@ -1,6 +1,6 @@
 # CLI, MCP Server, Configuration, & GitHub Action Reference
 
-Complete operational reference for `jezz` `v0.8.4`.
+Complete operational reference for `jezz` `v0.8.5`.
 
 ---
 
