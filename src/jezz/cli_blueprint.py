@@ -656,10 +656,10 @@ def _read_external_or_repo_json(repo_root: Path, candidate: Path) -> str:
     if candidate.is_absolute():
         resolved = candidate.resolve()
         return read_contained_json(ContainedPath.from_parts(resolved.parent, resolved.name))
-    cwd_contained = ContainedPath.from_parts(Path.cwd().resolve(), candidate.as_posix())
-    if cwd_contained.resolved_path.is_file():
-        return read_contained_json(cwd_contained)
-    return read_contained_json(ContainedPath.from_parts(repo_root, candidate.as_posix()))
+    repo_contained = ContainedPath.from_parts(repo_root, candidate.as_posix())
+    if repo_contained.resolved_path.is_file():
+        return read_contained_json(repo_contained)
+    return read_contained_json(ContainedPath.from_parts(Path.cwd().resolve(), candidate.as_posix()))
 
 
 def _write_requested_artifacts(

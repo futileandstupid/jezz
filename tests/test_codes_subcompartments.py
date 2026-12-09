@@ -1,5 +1,6 @@
 """PCE verification suite for companion consolidation, subcompartments, and bus breaker guards."""
 
+import io
 from pathlib import Path
 
 from hypothesis import given, settings
@@ -9,6 +10,7 @@ import jezz.behaviors as behaviors_pkg
 import jezz.codes as codes_pkg
 import jezz.codes.blueprint as blueprint_pkg
 import jezz.evals as evals_pkg
+from jezz.cli import main as run_cli
 from jezz.codes import (
     BlueprintGraph,
     PermitProfile,
@@ -258,3 +260,24 @@ def test_rust_parser_import_block_canonical_order() -> None:
     assert rust_src.index("from jezz.codes.polyglot.rust_hazards") < rust_src.index(
         "from jezz.codes.polyglot_ir"
     )
+
+
+def test_cli_blueprint_verify_target_prefers_repo_root_over_cwd(tmp_path: Path) -> None:
+    """INV-0180: jezz blueprint <repo> --verify-target blueprint.json resolves inside <repo>."""
+    ws = ContainedPath.from_parts(tmp_path, "go_subrepo").resolved_path
+    assert (
+        run_cli(
+            ("init", str(ws), "--scaffold", "go", "--plugin-scope", "none"),
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        == 0
+    )
+    out = io.StringIO()
+    rc = run_cli(
+        ("blueprint", str(ws), "--verify-target", "blueprint.json"),
+        stdout=out,
+        stderr=io.StringIO(),
+    )
+    assert rc == 0, out.getvalue()
+    assert "LVS_CLEAN" in out.getvalue()

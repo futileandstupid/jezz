@@ -544,6 +544,28 @@
       "contract_symbols": [
         "jezz.codes.polyglot.rust.parse_rust_unit"
       ]
+    },
+    {
+      "mandate_id": "MND-CLI-BLUEPRINT-TARGET-PRECEDENCE-01",
+      "title": "Resolve relative --verify-target and --redlines paths against repo_root before cwd",
+      "artifact_digest": "df79dbc85216d96d2e87f4ffa0dda75e04e24e0ec7b612f7ae1d42ac816b4a6e",
+      "invariants": [
+        "INV-0180 (tests.test_codes_subcompartments.test_cli_blueprint_verify_target_prefers_repo_root_over_cwd): Relative --verify-target paths in jezz blueprint resolve inside target repo_root even when Path.cwd() also contains a blueprint.json file."
+      ],
+      "contract_symbols": [
+        "jezz.cli_blueprint.handle_blueprint_command"
+      ]
+    },
+    {
+      "mandate_id": "MND-CODES-TEST-FMT-01",
+      "title": "Remove extra trailing blank line in tests/test_codes_subcompartments.py",
+      "artifact_digest": "d09e06f6cca299f12a45049b90bc6ca1b7699d3858dd0f5414060531b7ecebcd",
+      "invariants": [
+        "INV-0181 (tests.test_codes_subcompartments.test_cli_blueprint_verify_target_prefers_repo_root_over_cwd): Test module tests/test_codes_subcompartments.py ends with a single newline."
+      ],
+      "contract_symbols": [
+        "tests.test_codes_subcompartments.test_cli_blueprint_verify_target_prefers_repo_root_over_cwd"
+      ]
     }
   ],
   "architectural_notes": [],
