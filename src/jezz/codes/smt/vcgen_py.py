@@ -17,7 +17,7 @@ from jezz.codes.ast_utils import (
     has_strict_call_breaker,
     resolve_aliased_dotted_name,
 )
-from jezz.codes.polyglot_cst import (
+from jezz.codes.polyglot.cst import (
     collect_split_subscript_pairs,
     extract_isinstance_bool_var,
     extract_open_suffix_slice,

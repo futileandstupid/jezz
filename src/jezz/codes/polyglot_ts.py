@@ -9,7 +9,7 @@ import tree_sitter as ts
 import tree_sitter_typescript
 
 from jezz.codes.ast_utils import RawDiscrepancy, SourceSpan
-from jezz.codes.polyglot_cst import (
+from jezz.codes.polyglot.cst import (
     CstComplexitySpec,
     CstConditionalSpec,
     check_cst_cog_004_conditionals,
@@ -25,6 +25,12 @@ from jezz.codes.polyglot_cst import (
     scan_suppression_comments,
     unquote_cst_string,
 )
+from jezz.codes.polyglot.manifests import extract_npm_package_root
+from jezz.codes.polyglot.ts_hazards import (
+    TS_RAW_FS_SINKS,
+    TS_SCOPE_BOUNDARIES,
+    scan_typescript_cst_hazards,
+)
 from jezz.codes.polyglot_ir import (
     PolyglotCallable,
     PolyglotImport,
@@ -33,12 +39,6 @@ from jezz.codes.polyglot_ir import (
     PolyglotUnit,
     SupportedLanguage,
     parse_cst_root,
-)
-from jezz.codes.polyglot_manifests import extract_npm_package_root
-from jezz.codes.polyglot.ts_hazards import (
-    TS_RAW_FS_SINKS,
-    TS_SCOPE_BOUNDARIES,
-    scan_typescript_cst_hazards,
 )
 from jezz.guards import IdentifierStr, SourceCodeText, is_test_source_path, jezz_callable
 

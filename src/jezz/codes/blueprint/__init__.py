@@ -38,13 +38,13 @@ from jezz.codes.blueprint.schemas import (
 )
 from jezz.codes.compartment import classify_unit_placement, resolve_compartment_limits
 from jezz.codes.complexity import PermitProfile
+from jezz.codes.polyglot.manifests import GO_STDLIB_ROOTS, RUST_BUILTIN_CRATES, TS_BUILTIN_MODULES
 from jezz.codes.polyglot_ir import (
     InspectedUnit,
     PolyglotUnit,
     SupportedLanguage,
     detect_language_for_path,
 )
-from jezz.codes.polyglot_manifests import GO_STDLIB_ROOTS, RUST_BUILTIN_CRATES, TS_BUILTIN_MODULES
 from jezz.guards import IdentifierStr, LoopBudget, ShortText, jezz_callable
 
 _PY_SUBPROCESS_ROOTS: Final[frozenset[str]] = frozenset({"subprocess", "pty"})

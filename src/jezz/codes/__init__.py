@@ -154,7 +154,14 @@ from jezz.codes.permits import (
     RedTagError,
     issue_certificate,
 )
-from jezz.codes.polyglot_go import parse_go_unit
+from jezz.codes.polyglot.go import parse_go_unit
+from jezz.codes.polyglot.manifests import (
+    is_go_import_grounded,
+    load_cargo_toml_manifest,
+    load_go_mod_manifest,
+    load_package_json_manifest,
+)
+from jezz.codes.polyglot.rust import parse_rust_unit
 from jezz.codes.polyglot_ir import (
     SUPPORTED_SOURCE_EXTENSIONS,
     EcosystemManifest,
@@ -169,18 +176,11 @@ from jezz.codes.polyglot_ir import (
     detect_language_for_path,
     is_supported_source_path,
 )
-from jezz.codes.polyglot_manifests import (
-    is_go_import_grounded,
-    load_cargo_toml_manifest,
-    load_go_mod_manifest,
-    load_package_json_manifest,
-)
 from jezz.codes.polyglot_rules import (
     check_polyglot_cog_003,
     check_polyglot_cog_003_for_paths,
     check_polyglot_unit_code,
 )
-from jezz.codes.polyglot_rust import parse_rust_unit
 from jezz.codes.polyglot_ts import parse_typescript_unit
 from jezz.codes.ratchet import (
     DiffBaseMode,

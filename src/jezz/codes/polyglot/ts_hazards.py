@@ -9,7 +9,7 @@ from typing import Final
 import tree_sitter as ts
 
 from jezz.codes.ast_utils import RawDiscrepancy, SourceSpan
-from jezz.codes.polyglot_cst import (
+from jezz.codes.polyglot.cst import (
     has_shell_exec_vector,
     iter_cst_nodes,
     iter_local_cst_nodes,
@@ -18,8 +18,7 @@ from jezz.codes.polyglot_cst import (
     scan_ts_statement_node,
     unquote_cst_string,
 )
-from jezz.codes.polyglot_ir import GuardedTsNode
-from jezz.codes.polyglot_manifests import (
+from jezz.codes.polyglot.manifests import (
     TS_BANNED_EXEC_SINKS,
     TS_BANNED_NEW_CTORS,
     TS_RAW_FS_SINKS,
@@ -34,6 +33,7 @@ from jezz.codes.polyglot_manifests import (
     extract_ts_index_prop,
     resolve_ts_str_token,
 )
+from jezz.codes.polyglot_ir import GuardedTsNode
 from jezz.guards import IdentifierStr, LoopBudget, jezz_callable
 
 __all__ = ["TS_RAW_FS_SINKS", "TS_SCOPE_BOUNDARIES", "scan_typescript_cst_hazards"]

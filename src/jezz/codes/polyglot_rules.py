@@ -17,6 +17,11 @@ from jezz.codes.cohesion import (
 )
 from jezz.codes.complexity import ResolvedComplexityLimits
 from jezz.codes.dep_graph import find_tarjan_cycles, resolve_polyglot_import_target
+from jezz.codes.polyglot.manifests import (
+    RUST_BUILTIN_CRATES,
+    TS_BUILTIN_MODULES,
+    is_go_import_grounded,
+)
 from jezz.codes.polyglot_ir import (
     EcosystemManifest,
     GuardedPolyglotUnit,
@@ -26,11 +31,6 @@ from jezz.codes.polyglot_ir import (
     PolyglotTypeDecl,
     PolyglotUnit,
     SupportedLanguage,
-)
-from jezz.codes.polyglot_manifests import (
-    RUST_BUILTIN_CRATES,
-    TS_BUILTIN_MODULES,
-    is_go_import_grounded,
 )
 from jezz.guards import WIRE_FROZENSET_VALIDATOR, IdentifierStr, LoopBudget, jezz_callable
 

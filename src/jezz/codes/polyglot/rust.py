@@ -10,7 +10,7 @@ import tree_sitter as ts
 import tree_sitter_rust
 
 from jezz.codes.ast_utils import RawDiscrepancy, SourceSpan
-from jezz.codes.polyglot_cst import (
+from jezz.codes.polyglot.cst import (
     CstComplexitySpec,
     CstConditionalSpec,
     check_cst_cog_004_conditionals,

@@ -480,6 +480,20 @@
         "jezz.codes.polyglot.rust_hazards.scan_rust_cst_hazards",
         "jezz.codes.polyglot.ts_hazards.scan_typescript_cst_hazards"
       ]
+    },
+    {
+      "mandate_id": "MND-CODES-POLYGLOT-CORE-01",
+      "title": "Relocate polyglot cst, manifests, go, and rust modules into jezz.codes.polyglot",
+      "artifact_digest": "aa2d04c8c62bbf0f7f80d86024a0839dcdefb72b0aa37e58b15c8f657b3fed29",
+      "invariants": [
+        "INV-0175 (tests.test_codes_subcompartments.test_polyglot_core_and_parsers_relocation): Modules cst, manifests, go, and rust reside under src/jezz/codes/polyglot/ with legacy polyglot_{cst,manifests,go,rust}.py removed and package jezz remaining at 96 production modules."
+      ],
+      "contract_symbols": [
+        "jezz.codes.polyglot.cst.iter_cst_nodes",
+        "jezz.codes.polyglot.manifests.load_package_json_manifest",
+        "jezz.codes.polyglot.go.parse_go_unit",
+        "jezz.codes.polyglot.rust.parse_rust_unit"
+      ]
     }
   ],
   "architectural_notes": [],

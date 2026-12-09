@@ -13,7 +13,7 @@ import tree_sitter_go
 import tree_sitter_rust
 import tree_sitter_typescript
 
-from jezz.codes.polyglot_cst import iter_cst_nodes, node_text
+from jezz.codes.polyglot.cst import iter_cst_nodes, node_text
 from jezz.codes.polyglot_ir import (
     GuardedPolyglotUnit,
     PolyglotCallable,

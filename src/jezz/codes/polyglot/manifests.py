@@ -12,7 +12,7 @@ from typing import Annotated, Final
 import tree_sitter as ts
 from pydantic import Field, TypeAdapter, ValidationError
 
-from jezz.codes.polyglot_cst import (
+from jezz.codes.polyglot.cst import (
     extract_env_kv_prefix,
     iter_cst_nodes,
     node_text,

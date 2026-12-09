@@ -162,3 +162,12 @@ def test_polyglot_hazard_scanners_relocation() -> None:
         old_rel = f"src/jezz/codes/polyglot_{mod_stem}.py"
         assert ContainedPath.from_parts(REPO_ROOT, new_rel).resolved_path.is_file(), new_rel
         assert not ContainedPath.from_parts(REPO_ROOT, old_rel).resolved_path.exists(), old_rel
+
+
+def test_polyglot_core_and_parsers_relocation() -> None:
+    """INV-0175: cst, manifests, go, and rust relocate under codes/polyglot/."""
+    for mod_stem in ("cst", "manifests", "go", "rust"):
+        new_rel = f"src/jezz/codes/polyglot/{mod_stem}.py"
+        old_rel = f"src/jezz/codes/polyglot_{mod_stem}.py"
+        assert ContainedPath.from_parts(REPO_ROOT, new_rel).resolved_path.is_file(), new_rel
+        assert not ContainedPath.from_parts(REPO_ROOT, old_rel).resolved_path.exists(), old_rel

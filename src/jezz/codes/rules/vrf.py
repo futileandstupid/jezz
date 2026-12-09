@@ -25,7 +25,7 @@ from jezz.codes.complexity import (
     strip_leading_docstring,
 )
 from jezz.codes.permits import GateAttestation, GateKind
-from jezz.codes.polyglot_cst import (
+from jezz.codes.polyglot.cst import (
     CREDENTIAL_LITERAL_RE,
     HARDCODED_FS_PATH_RE,
     is_sensitive_identifier,
