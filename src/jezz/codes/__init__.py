@@ -161,7 +161,13 @@ from jezz.codes.polyglot.manifests import (
     load_go_mod_manifest,
     load_package_json_manifest,
 )
+from jezz.codes.polyglot.rules import (
+    check_polyglot_cog_003,
+    check_polyglot_cog_003_for_paths,
+    check_polyglot_unit_code,
+)
 from jezz.codes.polyglot.rust import parse_rust_unit
+from jezz.codes.polyglot.ts import parse_typescript_unit
 from jezz.codes.polyglot_ir import (
     SUPPORTED_SOURCE_EXTENSIONS,
     EcosystemManifest,
@@ -176,12 +182,6 @@ from jezz.codes.polyglot_ir import (
     detect_language_for_path,
     is_supported_source_path,
 )
-from jezz.codes.polyglot_rules import (
-    check_polyglot_cog_003,
-    check_polyglot_cog_003_for_paths,
-    check_polyglot_unit_code,
-)
-from jezz.codes.polyglot_ts import parse_typescript_unit
 from jezz.codes.ratchet import (
     DiffBaseMode,
     DifferentialInspectionReport,
@@ -192,7 +192,7 @@ from jezz.codes.ratchet import (
     resolve_git_changed_paths,
     validate_git_ref,
 )
-from jezz.codes.rules.cog import check_cog_003_for_paths
+from jezz.codes.rules import check_cog_003_for_paths
 from jezz.codes.smt import (
     SMT_SCHEMA_VERSION,
     BoundedSolverTimeoutMs,

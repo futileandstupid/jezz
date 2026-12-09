@@ -42,45 +42,31 @@ from jezz.codes.polyglot.manifests import (
     load_go_mod_manifest,
     load_package_json_manifest,
 )
+from jezz.codes.polyglot.rules import check_polyglot_cog_003, check_polyglot_unit_code
 from jezz.codes.polyglot_ir import (
     EcosystemManifest,
     InspectedUnit,
     PolyglotManifest,
     PolyglotUnit,
 )
-from jezz.codes.polyglot_rules import check_polyglot_cog_003, check_polyglot_unit_code
-from jezz.codes.rules.cog import (
+from jezz.codes.rules import (
     check_cog_001,
     check_cog_001_and_002,
     check_cog_002,
     check_cog_003,
     check_cog_004,
     check_cog_005,
-)
-from jezz.codes.rules.dbc import (
     check_dbc_001,
     check_dbc_002,
     check_dbc_003,
     check_dbc_004,
     check_dbc_005,
-)
-from jezz.codes.rules.flt import (
     check_flt_001,
     check_flt_002,
     check_flt_003,
     check_flt_004,
     check_flt_005,
     check_flt_006,
-)
-from jezz.codes.rules.vrf import (
-    check_vrf_001,
-    check_vrf_002,
-    check_vrf_003_batch,
-    check_vrf_004,
-    check_vrf_005,
-    check_vrf_006,
-)
-from jezz.codes.rules_sec_obs import (
     check_obs_001,
     check_obs_002,
     check_obs_003,
@@ -90,6 +76,12 @@ from jezz.codes.rules_sec_obs import (
     check_sec_004,
     check_sec_005,
     check_sec_006,
+    check_vrf_001,
+    check_vrf_002,
+    check_vrf_003_batch,
+    check_vrf_004,
+    check_vrf_005,
+    check_vrf_006,
 )
 from jezz.codes.taxonomy import (
     CodeSeverity,

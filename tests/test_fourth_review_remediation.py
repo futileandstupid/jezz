@@ -27,8 +27,7 @@ from jezz.codes.polyglot_ir import (
     build_unicode_alphabet_map,
     decode_z3_smtlib_str,
 )
-from jezz.codes.rules.flt import check_flt_003
-from jezz.codes.rules_sec_obs import check_sec_001
+from jezz.codes.rules import check_flt_003, check_sec_001
 from jezz.evals.evaluators import expand_dataset_for_trials
 from jezz.evals.runner import default_harness_deps, run_sdd_control_case
 from jezz.evals.schemas import BenchmarkArm, BenchmarkRunConfig

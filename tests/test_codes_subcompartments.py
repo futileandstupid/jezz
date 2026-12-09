@@ -9,7 +9,9 @@ import jezz.behaviors as behaviors_pkg
 import jezz.codes.blueprint as blueprint_pkg
 import jezz.evals as evals_pkg
 from jezz.codes import (
+    PermitProfile,
     analyze_workspace_compartments,
+    check_cog_006,
     discover_workspace_units,
     extract_blueprint,
     parse_source_unit,
@@ -171,3 +173,30 @@ def test_polyglot_core_and_parsers_relocation() -> None:
         old_rel = f"src/jezz/codes/polyglot_{mod_stem}.py"
         assert ContainedPath.from_parts(REPO_ROOT, new_rel).resolved_path.is_file(), new_rel
         assert not ContainedPath.from_parts(REPO_ROOT, old_rel).resolved_path.exists(), old_rel
+
+
+def test_rules_subcompartment_portal_and_final_polyglot_leaves() -> None:
+    """INV-0176: rules/ exposes 6 modules behind a single portal and polyglot/{ts,rules} move."""
+    assert ContainedPath.from_parts(
+        REPO_ROOT, "src/jezz/codes/rules/__init__.py"
+    ).resolved_path.is_file()
+    assert ContainedPath.from_parts(
+        REPO_ROOT, "src/jezz/codes/rules/sec_obs.py"
+    ).resolved_path.is_file()
+    assert not ContainedPath.from_parts(
+        REPO_ROOT, "src/jezz/codes/rules_sec_obs.py"
+    ).resolved_path.exists()
+    for mod_stem in ("ts", "rules"):
+        new_rel = f"src/jezz/codes/polyglot/{mod_stem}.py"
+        old_rel = f"src/jezz/codes/polyglot_{mod_stem}.py"
+        assert ContainedPath.from_parts(REPO_ROOT, new_rel).resolved_path.is_file(), new_rel
+        assert not ContainedPath.from_parts(REPO_ROOT, old_rel).resolved_path.exists(), old_rel
+
+    units = discover_workspace_units(REPO_ROOT)
+    assert check_cog_006(units, profile=PermitProfile.STANDARD) == []
+    summary = analyze_workspace_compartments(units)
+    by_key = {m.compartment_key: m for m in summary.compartments}
+    rules_comp = by_key[".:jezz/codes/rules"]
+    assert rules_comp.subtree_module_count == 6
+    assert rules_comp.external_portal_count == 1
+

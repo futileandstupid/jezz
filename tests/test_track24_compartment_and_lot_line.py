@@ -42,7 +42,7 @@ from jezz.codes import (
     parse_source_unit,
     parse_typescript_unit,
 )
-from jezz.codes.rules.cog import check_cog_003
+from jezz.codes.rules import check_cog_003
 from jezz.guards import ContainedPath
 from jezz.mcp_server import build_jezz_mcp_server
 from jezz.methodology import (
@@ -128,7 +128,7 @@ def test_self_hosted_jezz_passes_cog_006_in_standard_and_strict_profiles() -> No
 
     strict_hits = check_cog_006(units, profile=PermitProfile.STRICT_INTERNAL)
     assert not any("Cyclic" in d.message or "portal ratio" in d.message for d in strict_hits)
-    assert len(strict_hits) == 2
+    assert len(strict_hits) == 1
 
     summary = analyze_workspace_compartments(units)
     comp_keys = {c.compartment_key for c in summary.compartments}
@@ -136,10 +136,12 @@ def test_self_hosted_jezz_passes_cog_006_in_standard_and_strict_profiles() -> No
         ".:jezz/agents",
         ".:jezz/behaviors",
         ".:jezz/codes",
+        ".:jezz/codes/polyglot",
+        ".:jezz/codes/rules",
         ".:jezz/evals",
         ".:jezz/methodology",
     } <= comp_keys
-    assert all(c.direct_module_count <= 35 for c in summary.compartments)
+    assert all(c.direct_module_count <= 25 for c in summary.compartments)
     assert all(p.module_count <= 100 for p in summary.packages)
 
 

@@ -28,6 +28,7 @@ from jezz.codes.ast_utils import (
 from jezz.codes.polyglot.cst import extract_cst_comments, iter_cst_nodes, node_span, node_text
 from jezz.codes.polyglot.go import parse_go_unit
 from jezz.codes.polyglot.rust import parse_rust_unit
+from jezz.codes.polyglot.ts import parse_typescript_unit
 from jezz.codes.polyglot_ir import (
     GuardedPolyglotUnit,
     InspectedUnit,
@@ -37,7 +38,6 @@ from jezz.codes.polyglot_ir import (
     is_supported_source_path,
     parse_cst_root,
 )
-from jezz.codes.polyglot_ts import parse_typescript_unit
 from jezz.codes.taxonomy import (
     AstCallOrAttrMatcher,
     CallableContractMatcher,

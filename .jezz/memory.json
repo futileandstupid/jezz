@@ -494,6 +494,20 @@
         "jezz.codes.polyglot.go.parse_go_unit",
         "jezz.codes.polyglot.rust.parse_rust_unit"
       ]
+    },
+    {
+      "mandate_id": "MND-CODES-RULES-PORTAL-01",
+      "title": "Complete jezz.codes.rules portal and relocate polyglot ts and rules modules",
+      "artifact_digest": "81028cb2fdd22034b51b5a437e9b3c9defb51cf37b778e5c8f47d719aa41cc95",
+      "invariants": [
+        "INV-0176 (tests.test_codes_subcompartments.test_rules_subcompartment_portal_and_final_polyglot_leaves): Sub-compartment src/jezz/codes/rules/ contains exactly 6 modules (__init__, cog, dbc, flt, sec_obs, vrf) with single-portal external access and polyglot/{ts,rules}.py relocated cleanly."
+      ],
+      "contract_symbols": [
+        "jezz.codes.rules.check_sec_001",
+        "jezz.codes.rules.check_cog_003_for_paths",
+        "jezz.codes.polyglot.ts.parse_typescript_unit",
+        "jezz.codes.polyglot.rules.check_polyglot_unit_code"
+      ]
     }
   ],
   "architectural_notes": [],
