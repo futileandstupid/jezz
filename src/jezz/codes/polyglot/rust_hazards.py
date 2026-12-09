@@ -11,7 +11,7 @@ import tree_sitter as ts
 from pydantic import Field
 
 from jezz.codes.ast_utils import RawDiscrepancy, SourceSpan
-from jezz.codes.polyglot_cst import (
+from jezz.codes.polyglot.cst import (
     RS_USE_ALIAS_RULES,
     extract_env_kv_prefix,
     has_shell_exec_vector,

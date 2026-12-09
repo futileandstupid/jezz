@@ -10,7 +10,7 @@ import tree_sitter as ts
 import tree_sitter_rust
 
 from jezz.codes.ast_utils import RawDiscrepancy, SourceSpan
-from jezz.codes.polyglot_cst import (
+from jezz.codes.polyglot.cst import (
     CstComplexitySpec,
     CstConditionalSpec,
     check_cst_cog_004_conditionals,
@@ -23,6 +23,11 @@ from jezz.codes.polyglot_cst import (
     scan_cst_string_hazards,
     scan_deferred_comments,
 )
+from jezz.codes.polyglot.rust_hazards import (
+    RS_RAW_PATH_SINKS,
+    RS_SCOPE_BOUNDARIES,
+    scan_rust_cst_hazards,
+)
 from jezz.codes.polyglot_ir import (
     PolyglotCallable,
     PolyglotImport,
@@ -31,11 +36,6 @@ from jezz.codes.polyglot_ir import (
     PolyglotUnit,
     SupportedLanguage,
     parse_cst_root,
-)
-from jezz.codes.polyglot_rust_hazards import (
-    RS_RAW_PATH_SINKS,
-    RS_SCOPE_BOUNDARIES,
-    scan_rust_cst_hazards,
 )
 from jezz.guards import (
     IdentifierStr,

@@ -439,6 +439,133 @@
       "contract_symbols": [
         "jezz.__version__"
       ]
+    },
+    {
+      "mandate_id": "MND-CODES-COMPANIONS-01",
+      "title": "Consolidate companion module pairs and align Python cross-room bus breaker guards",
+      "artifact_digest": "d8face461ac38831ed64d22bff05b997a1c319f176e9a3eb2252b5718f8633ce",
+      "invariants": [
+        "INV-0171 (tests.test_codes_subcompartments.test_companion_consolidation_and_export_parity): Package jezz contains at most 98 production Python modules with zero cyclic imports, and jezz.behaviors, jezz.evals, and jezz.codes.blueprint preserve all public exports and explain_transition Z3 deductive proof.",
+        "INV-0172 (tests.test_codes_subcompartments.test_python_bus_breaker_guard_alignment): extract_blueprint marks every cross-room bus in jezz as has_breaker_guard True while flagging buses coupled to unclosed BaseModel schemas, mutable pure dataclasses, or undecorated public functions as has_breaker_guard False."
+      ],
+      "contract_symbols": [
+        "jezz.codes.blueprint.extract_blueprint",
+        "jezz.behaviors.taxonomy.explain_transition",
+        "jezz.evals.polyglot_tasks.build_non_python_benchmark_cases"
+      ]
+    },
+    {
+      "mandate_id": "MND-CODES-RULES-A-01",
+      "title": "Relocate cog, dbc, flt, and vrf Python rule modules into jezz.codes.rules",
+      "artifact_digest": "0e3d60a99c4787e4634185d1cc5178460b86b099e7d42db87f3b573c89ce90c3",
+      "invariants": [
+        "INV-0173 (tests.test_codes_subcompartments.test_rules_subcompartment_core_relocation): Modules cog, dbc, flt, and vrf reside under src/jezz/codes/rules/ with legacy rules_{cog,dbc,flt,vrf}.py removed and package jezz remaining at 96 production modules."
+      ],
+      "contract_symbols": [
+        "jezz.codes.rules.cog.check_cog_001",
+        "jezz.codes.rules.dbc.check_dbc_001",
+        "jezz.codes.rules.flt.check_flt_001",
+        "jezz.codes.rules.vrf.check_vrf_001"
+      ]
+    },
+    {
+      "mandate_id": "MND-CODES-POLYGLOT-HAZARDS-01",
+      "title": "Relocate polyglot hazard scanners into jezz.codes.polyglot",
+      "artifact_digest": "6ccbc1eb68983acec8f59ad25c74f67d54697deca6f5d49389de39882a38e745",
+      "invariants": [
+        "INV-0174 (tests.test_codes_subcompartments.test_polyglot_hazard_scanners_relocation): Modules go_hazards, rust_hazards, and ts_hazards reside under src/jezz/codes/polyglot/ with legacy polyglot_*_hazards.py removed and package jezz remaining at 96 production modules."
+      ],
+      "contract_symbols": [
+        "jezz.codes.polyglot.go_hazards.scan_go_cst_hazards",
+        "jezz.codes.polyglot.rust_hazards.scan_rust_cst_hazards",
+        "jezz.codes.polyglot.ts_hazards.scan_typescript_cst_hazards"
+      ]
+    },
+    {
+      "mandate_id": "MND-CODES-POLYGLOT-CORE-01",
+      "title": "Relocate polyglot cst, manifests, go, and rust modules into jezz.codes.polyglot",
+      "artifact_digest": "aa2d04c8c62bbf0f7f80d86024a0839dcdefb72b0aa37e58b15c8f657b3fed29",
+      "invariants": [
+        "INV-0175 (tests.test_codes_subcompartments.test_polyglot_core_and_parsers_relocation): Modules cst, manifests, go, and rust reside under src/jezz/codes/polyglot/ with legacy polyglot_{cst,manifests,go,rust}.py removed and package jezz remaining at 96 production modules."
+      ],
+      "contract_symbols": [
+        "jezz.codes.polyglot.cst.iter_cst_nodes",
+        "jezz.codes.polyglot.manifests.load_package_json_manifest",
+        "jezz.codes.polyglot.go.parse_go_unit",
+        "jezz.codes.polyglot.rust.parse_rust_unit"
+      ]
+    },
+    {
+      "mandate_id": "MND-CODES-RULES-PORTAL-01",
+      "title": "Complete jezz.codes.rules portal and relocate polyglot ts and rules modules",
+      "artifact_digest": "81028cb2fdd22034b51b5a437e9b3c9defb51cf37b778e5c8f47d719aa41cc95",
+      "invariants": [
+        "INV-0176 (tests.test_codes_subcompartments.test_rules_subcompartment_portal_and_final_polyglot_leaves): Sub-compartment src/jezz/codes/rules/ contains exactly 6 modules (__init__, cog, dbc, flt, sec_obs, vrf) with single-portal external access and polyglot/{ts,rules}.py relocated cleanly."
+      ],
+      "contract_symbols": [
+        "jezz.codes.rules.check_sec_001",
+        "jezz.codes.rules.check_cog_003_for_paths",
+        "jezz.codes.polyglot.ts.parse_typescript_unit",
+        "jezz.codes.polyglot.rules.check_polyglot_unit_code"
+      ]
+    },
+    {
+      "mandate_id": "MND-CODES-POLYGLOT-PORTAL-01",
+      "title": "Create jezz.codes.polyglot single-portal boundary and refresh self-hosted blueprint",
+      "artifact_digest": "cdbe6c75500d2cca2645379e39b4fb836040555f7760e487df4e33b3e8e974b8",
+      "invariants": [
+        "INV-0177 (tests.test_codes_subcompartments.test_final_codes_subcompartment_topology_and_blueprint_lvs): Package jezz has 98 production modules, jezz/codes has 20 direct modules, jezz/codes/polyglot has 10 modules with portal_ratio == 0.10, jezz/codes/rules has 6 modules with single-portal access, and blueprint LVS passes with 100% guarded buses."
+      ],
+      "contract_symbols": [
+        "jezz.codes.polyglot.parse_typescript_unit",
+        "jezz.codes.polyglot.parse_rust_unit",
+        "jezz.codes.polyglot.parse_go_unit",
+        "jezz.codes.polyglot.check_polyglot_unit_code"
+      ]
+    },
+    {
+      "mandate_id": "MND-BLUEPRINT-LOBBY-LVS-01",
+      "title": "Exclude package_lobby aggregation from coarse Blueprint LVS room-cycle short-circuits",
+      "artifact_digest": "e4ec9b9fc70b6aec768e9b5f8be492225dfe6fe108f4c585f320322b6e3d5ff6",
+      "invariants": [
+        "INV-0178 (tests.test_codes_subcompartments.test_final_codes_subcompartment_topology_and_blueprint_lvs): Self-hosted jezz blueprint.json passes verify_blueprint_lvs with is_lvs_clean == True while cycles between compartment_wall or workspace_firewall rooms remain flagged as short_circuit defects."
+      ],
+      "contract_symbols": [
+        "jezz.codes.blueprint_lvs.verify_blueprint_lvs"
+      ]
+    },
+    {
+      "mandate_id": "MND-CODES-RUFF-HYGIENE-01",
+      "title": "Enforce canonical import ordering and 100-column formatting across relocated polyglot modules",
+      "artifact_digest": "309474e77b027200bb1f1856175bc1e93e7e3b4d8d63f212abcbbcbaf77d2459",
+      "invariants": [
+        "INV-0179 (tests.test_codes_subcompartments.test_rust_parser_import_block_canonical_order): Module src/jezz/codes/polyglot/rust.py orders jezz.codes.polyglot.rust_hazards ahead of jezz.codes.polyglot_ir and satisfies Ruff formatting."
+      ],
+      "contract_symbols": [
+        "jezz.codes.polyglot.rust.parse_rust_unit"
+      ]
+    },
+    {
+      "mandate_id": "MND-CLI-BLUEPRINT-TARGET-PRECEDENCE-01",
+      "title": "Resolve relative --verify-target and --redlines paths against repo_root before cwd",
+      "artifact_digest": "df79dbc85216d96d2e87f4ffa0dda75e04e24e0ec7b612f7ae1d42ac816b4a6e",
+      "invariants": [
+        "INV-0180 (tests.test_codes_subcompartments.test_cli_blueprint_verify_target_prefers_repo_root_over_cwd): Relative --verify-target paths in jezz blueprint resolve inside target repo_root even when Path.cwd() also contains a blueprint.json file."
+      ],
+      "contract_symbols": [
+        "jezz.cli_blueprint.handle_blueprint_command"
+      ]
+    },
+    {
+      "mandate_id": "MND-CODES-TEST-FMT-01",
+      "title": "Remove extra trailing blank line in tests/test_codes_subcompartments.py",
+      "artifact_digest": "d09e06f6cca299f12a45049b90bc6ca1b7699d3858dd0f5414060531b7ecebcd",
+      "invariants": [
+        "INV-0181 (tests.test_codes_subcompartments.test_cli_blueprint_verify_target_prefers_repo_root_over_cwd): Test module tests/test_codes_subcompartments.py ends with a single newline."
+      ],
+      "contract_symbols": [
+        "tests.test_codes_subcompartments.test_cli_blueprint_verify_target_prefers_repo_root_over_cwd"
+      ]
     }
   ],
   "architectural_notes": [],

@@ -10,10 +10,11 @@ from typing import Annotated, Final, Self
 import icontract
 from pydantic import BaseModel, BeforeValidator, Field, model_validator
 
-from jezz.behaviors.taxonomy import BEHAVIOR_BASIS, BehaviorKind
-from jezz.behaviors.transitions import (
+from jezz.behaviors.taxonomy import (
+    BEHAVIOR_BASIS,
     MUTATE_KINDS,
     TERMINAL_KINDS,
+    BehaviorKind,
     explain_transition,
 )
 from jezz.guards import (

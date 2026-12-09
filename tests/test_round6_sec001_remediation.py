@@ -15,7 +15,7 @@ from jezz.codes import (
     parse_typescript_unit,
 )
 from jezz.codes.dep_graph import has_shell_exec_vector
-from jezz.codes.rules_sec_obs import check_sec_001
+from jezz.codes.rules import check_sec_001
 
 
 def _py_sec001_count(source: str, file_path: str = "src/pkg/service.py") -> int:

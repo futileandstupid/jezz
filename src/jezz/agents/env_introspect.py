@@ -16,10 +16,8 @@ from typing import Annotated, Final, TypeAliasType
 
 from pydantic import BaseModel, Field, TypeAdapter
 
-from jezz.codes.polyglot_go import parse_go_unit
+from jezz.codes.polyglot import parse_go_unit, parse_rust_unit, parse_typescript_unit
 from jezz.codes.polyglot_ir import PolyglotUnit, SupportedLanguage
-from jezz.codes.polyglot_rust import parse_rust_unit
-from jezz.codes.polyglot_ts import parse_typescript_unit
 from jezz.guards import (
     STRICT_FROZEN_CONFIG,
     WIRE_TUPLE_VALIDATOR,

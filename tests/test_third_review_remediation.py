@@ -20,7 +20,7 @@ from jezz.codes import (
     parse_typescript_unit,
     prove_workspace_contracts,
 )
-from jezz.codes.rules_sec_obs import check_sec_001
+from jezz.codes.rules import check_sec_001
 from jezz.evals.schemas import BenchmarkRunConfig
 from jezz.evals.tasks import build_track4_benchmark_cases
 from jezz.evals.verifier import UvWorkspaceVerifier, provision_scratch_workspace

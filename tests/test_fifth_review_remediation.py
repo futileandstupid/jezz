@@ -22,7 +22,7 @@ from jezz.codes import (
     prove_obligations,
     prove_workspace_contracts,
 )
-from jezz.codes.rules_sec_obs import check_sec_001
+from jezz.codes.rules import check_sec_001
 from jezz.codes.smt import extract_python_unit_obligations
 from jezz.guards import ContainedPath, read_bounded_text
 from jezz.hooks import (

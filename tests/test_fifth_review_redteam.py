@@ -26,8 +26,7 @@ from jezz.codes import (
     prove_workspace_contracts,
 )
 from jezz.codes.dep_graph import has_shell_exec_vector
-from jezz.codes.rules_dbc import check_dbc_001
-from jezz.codes.rules_sec_obs import check_sec_001
+from jezz.codes.rules import check_dbc_001, check_sec_001
 from jezz.guards import ContainedPath, read_bounded_text
 from jezz.hooks import (
     PreToolDecisionKind,

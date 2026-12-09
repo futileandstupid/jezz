@@ -11,8 +11,17 @@ import tree_sitter_go
 import tree_sitter_rust
 import tree_sitter_typescript
 
-from jezz.codes.polyglot_cst import iter_cst_nodes, iter_local_cst_nodes, node_text
-from jezz.codes.polyglot_go_hazards import GO_RAW_FS_CALLS, GO_SCOPE_BOUNDARIES
+from jezz.codes.polyglot import (
+    GO_RAW_FS_CALLS,
+    GO_SCOPE_BOUNDARIES,
+    RS_RAW_PATH_SINKS,
+    RS_SCOPE_BOUNDARIES,
+    TS_RAW_FS_SINKS,
+    TS_SCOPE_BOUNDARIES,
+    iter_cst_nodes,
+    iter_local_cst_nodes,
+    node_text,
+)
 from jezz.codes.polyglot_ir import (
     GuardedPolyglotUnit,
     PolyglotCallable,
@@ -21,8 +30,6 @@ from jezz.codes.polyglot_ir import (
     SupportedLanguage,
     parse_cst_root,
 )
-from jezz.codes.polyglot_rust_hazards import RS_RAW_PATH_SINKS, RS_SCOPE_BOUNDARIES
-from jezz.codes.polyglot_ts_hazards import TS_RAW_FS_SINKS, TS_SCOPE_BOUNDARIES
 from jezz.guards import InstanceGuard, LoopBudget, jezz_callable
 
 _TS_LANG: Final[ts.Language] = ts.Language(tree_sitter_typescript.language_typescript())

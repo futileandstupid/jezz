@@ -34,8 +34,8 @@ from jezz.codes.complexity import (
     subst_python_seq_elt,
 )
 from jezz.codes.permits import Sec001AllowlistPolicy
-from jezz.codes.polyglot_cst import extract_env_kv_prefix, has_shell_exec_vector
-from jezz.codes.rules_dbc import (
+from jezz.codes.polyglot import extract_env_kv_prefix, has_shell_exec_vector
+from jezz.codes.rules.dbc import (
     bind_helper_call_params,
     check_banned_exec_subclasses,
     check_sec_003,
@@ -47,7 +47,7 @@ from jezz.codes.rules_dbc import (
     find_local_callable,
     is_dynamic_sql_query,
 )
-from jezz.codes.rules_vrf import (
+from jezz.codes.rules.vrf import (
     check_obs_001,
     check_obs_002,
     check_obs_003,

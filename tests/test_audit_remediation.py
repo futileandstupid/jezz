@@ -29,7 +29,7 @@ from jezz.codes import (
     prove_workspace_contracts,
 )
 from jezz.codes.call_flow_extract import extract_polyglot_unit_flows
-from jezz.codes.rules_sec_obs import check_sec_001
+from jezz.codes.rules import check_sec_001
 from jezz.evals.runner import (
     BenchmarkHarnessDeps,
     format_ab_benchmark_markdown,

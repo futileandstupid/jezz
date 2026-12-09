@@ -22,9 +22,7 @@ from jezz.agents.workspace import (
 from jezz.cli import main
 from jezz.codes.codebook import CODE_BOOK, validate_codebook_invariants
 from jezz.codes.discovery import build_workspace_inspector, discover_workspace_units
-from jezz.codes.polyglot_go import parse_go_unit
-from jezz.codes.polyglot_rust import parse_rust_unit
-from jezz.codes.polyglot_ts import parse_typescript_unit
+from jezz.codes.polyglot import parse_go_unit, parse_rust_unit, parse_typescript_unit
 from jezz.guards import ContainedPath, LoopBudget, read_bounded_text
 
 _MAX_PRODUCTION_MODULE_LINES = 1_000

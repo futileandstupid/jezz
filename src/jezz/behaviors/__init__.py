@@ -8,13 +8,6 @@ from jezz.behaviors.archetypes import (
     build_greenfield_contract_first_graph,
     build_readonly_audit_graph,
 )
-from jezz.behaviors.fibonacci import (
-    FIBONACCI_BASIS_CARDINALITY,
-    fibonacci_index,
-    fibonacci_number,
-    is_fibonacci,
-    is_perfect_square,
-)
 from jezz.behaviors.graph import (
     BehaviorEdge,
     BehaviorGraph,
@@ -37,25 +30,28 @@ from jezz.behaviors.runtime import (
     verify_execution_trace,
 )
 from jezz.behaviors.taxonomy import (
-    BEHAVIOR_BASIS,
-    BehaviorKind,
-    BehaviorSpec,
-    BehaviorStratum,
-    StateDomain,
-    WorkspaceEffect,
-    get_behavior_spec,
-    validate_basis_invariants,
-)
-from jezz.behaviors.transitions import (
     ALLOWED_TRANSITIONS,
+    BEHAVIOR_BASIS,
     EPISTEMIC_KINDS,
+    FIBONACCI_BASIS_CARDINALITY,
     MUTATE_KINDS,
     MUTATION_STRATUM_KINDS,
     TERMINAL_KINDS,
     VERIFY_KINDS,
+    BehaviorKind,
+    BehaviorSpec,
+    BehaviorStratum,
+    StateDomain,
     TransitionVerdict,
+    WorkspaceEffect,
     explain_transition,
+    fibonacci_index,
+    fibonacci_number,
+    get_behavior_spec,
+    is_fibonacci,
+    is_perfect_square,
     is_transition_allowed,
+    validate_basis_invariants,
 )
 
 __all__ = [

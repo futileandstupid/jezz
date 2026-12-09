@@ -8,7 +8,7 @@ import tree_sitter as ts
 import tree_sitter_go
 
 from jezz.codes.ast_utils import RawDiscrepancy
-from jezz.codes.polyglot_cst import (
+from jezz.codes.polyglot.cst import (
     CstComplexitySpec,
     CstConditionalSpec,
     check_cst_cog_004_conditionals,
@@ -23,11 +23,12 @@ from jezz.codes.polyglot_cst import (
     scan_suppression_comments,
     unquote_cst_string,
 )
-from jezz.codes.polyglot_go_hazards import (
+from jezz.codes.polyglot.go_hazards import (
     GO_RAW_FS_CALLS,
     GO_SCOPE_BOUNDARIES,
     scan_go_cst_hazards,
 )
+from jezz.codes.polyglot.manifests import GO_STDLIB_ROOTS
 from jezz.codes.polyglot_ir import (
     PolyglotCallable,
     PolyglotImport,
@@ -37,7 +38,6 @@ from jezz.codes.polyglot_ir import (
     SupportedLanguage,
     parse_cst_root,
 )
-from jezz.codes.polyglot_manifests import GO_STDLIB_ROOTS
 from jezz.guards import IdentifierStr, SourceCodeText, jezz_callable
 
 _GO_LANGUAGE: Final[ts.Language] = ts.Language(tree_sitter_go.language())

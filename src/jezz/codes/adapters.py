@@ -25,8 +25,15 @@ from jezz.codes.ast_utils import (
     parse_source_unit,
     resolve_aliased_dotted_name,
 )
-from jezz.codes.polyglot_cst import extract_cst_comments, iter_cst_nodes, node_span, node_text
-from jezz.codes.polyglot_go import parse_go_unit
+from jezz.codes.polyglot import (
+    extract_cst_comments,
+    iter_cst_nodes,
+    node_span,
+    node_text,
+    parse_go_unit,
+    parse_rust_unit,
+    parse_typescript_unit,
+)
 from jezz.codes.polyglot_ir import (
     GuardedPolyglotUnit,
     InspectedUnit,
@@ -36,8 +43,6 @@ from jezz.codes.polyglot_ir import (
     is_supported_source_path,
     parse_cst_root,
 )
-from jezz.codes.polyglot_rust import parse_rust_unit
-from jezz.codes.polyglot_ts import parse_typescript_unit
 from jezz.codes.taxonomy import (
     AstCallOrAttrMatcher,
     CallableContractMatcher,
@@ -54,13 +59,7 @@ from jezz.codes.taxonomy import (
     load_verified_plugin_module,
     verify_pinned_plugin_gate,
 )
-from jezz.guards import (
-    IdentifierStr,
-    InstanceGuard,
-    LoopBudget,
-    SourceCodeText,
-    jezz_callable,
-)
+from jezz.guards import IdentifierStr, InstanceGuard, LoopBudget, SourceCodeText, jezz_callable
 
 type _PolyglotParserFn = Callable[[IdentifierStr, SourceCodeText], PolyglotUnit]
 

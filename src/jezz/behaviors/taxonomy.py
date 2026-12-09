@@ -1,15 +1,97 @@
-"""Pillar 1: Complete Fibonacci-cardinal (F_8 = 21) basis of atomic coding-agent behaviors."""
+"""Pillar 1: Complete Fibonacci-cardinal (F_8 = 21) basis and transition matrix of behaviors."""
 
+import math
 from collections.abc import Mapping
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Final, Self
+from typing import Annotated, Final, Self
 
 import icontract
 from pydantic import BaseModel, Field, model_validator
 
-from jezz.behaviors.fibonacci import FIBONACCI_BASIS_CARDINALITY, is_fibonacci
-from jezz.guards import STRICT_FROZEN_CONFIG, jezz_callable
+from jezz.guards import STRICT_FROZEN_CONFIG, LoopBudget, ShortText, jezz_callable
+
+FIBONACCI_BASIS_CARDINALITY: Final[int] = 21
+_MAX_FIB_SEARCH_STEPS: Final[int] = 10_000
+
+type AlgebraicInt = Annotated[int, Field(ge=-(10**30), le=10**30)]
+type NonNegativeAlgebraicInt = Annotated[int, Field(ge=0, le=10**30)]
+type PositiveAlgebraicInt = Annotated[int, Field(ge=1, le=10**30)]
+
+
+@icontract.require(lambda n: not isinstance(n, bool), "Boolean values are not valid integers.")
+@jezz_callable
+def is_perfect_square(n: AlgebraicInt) -> bool:
+    """Return True iff integer ``n`` is a non-negative perfect square."""
+    if n < 0:
+        return False
+    root = math.isqrt(n)
+    return root * root == n
+
+
+def _in_iterative_fibonacci_sequence(n: int) -> bool:
+    """Reference recurrence check used to cross-verify Gessel's algebraic criterion."""
+    if n <= 0:
+        return False
+    budget = LoopBudget(max_steps=_MAX_FIB_SEARCH_STEPS)
+    a, b = 1, 1
+    while a < n:
+        budget.tick()
+        a, b = b, a + b
+    return a == n
+
+
+@icontract.require(lambda n: not isinstance(n, bool), "Boolean values are not valid cardinalities.")
+@icontract.ensure(
+    lambda n, result: result == _in_iterative_fibonacci_sequence(n),
+    "Gessel's criterion must agree with the canonical Fibonacci recurrence.",
+)
+@jezz_callable
+def is_fibonacci(n: AlgebraicInt) -> bool:
+    """Return True iff positive integer ``n`` is a Fibonacci number (n >= 1).
+
+    Uses Gessel's theorem: positive integer ``n`` is a Fibonacci number iff
+    ``5*n^2 + 4`` or ``5*n^2 - 4`` is a perfect square.
+    """
+    if n <= 0:
+        return False
+    five_n_sq = 5 * n * n
+    return is_perfect_square(five_n_sq + 4) or is_perfect_square(five_n_sq - 4)
+
+
+@icontract.require(lambda index: not isinstance(index, bool) and index >= 0)
+@icontract.ensure(lambda index, result: (index == 0 and result == 0) or is_fibonacci(result))
+@jezz_callable
+def fibonacci_number(index: AlgebraicInt) -> NonNegativeAlgebraicInt:
+    """Compute the ``index``-th Fibonacci number (F_0 = 0, F_1 = 1, F_8 = 21)."""
+    if index == 0:
+        return 0
+    a, b = 0, 1
+    for _ in range(index - 1):
+        a, b = b, a + b
+    return b
+
+
+@icontract.require(lambda value: not isinstance(value, bool) and value >= 1)
+@icontract.ensure(
+    lambda value, result: (
+        (result is None and not is_fibonacci(value))
+        or (result is not None and fibonacci_number(result) == value)
+    )
+)
+@jezz_callable
+def fibonacci_index(value: PositiveAlgebraicInt) -> PositiveAlgebraicInt | None:
+    """Return the canonical Fibonacci index ``k >= 2`` (or ``1`` for ``value == 1``), else None."""
+    if value == 1:
+        return 1
+    budget = LoopBudget(max_steps=_MAX_FIB_SEARCH_STEPS)
+    idx = 2
+    a, b = 1, 1
+    while b < value:
+        budget.tick()
+        a, b = b, a + b
+        idx += 1
+    return idx if b == value else None
 
 
 class StateDomain(StrEnum):
@@ -430,3 +512,290 @@ BEHAVIOR_BASIS: Final[Mapping[BehaviorKind, BehaviorSpec]] = _build_canonical_ba
 def get_behavior_spec(kind: BehaviorKind) -> BehaviorSpec:
     """Return the canonical ``BehaviorSpec`` for ``kind``."""
     return BEHAVIOR_BASIS[kind]
+
+
+EPISTEMIC_KINDS: Final[frozenset[BehaviorKind]] = frozenset(
+    {
+        BehaviorKind.INSPECT_CODE,
+        BehaviorKind.INSPECT_ENV,
+        BehaviorKind.CONSULT,
+        BehaviorKind.CURATE_MEMORY,
+    }
+)
+
+MUTATE_KINDS: Final[frozenset[BehaviorKind]] = frozenset(
+    {
+        BehaviorKind.PROVISION,
+        BehaviorKind.SPECIFY,
+        BehaviorKind.INSTRUMENT,
+        BehaviorKind.SYNTHESIZE,
+        BehaviorKind.REFACTOR,
+    }
+)
+
+MUTATION_STRATUM_KINDS: Final[frozenset[BehaviorKind]] = MUTATE_KINDS | {BehaviorKind.CHECKPOINT}
+
+VERIFY_KINDS: Final[frozenset[BehaviorKind]] = frozenset(
+    {
+        BehaviorKind.VERIFY_STATIC,
+        BehaviorKind.VERIFY_DYNAMIC,
+    }
+)
+
+TERMINAL_KINDS: Final[frozenset[BehaviorKind]] = frozenset(
+    {
+        BehaviorKind.CERTIFY,
+        BehaviorKind.ELICIT,
+    }
+)
+
+_EPISTEMIC_OUTGOING: Final[frozenset[BehaviorKind]] = (
+    frozenset(
+        {
+            BehaviorKind.FRAME,
+            BehaviorKind.ELICIT,
+            BehaviorKind.BIND_CODES,
+            BehaviorKind.HYPOTHESIZE,
+            BehaviorKind.DECOMPOSE,
+            BehaviorKind.RECONCILE,
+            BehaviorKind.REVERT,
+            BehaviorKind.CERTIFY,
+        }
+    )
+    | EPISTEMIC_KINDS
+    | MUTATION_STRATUM_KINDS
+    | VERIFY_KINDS
+)
+
+_MUTATE_OUTGOING: Final[frozenset[BehaviorKind]] = (
+    MUTATION_STRATUM_KINDS
+    | EPISTEMIC_KINDS
+    | frozenset({BehaviorKind.DECOMPOSE, BehaviorKind.DELEGATE, BehaviorKind.REVERT})
+    | VERIFY_KINDS
+)
+
+_VERIFY_OUTGOING: Final[frozenset[BehaviorKind]] = (
+    VERIFY_KINDS
+    | EPISTEMIC_KINDS
+    | MUTATION_STRATUM_KINDS
+    | frozenset(
+        {
+            BehaviorKind.CERTIFY,
+            BehaviorKind.REVERT,
+            BehaviorKind.ELICIT,
+            BehaviorKind.HYPOTHESIZE,
+            BehaviorKind.DECOMPOSE,
+            BehaviorKind.DELEGATE,
+        }
+    )
+)
+
+_RAW_TRANSITIONS: Final[Mapping[BehaviorKind, frozenset[BehaviorKind]]] = MappingProxyType(
+    {
+        # Stratum I: Governance
+        BehaviorKind.FRAME: (
+            frozenset({BehaviorKind.ELICIT, BehaviorKind.BIND_CODES}) | EPISTEMIC_KINDS
+        ),
+        BehaviorKind.ELICIT: frozenset({BehaviorKind.FRAME}),
+        BehaviorKind.BIND_CODES: (
+            frozenset(
+                {
+                    BehaviorKind.ELICIT,
+                    BehaviorKind.HYPOTHESIZE,
+                    BehaviorKind.DECOMPOSE,
+                    BehaviorKind.CHECKPOINT,
+                    BehaviorKind.CERTIFY,
+                }
+            )
+            | EPISTEMIC_KINDS
+            | VERIFY_KINDS
+        ),
+        # Stratum II: Epistemic
+        BehaviorKind.INSPECT_CODE: _EPISTEMIC_OUTGOING,
+        BehaviorKind.INSPECT_ENV: _EPISTEMIC_OUTGOING,
+        BehaviorKind.CONSULT: _EPISTEMIC_OUTGOING,
+        BehaviorKind.CURATE_MEMORY: _EPISTEMIC_OUTGOING | frozenset({BehaviorKind.DELEGATE}),
+        # Stratum III: Topology
+        BehaviorKind.HYPOTHESIZE: (
+            frozenset(
+                {
+                    BehaviorKind.ELICIT,
+                    BehaviorKind.BIND_CODES,
+                    BehaviorKind.DECOMPOSE,
+                    BehaviorKind.CERTIFY,
+                }
+            )
+            | EPISTEMIC_KINDS
+            | MUTATION_STRATUM_KINDS
+            | VERIFY_KINDS
+        ),
+        BehaviorKind.DECOMPOSE: (
+            frozenset(
+                {
+                    BehaviorKind.ELICIT,
+                    BehaviorKind.BIND_CODES,
+                    BehaviorKind.HYPOTHESIZE,
+                    BehaviorKind.DELEGATE,
+                    BehaviorKind.CERTIFY,
+                }
+            )
+            | EPISTEMIC_KINDS
+            | MUTATION_STRATUM_KINDS
+            | VERIFY_KINDS
+        ),
+        BehaviorKind.DELEGATE: frozenset(
+            {
+                BehaviorKind.DELEGATE,
+                BehaviorKind.RECONCILE,
+                BehaviorKind.INSPECT_ENV,
+                BehaviorKind.CURATE_MEMORY,
+            }
+        ),
+        BehaviorKind.RECONCILE: (
+            frozenset(
+                {
+                    BehaviorKind.ELICIT,
+                    BehaviorKind.BIND_CODES,
+                    BehaviorKind.HYPOTHESIZE,
+                    BehaviorKind.DECOMPOSE,
+                    BehaviorKind.DELEGATE,
+                    BehaviorKind.REVERT,
+                    BehaviorKind.CERTIFY,
+                }
+            )
+            | EPISTEMIC_KINDS
+            | MUTATION_STRATUM_KINDS
+            | VERIFY_KINDS
+        ),
+        # Stratum IV: Mutation
+        BehaviorKind.CHECKPOINT: (
+            MUTATE_KINDS
+            | EPISTEMIC_KINDS
+            | frozenset({BehaviorKind.HYPOTHESIZE, BehaviorKind.DECOMPOSE, BehaviorKind.DELEGATE})
+        ),
+        BehaviorKind.PROVISION: _MUTATE_OUTGOING,
+        BehaviorKind.SPECIFY: _MUTATE_OUTGOING,
+        BehaviorKind.INSTRUMENT: _MUTATE_OUTGOING,
+        BehaviorKind.SYNTHESIZE: _MUTATE_OUTGOING,
+        BehaviorKind.REFACTOR: _MUTATE_OUTGOING,
+        # Stratum V: Verification, Recovery & Certification
+        BehaviorKind.VERIFY_STATIC: _VERIFY_OUTGOING,
+        BehaviorKind.VERIFY_DYNAMIC: _VERIFY_OUTGOING,
+        BehaviorKind.REVERT: EPISTEMIC_KINDS
+        | frozenset(
+            {
+                BehaviorKind.FRAME,
+                BehaviorKind.ELICIT,
+                BehaviorKind.HYPOTHESIZE,
+                BehaviorKind.DECOMPOSE,
+            }
+        ),
+        BehaviorKind.CERTIFY: frozenset(),
+    }
+)
+
+
+def _validate_transition_matrix(
+    matrix: Mapping[BehaviorKind, frozenset[BehaviorKind]],
+) -> Mapping[BehaviorKind, frozenset[BehaviorKind]]:
+    if set(matrix.keys()) != set(BehaviorKind):
+        msg = "Transition matrix must cover every BehaviorKind exactly once."
+        raise ValueError(msg)
+
+    if matrix[BehaviorKind.CERTIFY]:
+        msg = "CERTIFY must be a strict terminal sink with out-degree 0."
+        raise ValueError(msg)
+
+    if matrix[BehaviorKind.ELICIT] != frozenset({BehaviorKind.FRAME}):
+        msg = "Resuming from ELICIT must pass exclusively through FRAME."
+        raise ValueError(msg)
+
+    for source, targets in matrix.items():
+        effect = BEHAVIOR_BASIS[source].workspace_effect
+        if effect == WorkspaceEffect.MUTATE and BehaviorKind.CERTIFY in targets:
+            msg = f"Mutating behavior {source} must never transition directly to CERTIFY."
+            raise ValueError(msg)
+        if source == BehaviorKind.REVERT and (targets & MUTATION_STRATUM_KINDS):
+            msg = "REVERT must not transition directly to mutation (bans blind stochastic retry)."
+            raise ValueError(msg)
+
+    return MappingProxyType(dict(matrix))
+
+
+ALLOWED_TRANSITIONS: Final[Mapping[BehaviorKind, frozenset[BehaviorKind]]] = (
+    _validate_transition_matrix(_RAW_TRANSITIONS)
+)
+
+_FIXED_REJECTION_TEMPLATES: Final[Mapping[BehaviorKind, str]] = MappingProxyType(
+    {
+        BehaviorKind.CERTIFY: (
+            "CERTIFY is a strict terminal sink; certified runs cannot execute further steps."
+        ),
+        BehaviorKind.ELICIT: "External authority responses from ELICIT must re-enter via FRAME.",
+        BehaviorKind.FRAME: (
+            "FRAME cannot jump directly to {target}; bind codes or gather initial epistemic "
+            "context before planning, mutating, or verifying."
+        ),
+        BehaviorKind.DELEGATE: (
+            "DELEGATE cannot transition to {target} before synchronizing via RECONCILE."
+        ),
+    }
+)
+
+
+class TransitionVerdict(BaseModel):
+    """Typed explanation of whether a directed edge (source -> target) is locally legal."""
+
+    model_config = STRICT_FROZEN_CONFIG
+
+    source: BehaviorKind
+    target: BehaviorKind
+    allowed: bool
+    reason: ShortText
+
+
+def _rejection_reason(source: BehaviorKind, target: BehaviorKind) -> str:
+    """Resolve diagnostic rejection message via immutable table + flat guard clauses."""
+    template = _FIXED_REJECTION_TEMPLATES.get(source)
+    if template is not None:
+        return template.format(target=target)
+    if source in MUTATE_KINDS and target == BehaviorKind.CERTIFY:
+        return f"Mutating node {source} cannot transition to CERTIFY without verification gates."
+    if source in MUTATE_KINDS and target in {BehaviorKind.ELICIT, BehaviorKind.FRAME}:
+        return f"Mutating node {source} must verify or REVERT workspace state before {target}."
+    if source == BehaviorKind.REVERT and target in MUTATION_STRATUM_KINDS:
+        return (
+            f"REVERT -> {target} is banned to prevent blind retry loops; update world model, "
+            "hypothesis, or decomposition before mutating again."
+        )
+    return f"Transition {source} -> {target} is disallowed by the statutory adjacency matrix."
+
+
+@icontract.ensure(lambda source, target, result: result == (target in ALLOWED_TRANSITIONS[source]))
+@jezz_callable
+def is_transition_allowed(source: BehaviorKind, target: BehaviorKind) -> bool:
+    """Return True iff local transition ``source -> target`` is permitted."""
+    return target in ALLOWED_TRANSITIONS[source]
+
+
+@icontract.ensure(
+    lambda source, target, result: result.allowed == is_transition_allowed(source, target)
+)
+@jezz_callable
+def explain_transition(source: BehaviorKind, target: BehaviorKind) -> TransitionVerdict:
+    """Return a structured verdict explaining why ``source -> target`` is legal or forbidden."""
+    if is_transition_allowed(source, target):
+        return TransitionVerdict(
+            source=source,
+            target=target,
+            allowed=True,
+            reason=(
+                f"Transition {source} -> {target} satisfies local state-machine adjacency rules."
+            ),
+        )
+    return TransitionVerdict(
+        source=source,
+        target=target,
+        allowed=False,
+        reason=_rejection_reason(source, target),
+    )

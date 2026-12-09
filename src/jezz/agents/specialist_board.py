@@ -11,8 +11,13 @@ from jezz.agents.schemas import (
     ExecutionEngineKind,
     ToolsetAccessLevel,
 )
-from jezz.behaviors.fibonacci import FIBONACCI_BASIS_CARDINALITY, is_fibonacci
-from jezz.behaviors.taxonomy import BEHAVIOR_BASIS, BehaviorKind, WorkspaceEffect
+from jezz.behaviors import (
+    BEHAVIOR_BASIS,
+    FIBONACCI_BASIS_CARDINALITY,
+    BehaviorKind,
+    WorkspaceEffect,
+    is_fibonacci,
+)
 from jezz.guards import jezz_callable
 
 DETERMINISTIC_BEHAVIOR_KINDS: Final[frozenset[BehaviorKind]] = frozenset(

@@ -19,7 +19,7 @@ from jezz.codes.ast_utils import (
     iter_local_scope_nodes,
     resolve_aliased_dotted_name,
 )
-from jezz.codes.rules_cog import check_flt_006 as check_flt_006
+from jezz.codes.rules.cog import check_flt_006 as check_flt_006
 from jezz.guards import InstanceGuard, LoopBudget, jezz_callable
 
 type _GDiscList = Annotated[list[RawDiscrepancy], InstanceGuard(list)]

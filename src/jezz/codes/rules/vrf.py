@@ -25,12 +25,12 @@ from jezz.codes.complexity import (
     strip_leading_docstring,
 )
 from jezz.codes.permits import GateAttestation, GateKind
-from jezz.codes.polyglot_cst import (
+from jezz.codes.polyglot import (
     CREDENTIAL_LITERAL_RE,
     HARDCODED_FS_PATH_RE,
     is_sensitive_identifier,
 )
-from jezz.codes.rules_dbc import extract_assign_pair
+from jezz.codes.rules.dbc import extract_assign_pair
 from jezz.guards import IdentifierStr, InstanceGuard, jezz_callable
 
 type _GDiscList = Annotated[list[RawDiscrepancy], InstanceGuard(list)]

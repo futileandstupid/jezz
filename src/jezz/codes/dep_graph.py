@@ -12,27 +12,6 @@ from pydantic import Field
 
 from jezz.codes.permits import BinaryExecSpec, Sec001AllowlistPolicy
 from jezz.codes.polyglot_ir import PolyglotImport, SupportedLanguage
-from jezz.codes.rules_dbc import (
-    bind_helper_call_params as bind_helper_call_params,
-)
-from jezz.codes.rules_dbc import (
-    collect_sql_vars as collect_sql_vars,
-)
-from jezz.codes.rules_dbc import (
-    extract_assign_pair as extract_assign_pair,
-)
-from jezz.codes.rules_dbc import (
-    is_dynamic_sql_query as is_dynamic_sql_query,
-)
-from jezz.codes.rules_dbc import (
-    is_untyped_object_bag as is_untyped_object_bag,
-)
-from jezz.codes.rules_dbc import (
-    model_is_strictly_closed as model_is_strictly_closed,
-)
-from jezz.codes.rules_dbc import (
-    unshadowed_top_nodes as unshadowed_top_nodes,
-)
 from jezz.guards import BoundedText, InstanceGuard, LoopBudget, jezz_callable
 
 type ModuleRefStr = Annotated[str, Field(max_length=1024)]
@@ -960,18 +939,11 @@ __all__ = [
     "SHELL_ENV_KEYS",
     "SHELL_WRAPPER_BASENAMES",
     "ModuleRefStr",
-    "bind_helper_call_params",
-    "collect_sql_vars",
     "exec_token_basename",
-    "extract_assign_pair",
     "extract_env_kv_prefix",
     "find_tarjan_cycles",
     "has_shell_exec_vector",
-    "is_dynamic_sql_query",
     "is_shell_exec_flag",
-    "is_untyped_object_bag",
     "match_known_module",
-    "model_is_strictly_closed",
     "resolve_polyglot_import_target",
-    "unshadowed_top_nodes",
 ]

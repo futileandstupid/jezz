@@ -9,7 +9,7 @@ from typing import Final
 import tree_sitter as ts
 
 from jezz.codes.ast_utils import RawDiscrepancy, SourceSpan
-from jezz.codes.polyglot_cst import (
+from jezz.codes.polyglot.cst import (
     GO_DOT_IMPORT_EXPORTS,
     GO_EXEC_ARGV_CALLS,
     GO_TRACKED_PKGS,
@@ -23,7 +23,7 @@ from jezz.codes.polyglot_cst import (
     node_text,
     unquote_cst_string,
 )
-from jezz.codes.polyglot_cst import GO_RAW_FS_CALLS as GO_RAW_FS_CALLS
+from jezz.codes.polyglot.cst import GO_RAW_FS_CALLS as GO_RAW_FS_CALLS
 from jezz.codes.polyglot_ir import GuardedTsNode
 from jezz.guards import IdentifierStr, LoopBudget, jezz_callable
 
