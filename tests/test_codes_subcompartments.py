@@ -242,6 +242,7 @@ def test_final_codes_subcompartment_topology_and_blueprint_lvs() -> None:
     assert all(b.has_breaker_guard for b in actual_bp.buses)
     bp_raw = read_bounded_text(ContainedPath.from_parts(REPO_ROOT, "blueprint.json"))
     target_bp = BlueprintGraph.model_validate_json(bp_raw)
-    assert verify_blueprint_lvs(actual_bp, target_bp, units=units).digest_exact_match is True
+    assert verify_blueprint_lvs(actual_bp, target_bp, units=units).is_lvs_clean is True
+    assert verify_blueprint_lvs(actual_bp, target_bp).is_lvs_clean is True
 
 

@@ -19,6 +19,7 @@ from jezz.codes.blueprint import (
     RedlineOp,
     RedlineStatus,
     RiserKind,
+    WallFireRating,
     build_blueprint_walls,
     compute_blueprint_netlist_digest,
     compute_room_ranks,
@@ -452,9 +453,19 @@ def _check_cross_room_buses(
     return defects
 
 
-def _check_bus_cycles(actual_buses: Mapping[tuple[str, str], BlueprintBus]) -> list[LvsDefect]:
+def _check_bus_cycles(
+    actual_buses: Mapping[tuple[str, str], BlueprintBus],
+    actual_rooms: Mapping[str, BlueprintRoom],
+) -> list[LvsDefect]:
+    lobby_rooms = {
+        rid
+        for rid, room in actual_rooms.items()
+        if room.wall_rating == WallFireRating.PACKAGE_LOBBY
+    }
     adj: dict[str, set[str]] = {}
     for src, dst in actual_buses:
+        if src in lobby_rooms or dst in lobby_rooms:
+            continue
         adj.setdefault(src, set()).add(dst)
         adj.setdefault(dst, set())
     frozen = {k: frozenset(v) for k, v in adj.items()}
@@ -607,7 +618,7 @@ def verify_blueprint_lvs(
         *_check_room_walls(actual_rooms, target_rooms),
         *_check_inbound_ports(actual_ports, target_ports),
         *_check_cross_room_buses(actual_buses, target_active_buses, demolished_buses),
-        *_check_bus_cycles(actual_buses),
+        *_check_bus_cycles(actual_buses, actual_rooms),
         *_check_external_risers(actual_risers, target_risers),
         *_check_invariant_pins(actual_invs, target_invs),
         *_check_unit_firewalls(units, actual),

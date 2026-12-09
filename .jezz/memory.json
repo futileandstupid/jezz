@@ -522,6 +522,17 @@
         "jezz.codes.polyglot.parse_go_unit",
         "jezz.codes.polyglot.check_polyglot_unit_code"
       ]
+    },
+    {
+      "mandate_id": "MND-BLUEPRINT-LOBBY-LVS-01",
+      "title": "Exclude package_lobby aggregation from coarse Blueprint LVS room-cycle short-circuits",
+      "artifact_digest": "e4ec9b9fc70b6aec768e9b5f8be492225dfe6fe108f4c585f320322b6e3d5ff6",
+      "invariants": [
+        "INV-0178 (tests.test_codes_subcompartments.test_final_codes_subcompartment_topology_and_blueprint_lvs): Self-hosted jezz blueprint.json passes verify_blueprint_lvs with is_lvs_clean == True while cycles between compartment_wall or workspace_firewall rooms remain flagged as short_circuit defects."
+      ],
+      "contract_symbols": [
+        "jezz.codes.blueprint_lvs.verify_blueprint_lvs"
+      ]
     }
   ],
   "architectural_notes": [],
