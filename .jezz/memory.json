@@ -618,6 +618,17 @@
       "contract_symbols": [
         "jezz.agents.routing.resolve_gate_timeout_sec"
       ]
+    },
+    {
+      "mandate_id": "MND-RELEASE-V085-01",
+      "title": "Bump package, blueprint, starter templates, and documentation metadata to v0.8.5",
+      "artifact_digest": "76fc881e0596561be01bf3516b5ab402c91584af6b14a9c192bc2ff16a21191d",
+      "invariants": [
+        "INV-0850 (tests.test_track12_packaging_and_action.test_release_version_and_pyproject_metadata_parity): Package version 0.8.5 matches across pyproject.toml, jezz.__version__, SERVER_VERSION, CITATION.cff, @jezz/blueprint package manifests, uv.lock, starter template @v0.8.5 pins, and user documentation."
+      ],
+      "contract_symbols": [
+        "jezz.__version__"
+      ]
     }
   ],
   "architectural_notes": [],
