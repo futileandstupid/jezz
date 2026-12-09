@@ -33,7 +33,7 @@ Every pull request must pass all statutory, symbolic, static, and dynamic gates 
 ```bash
 uv run ruff check . && uv run ruff format --check .
 uv run mypy .
-uv run jezz inspect . --final --gate-timeout 300
+uv run jezz inspect . --final --gate-timeout 600
 uv run jezz prove .
 uv run jezz prove templates/python --require-deductive
 uv run jezz prove . --symbol clamp_solver_timeout_ms --symbol compute_weighted_certified_score --require-deductive

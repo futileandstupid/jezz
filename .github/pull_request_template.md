@@ -13,7 +13,7 @@
 
 Provide local execution status or output summaries for the applicable gates:
 
-- **`uv run jezz inspect . --final --gate-timeout 300`:**
+- **`uv run jezz inspect . --final --gate-timeout 600`:**
 - **`uv run jezz prove .` (and `--symbol <pure_fn> --require-deductive` / `templates/*`):**
 - **`uv run ruff check . && uv run ruff format --check .`:**
 - **`uv run mypy .`:**

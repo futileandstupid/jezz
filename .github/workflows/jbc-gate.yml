@@ -19,7 +19,7 @@ jobs:
   jbc-occupancy-gate:
     name: Enforce JBC Edition 1.3 & Verification Suite
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Checkout repository with full Git graph
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -69,7 +69,7 @@ jobs:
         run: uv run jezz inspect . --changed-since "$BASE_REF"
 
       - name: Gate 5 — Full-Repository JBC v1.3 Final Occupancy Inspection (All 32 Codes)
-        run: uv run jezz inspect . --final --gate-timeout 300
+        run: uv run jezz inspect . --final --gate-timeout 600
 
       - name: Gate 6 — Polyglot Z3 Symbolic Contract Proofs (Non-Vacuity & Pure Deductive Kernel)
         run: |

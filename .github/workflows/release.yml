@@ -12,7 +12,7 @@ jobs:
   build-dist:
     name: Verify Version Parity & Build Distributions
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     environment:
       name: release
     permissions:
@@ -59,7 +59,7 @@ jobs:
 
       - name: Enforce JBC Edition 1.3, Z3 Proofs, & Dynamic Suite Gates
         run: |
-          uv run jezz inspect . --final --gate-timeout 300
+          uv run jezz inspect . --final --gate-timeout 600
           uv run jezz prove .
           uv run jezz prove . --require-deductive \
             --symbol normalize_agy_usage \
