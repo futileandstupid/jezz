@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from typing import Annotated, Final
 
+from jezz.codes.ast_graph import WorkspaceAstGraph, resolve_unit_pydantic_classes
 from jezz.codes.ast_utils import (
     CallableContext,
     GuardedSourceUnit,
@@ -496,13 +497,21 @@ def _evaluate_class_metrics(
 
 
 @jezz_callable
-def check_cog_005(unit: GuardedSourceUnit) -> list[RawDiscrepancy]:
+def check_cog_005(
+    unit: GuardedSourceUnit,
+    *,
+    ast_graph: WorkspaceAstGraph | None = None,
+) -> list[RawDiscrepancy]:
     """Inspect ``unit`` for JBC-COG-005 (LCOM4 == 1, role purity, & class panel capacity)."""
     discrepancies: list[RawDiscrepancy] = []
+    pydantic_classes = resolve_unit_pydantic_classes(unit, ast_graph=ast_graph)
     for cls_node in unit.classes:
         if unit.is_test_file and cls_node.name.startswith("Test"):
             continue
-        metrics = compute_class_cohesion(cls_node)
+        metrics = compute_class_cohesion(
+            cls_node,
+            is_pydantic_schema=(cls_node.name in pydantic_classes),
+        )
         discrepancies.extend(_evaluate_class_metrics(unit.file_path, cls_node.col_offset, metrics))
     return discrepancies
 

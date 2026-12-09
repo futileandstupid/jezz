@@ -4,6 +4,7 @@ import ast
 from collections import deque
 from collections.abc import Mapping, Sequence
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Annotated, Final
 
 import icontract
@@ -11,8 +12,10 @@ from pydantic import BaseModel, Field
 
 from jezz.codes.ast_utils import (
     CallableContext,
+    GuardedSourceUnit,
     SourceUnit,
     is_type_checking_guard,
+    resolve_aliased_dotted_name,
 )
 from jezz.codes.dep_graph import resolve_polyglot_import_target
 from jezz.codes.polyglot_ir import InspectedUnit, PolyglotUnit, SupportedLanguage
@@ -34,6 +37,7 @@ from jezz.guards import (
 _MAX_SLICE_LINES: Final[int] = 240
 _MAX_CALLEES_PER_SYMBOL: Final[int] = 128
 _MAX_GRAPH_SYMBOLS: Final[int] = 2_000_000
+_PYDANTIC_MODEL_ROOT_TAILS: Final[frozenset[str]] = frozenset({"BaseModel", "RootModel"})
 
 
 class SymbolNodeKind(StrEnum):
@@ -61,6 +65,11 @@ class SymbolGraphEntry(BaseModel):
         tuple[IdentifierStr, ...],
         WIRE_TUPLE_VALIDATOR,
         Field(max_length=512),
+    ] = ()
+    bases: Annotated[
+        tuple[IdentifierStr, ...],
+        WIRE_TUPLE_VALIDATOR,
+        Field(max_length=64),
     ] = ()
 
 
@@ -107,6 +116,43 @@ def _symbol_matches_query(sym: SymbolGraphEntry, query: str) -> bool:
     if norm_qual == norm_q or norm_qual.rsplit(".", maxsplit=1)[-1] == norm_q:
         return True
     return f"{sym.module_name}.{norm_qual}" == norm_q
+
+
+def _next_base_symbol_key(
+    base_ref: str,
+    keys_by_fqn: Mapping[str, str],
+    unique_tail_keys: Mapping[str, str],
+) -> tuple[bool, str]:
+    if base_ref in keys_by_fqn:
+        return False, keys_by_fqn[base_ref]
+    tail = base_ref.rsplit(".", maxsplit=1)[-1]
+    if tail in _PYDANTIC_MODEL_ROOT_TAILS:
+        return True, ""
+    if "." not in base_ref and tail in unique_tail_keys:
+        return False, unique_tail_keys[tail]
+    return False, ""
+
+
+def _class_symbol_reaches_pydantic(
+    seed_key: str,
+    bases_by_key: Mapping[str, tuple[str, ...]],
+    keys_by_fqn: Mapping[str, str],
+    unique_tail_keys: Mapping[str, str],
+    budget: LoopBudget,
+) -> bool:
+    queue: deque[str] = deque([seed_key])
+    visited: set[str] = {seed_key}
+    while queue:
+        budget.tick()
+        curr = queue.popleft()
+        for base_ref in bases_by_key.get(curr, ()):
+            is_root, nxt_key = _next_base_symbol_key(base_ref, keys_by_fqn, unique_tail_keys)
+            if is_root:
+                return True
+            if nxt_key and nxt_key not in visited:
+                visited.add(nxt_key)
+                queue.append(nxt_key)
+    return False
 
 
 class WorkspaceAstGraph(BaseModel):
@@ -177,6 +223,32 @@ class WorkspaceAstGraph(BaseModel):
         if extra > 0:
             lines.append(f"- ... (+{extra} additional module(s))")
         return "\n".join(lines)[:60_000]
+
+    @jezz_callable
+    def pydantic_model_classes(self) -> frozenset[IdentifierStr]:
+        """Return qualified and file-scoped IDs for all transitive Pydantic model classes."""
+        cls_syms = [s for s in self.symbols if s.kind == SymbolNodeKind.CLASS]
+        if not cls_syms:
+            return frozenset()
+        bases_by_key: dict[str, tuple[str, ...]] = {}
+        keys_by_fqn: dict[str, str] = {}
+        tail_buckets: dict[str, list[str]] = {}
+        for sym in cls_syms:
+            key = f"{sym.file_path}::{sym.qualname}"
+            bases_by_key[key] = sym.bases
+            if sym.module_name:
+                keys_by_fqn[f"{sym.module_name}.{sym.qualname}"] = key
+            tail_buckets.setdefault(sym.qualname, []).append(key)
+        unique_tails = {t: ks[0] for t, ks in tail_buckets.items() if len(ks) == 1}
+        budget = LoopBudget(max_steps=max(64, len(cls_syms) * 16 + 64))
+        matched: set[str] = set()
+        for sym in cls_syms:
+            key = f"{sym.file_path}::{sym.qualname}"
+            if _class_symbol_reaches_pydantic(key, bases_by_key, keys_by_fqn, unique_tails, budget):
+                matched.add(key)
+                if sym.module_name:
+                    matched.add(f"{sym.module_name}.{sym.qualname}")
+        return frozenset(matched)
 
 
 def _start_line_with_decorators(
@@ -266,10 +338,51 @@ def _safe_str(val: str, limit: int) -> str:
     return val[:limit]
 
 
-def _extract_python_unit_symbols(unit: SourceUnit) -> list[SymbolGraphEntry]:
+def _follow_reexport_aliases(
+    target: str,
+    workspace_aliases: Mapping[str, Mapping[str, str]],
+) -> str:
+    curr = target
+    seen: set[str] = set()
+    budget = LoopBudget(max_steps=32)
+    while "." in curr and curr not in seen:
+        budget.tick()
+        seen.add(curr)
+        mod_part, sym_part = curr.rsplit(".", maxsplit=1)
+        mod_aliases = workspace_aliases.get(mod_part)
+        if mod_aliases is None or sym_part not in mod_aliases:
+            break
+        curr = mod_aliases[sym_part]
+    return curr
+
+
+def _extract_class_bases(
+    unit: SourceUnit,
+    cls_node: ast.ClassDef,
+    local_cls: frozenset[str],
+    workspace_aliases: Mapping[str, Mapping[str, str]],
+) -> tuple[str, ...]:
+    resolved: dict[str, None] = {}
+    for base_expr in cls_node.bases[:64]:
+        raw = resolve_aliased_dotted_name(base_expr, unit.bindings.sym_aliases)
+        if not raw:
+            continue
+        if "." not in raw and raw in local_cls:
+            raw = f"{unit.module_name}.{raw}" if unit.module_name else raw
+        canon = _safe_str(_follow_reexport_aliases(raw, workspace_aliases), 256)
+        if canon:
+            resolved[canon] = None
+    return tuple(resolved)
+
+
+def _extract_python_unit_symbols(
+    unit: SourceUnit,
+    workspace_aliases: Mapping[str, Mapping[str, str]] = MappingProxyType({}),
+) -> list[SymbolGraphEntry]:
     entries: list[SymbolGraphEntry] = []
     mod = _safe_str(unit.module_name, 65_536)
     fp = _safe_str(unit.file_path, 256)
+    local_cls = frozenset(c.name for c in unit.classes)
     for cls_node in unit.classes:
         start_ln = max(1, _start_line_with_decorators(cls_node))
         entries.append(
@@ -282,6 +395,7 @@ def _extract_python_unit_symbols(unit: SourceUnit) -> list[SymbolGraphEntry]:
                 end_line=max(start_ln, cls_node.end_lineno or start_ln),
                 signature_summary=_safe_str(_format_class_signature(cls_node), 512),
                 calls=(),
+                bases=_extract_class_bases(unit, cls_node, local_cls, workspace_aliases),
             )
         )
     for stmt in unit.tree.body:
@@ -353,9 +467,12 @@ def _extract_polyglot_unit_symbols(unit: PolyglotUnit) -> list[SymbolGraphEntry]
     return entries
 
 
-def _extract_unit_symbols(unit: InspectedUnit) -> list[SymbolGraphEntry]:
+def _extract_unit_symbols(
+    unit: InspectedUnit,
+    workspace_aliases: Mapping[str, Mapping[str, str]] = MappingProxyType({}),
+) -> list[SymbolGraphEntry]:
     if isinstance(unit, SourceUnit):
-        return _extract_python_unit_symbols(unit)
+        return _extract_python_unit_symbols(unit, workspace_aliases)
     return _extract_polyglot_unit_symbols(unit)
 
 
@@ -553,11 +670,16 @@ def build_workspace_ast_graph(
     """Build a deterministic import, call, and topological-layer graph across ``units``."""
     outgoing, incoming = _build_import_edges(units)
     layers, has_cycles = _compute_topological_layers(outgoing, incoming)
+    workspace_aliases: dict[str, Mapping[str, str]] = {
+        u.module_name: u.bindings.sym_aliases
+        for u in units
+        if isinstance(u, SourceUnit) and u.module_name
+    }
     all_symbols: list[SymbolGraphEntry] = []
     module_entries: list[ModuleGraphEntry] = []
 
     for unit in sorted(units, key=lambda u: u.file_path):
-        unit_syms = _extract_unit_symbols(unit)
+        unit_syms = _extract_unit_symbols(unit, workspace_aliases)
         all_symbols.extend(unit_syms)
         pub_names = tuple(
             sym.qualname
@@ -616,3 +738,56 @@ def extract_symbol_source_slice(
         if unit is not None:
             rendered.append(_format_line_window(unit, entry))
     return "\n".join(rendered)[:65_536]
+
+
+def _base_is_unit_pydantic(
+    raw_base: str,
+    local_cls: frozenset[str],
+    local_pyd: set[str],
+    known_pyd: frozenset[str],
+) -> bool:
+    if raw_base in known_pyd or raw_base in local_pyd:
+        return True
+    if raw_base in local_cls:
+        return False
+    return raw_base.rsplit(".", maxsplit=1)[-1] in _PYDANTIC_MODEL_ROOT_TAILS
+
+
+@jezz_callable
+def resolve_unit_pydantic_classes(
+    unit: GuardedSourceUnit,
+    *,
+    ast_graph: WorkspaceAstGraph | None = None,
+) -> frozenset[IdentifierStr]:
+    """Return class names in ``unit`` whose transitive base closure reaches BaseModel/RootModel."""
+    if not unit.classes:
+        return frozenset()
+    active_graph = ast_graph if ast_graph is not None else build_workspace_ast_graph((unit,))
+    known_pyd = active_graph.pydantic_model_classes()
+    local_cls = frozenset(c.name for c in unit.classes)
+    local_pyd: set[str] = {
+        c.name
+        for c in unit.classes
+        if f"{unit.file_path}::{c.name}" in known_pyd
+        or (bool(unit.module_name) and f"{unit.module_name}.{c.name}" in known_pyd)
+    }
+    budget = LoopBudget(max_steps=max(32, len(unit.classes) * len(unit.classes) + 16))
+    changed = True
+    while changed:
+        budget.tick()
+        changed = False
+        for cls_node in unit.classes:
+            if cls_node.name in local_pyd:
+                continue
+            if any(
+                _base_is_unit_pydantic(
+                    resolve_aliased_dotted_name(b, unit.bindings.sym_aliases),
+                    local_cls,
+                    local_pyd,
+                    known_pyd,
+                )
+                for b in cls_node.bases
+            ):
+                local_pyd.add(cls_node.name)
+                changed = True
+    return frozenset(local_pyd)

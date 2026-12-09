@@ -15,11 +15,11 @@ from jezz.codes.ast_utils import (
     CallableContext,
     GuardedSourceUnit,
     SourceUnit,
+    class_base_tails,
     dotted_expr_name,
     is_enum_class,
     is_node_visitor_class,
     is_protocol_class,
-    is_pydantic_model_class,
     iter_local_scope_nodes,
     resolve_aliased_dotted_name,
 )
@@ -263,16 +263,17 @@ def _analyze_lcom4_and_stateless(
 
 
 @jezz_callable
-def compute_class_cohesion(cls_node: ast.ClassDef) -> ClassCohesionMetrics:
+def compute_class_cohesion(
+    cls_node: ast.ClassDef,
+    *,
+    is_pydantic_schema: bool = False,
+) -> ClassCohesionMetrics:
     """Compute role purity, WMC, public method arity, field count, and LCOM4 for ``cls_node``."""
     methods = _direct_methods(cls_node)
     is_visitor = is_node_visitor_class(cls_node)
-    is_schema = (
-        is_pydantic_model_class(cls_node)
-        or is_enum_class(cls_node)
-        or is_protocol_class(cls_node)
-        or _is_pure_dataclass(cls_node, methods)
-    )
+    is_pyd = is_pydantic_schema or bool(class_base_tails(cls_node) & {"BaseModel", "RootModel"})
+    is_val = is_enum_class(cls_node) or is_protocol_class(cls_node)
+    is_schema = is_pyd or is_val or _is_pure_dataclass(cls_node, methods)
     wmc = sum(
         compute_callable_metrics(
             m,

@@ -566,6 +566,34 @@
       "contract_symbols": [
         "tests.test_codes_subcompartments.test_cli_blueprint_verify_target_prefers_repo_root_over_cwd"
       ]
+    },
+    {
+      "mandate_id": "MND-CAL-BASEMODEL-CHARTER-01",
+      "title": "Transitive BaseModel/RootModel detection in JBC-COG-005 and PYTHONHASHSEED-invariant ProjectCharter seals",
+      "artifact_digest": "9414d27445d99efa67e24d3a47d3f00e4cf556ebde056ec73f237810ec52da72",
+      "invariants": [
+        "INV-0221 (tests.test_transitive_basemodel_and_charter_seal.test_inv_cal_001_transitive_basemodel_and_rootmodel_closure): INV-CAL-001: Across single-module, whole-workspace, and differential WorkspaceAstGraph inspections, any class whose transitive base closure reaches pydantic BaseModel or RootModel is classified as a declarative schema under JBC-COG-005 (permitting > 5 fields while preserving I/O role purity).",
+        "INV-0222 (tests.test_transitive_basemodel_and_charter_seal.test_inv_cal_002_pythonhashseed_invariant_charter_seal): INV-CAL-002: ModuleWriteScope JSON serialization sorts owned_files and depends_on lexicographically, _sha256_canonical_json canonicalizes set/frozenset payloads, and compute_charter_seal produces identical sha256 digests across PYTHONHASHSEED=1, 42, and 999999."
+      ],
+      "contract_symbols": [
+        "jezz.codes.ast_graph.resolve_unit_pydantic_classes",
+        "jezz.codes.cohesion.compute_class_cohesion",
+        "jezz.codes.rules.cog.check_cog_005",
+        "jezz.methodology.charter_schemas.compute_charter_seal",
+        "jezz.methodology.mandate.ModuleWriteScope"
+      ]
+    },
+    {
+      "mandate_id": "MND-CAL-RUFF-FMT-01",
+      "title": "Wrap 101-column lines in ast_graph.py and cohesion.py",
+      "artifact_digest": "7e85e263ace9f26732dde32bde8b117b0d15ddc6cd65cdffc416d4779506fca0",
+      "invariants": [
+        "INV-0225 (tests.test_transitive_basemodel_and_charter_seal.test_ast_graph_and_cohesion_column_and_line_bounds): Modules ast_graph.py and cohesion.py satisfy <= 100 column line lengths and <= 1,000 total lines."
+      ],
+      "contract_symbols": [
+        "jezz.codes.ast_graph.WorkspaceAstGraph",
+        "jezz.codes.cohesion.compute_class_cohesion"
+      ]
     }
   ],
   "architectural_notes": [],

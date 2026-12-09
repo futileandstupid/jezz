@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from jezz.behaviors.runtime import AgentExecutionState
 from jezz.codes.adapters import detect_unit_triggers, evaluate_custom_registry
+from jezz.codes.ast_graph import build_workspace_ast_graph
 from jezz.codes.ast_utils import RawDiscrepancy, SourceUnit, parse_source_unit
 from jezz.codes.call_flow import refine_discrepancies_with_call_flow
 from jezz.codes.codebook import CODE_BOOK, codes_for_triggers
@@ -44,12 +45,7 @@ from jezz.codes.polyglot import (
     load_go_mod_manifest,
     load_package_json_manifest,
 )
-from jezz.codes.polyglot_ir import (
-    EcosystemManifest,
-    InspectedUnit,
-    PolyglotManifest,
-    PolyglotUnit,
-)
+from jezz.codes.polyglot_ir import EcosystemManifest, InspectedUnit, PolyglotManifest, PolyglotUnit
 from jezz.codes.rules import (
     check_cog_001,
     check_cog_001_and_002,
@@ -594,11 +590,15 @@ def _run_python_per_unit_code(
     code_id: str,
     units: Sequence[SourceUnit],
     limits: ResolvedComplexityLimits | None = None,
+    context_units: Sequence[InspectedUnit] | None = None,
 ) -> list[RawDiscrepancy]:
     if code_id == "JBC-COG-001":
         return [item for unit in units for item in check_cog_001(unit, limits=limits)]
     if code_id == "JBC-COG-002":
         return [item for unit in units for item in check_cog_002(unit, limits=limits)]
+    if code_id == "JBC-COG-005":
+        graph = build_workspace_ast_graph(context_units if context_units is not None else units)
+        return [item for unit in units for item in check_cog_005(unit, ast_graph=graph)]
     if code_id == "JBC-SEC-001":
         pol = manifest.sec001_policy
         return [item for unit in units for item in check_sec_001(unit, sec001_policy=pol)]
@@ -644,12 +644,14 @@ def _run_polyglot_per_unit_code(
 
 def _collect_per_unit_raw(
     manifest: ManifestDependencies,
-    py_units: Sequence[SourceUnit],
-    poly_units: Sequence[PolyglotUnit],
+    units: Sequence[InspectedUnit],
     active_code_ids: AbstractSet[str],
     polyglot_manifest: PolyglotManifest | None = None,
     limits: ResolvedComplexityLimits | None = None,
+    context_units: Sequence[InspectedUnit] | None = None,
 ) -> list[RawDiscrepancy]:
+    py_units, poly_units = _partition_inspected_units(units)
+    eff_ctx = context_units if context_units is not None else units
     eff_poly = polyglot_manifest or PolyglotManifest()
     discrepancies: list[RawDiscrepancy] = []
     both_cog = "JBC-COG-001" in active_code_ids and "JBC-COG-002" in active_code_ids
@@ -660,7 +662,9 @@ def _collect_per_unit_raw(
                     item for u in py_units for item in check_cog_001_and_002(u, limits=limits)
                 )
             elif not (both_cog and code_id == "JBC-COG-002"):
-                discrepancies.extend(_run_python_per_unit_code(manifest, code_id, py_units, limits))
+                discrepancies.extend(
+                    _run_python_per_unit_code(manifest, code_id, py_units, limits, eff_ctx)
+                )
         if poly_units:
             discrepancies.extend(_run_polyglot_per_unit_code(eff_poly, code_id, poly_units, limits))
     return discrepancies
@@ -674,11 +678,11 @@ def collect_per_unit_discrepancies(
     *,
     polyglot_manifest: PolyglotManifest | None = None,
     limits: ResolvedComplexityLimits | None = None,
+    context_units: Sequence[InspectedUnit] | None = None,
 ) -> Annotated[list[RawDiscrepancy], InstanceGuard(list)]:
     """Run all per-unit static AST/CST/lexical/cohesion codes across ``units``."""
-    py_units, poly_units = _partition_inspected_units(units)
     return _collect_per_unit_raw(
-        manifest, py_units, poly_units, active_code_ids, polyglot_manifest, limits
+        manifest, units, active_code_ids, polyglot_manifest, limits, context_units
     )
 
 
@@ -849,11 +853,11 @@ class BuildingInspector:
             ),
             *_collect_per_unit_raw(
                 self.manifest,
-                py_units,
-                poly_units,
+                units,
                 per_unit_ids,
                 self.polyglot_manifest,
                 limits,
+                units,
             ),
         ]
         refined = refine_discrepancies_with_call_flow(

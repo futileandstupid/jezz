@@ -323,6 +323,7 @@ def _collect_differential_discrepancies(
             statutory_ids,
             polyglot_manifest=inspector.polyglot_manifest,
             limits=active_permit.effective_complexity_limits(),
+            context_units=all_units,
         ),
         statutory_ids,
         target_paths=touched_paths,
