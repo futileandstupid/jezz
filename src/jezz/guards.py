@@ -113,6 +113,8 @@ READONLY_TOOL_ALLOWLIST: Final[frozenset[str]] = _words(
     "pce_verify_red_test pce_seal_permit pce_record_observation "
     "steward_plan_drift steward_list_issues steward_get_issue "
     "steward_catalog_overview steward_query_catalog steward_get_repo_blueprint "
+    "assayer_compute_digest assayer_validate_routing "
+    "assayer_run_probe assayer_review_workspace "
     "get_file_problems lint_files get_all_open_file_paths list_directory_tree "
     "open_file_in_editor search_file search_regex search_symbol search_text "
     "get_symbol_info analyze_calls get_project_dependencies get_project_modules "

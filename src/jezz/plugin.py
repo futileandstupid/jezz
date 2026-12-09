@@ -53,6 +53,12 @@ from jezz.guards import (
     sanitize_configured_mcp_tools,
     strip_benign_env_and_uv_run,
 )
+from jezz.mcp_reload import (
+    classify_assayer_segment,
+    classify_git_rm_segment,
+    is_deletion_segment,
+    is_gated_assayer_segment,
+)
 
 JEZZ_REPO_URL: Final[str] = "https://github.com/futileandstupid/jezz"
 PRETOOL_HOOK_MATCHER: Final[str] = ".*"
@@ -200,6 +206,8 @@ def _classify_git(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
         and _is_git_readonly_sub(tail[idx], tail[idx + 1 :])
     ):
         return False, (), False
+    if (git_rm := classify_git_rm_segment(tail, idx)) is not None:
+        return git_rm
     return True, non_flag_tokens(tail), True
 
 
@@ -330,7 +338,7 @@ def _classify_scoped_file_op(verb: str, tail: Sequence[str]) -> tuple[bool, tupl
     ]
     pos = [t for t in non_flag_tokens(tail) if t not in t_dirs]
     overflow = len(tail) > 64
-    if verb == "rm":
+    if verb in {"rm", "rmdir"}:
         return True, tuple(pos), (not pos or bool(t_dirs) or overflow)
     if verb == "mv":
         return True, (*t_dirs, *pos), (bool(t_dirs) or len(pos) < 2 or overflow)
@@ -359,6 +367,7 @@ _SEGMENT_DISPATCH: Final[Mapping[str, _SegFn]] = MappingProxyType(
         "gh": _classify_gh,
         "jezz": _classify_jezz,
         "steward": _classify_steward,
+        "assayer": classify_assayer_segment,
         "pytest": _ro_seg(PYTEST_RO_SPEC),
         "mypy": _ro_seg(MYPY_RO_SPEC),
         "ruff": _classify_ruff,
@@ -381,7 +390,7 @@ def _classify_single_segment(tokens: Sequence[str]) -> tuple[bool, tuple[str, ..
         return handler(tail)
     if verb in {"tsc", "vitest", "cargo", "go"}:
         return _ro_unless(not is_safe_polyglot_gate_cmd(verb, tail), tail)
-    if verb in {"cp", "mv", "rm"}:
+    if verb in {"cp", "mv", "rm", "rmdir"}:
         return _classify_scoped_file_op(verb, tail)
     return True, non_flag_tokens(tail), True
 
@@ -643,6 +652,7 @@ def _is_gated_vcs_seg(seg: Sequence[str]) -> bool:
         (verb == "git" and _is_gated_git_segment(tail))
         or (verb == "gh" and _is_gated_gh_segment(tail))
         or (verb == "steward" and _is_gated_steward_segment(tail))
+        or (verb == "assayer" and is_gated_assayer_segment(tail))
     )
 
 
@@ -658,6 +668,20 @@ def is_human_gated_vcs_command(cmd_line: BoundedText) -> bool:
         return False
     mut_segs = [seg for seg in segments if _classify_single_segment(seg) != (False, (), False)]
     return bool(mut_segs) and all(_is_gated_vcs_seg(seg) for seg in mut_segs)
+
+
+@jezz_callable
+def is_deletion_only_shell_cmd(cmd_line: BoundedText) -> bool:
+    """Return True iff every mutating segment in ``cmd_line`` is rm, rmdir, or git rm."""
+    stripped = cmd_line.strip()
+    normalized = normalize_shell_command(stripped) if stripped else None
+    if normalized is None:
+        return False
+    segments, redirects, lex_unscoped = lex_shell_pipeline(normalized)
+    if lex_unscoped or redirects or not (1 <= len(segments) <= 64):
+        return False
+    mut_segs = [seg for seg in segments if _classify_single_segment(seg) != (False, (), False)]
+    return bool(mut_segs) and all(is_deletion_segment(seg) for seg in mut_segs)
 
 
 def _iter_workspace_pretool_tables(repo_root: Path) -> list[Mapping[str, object]]:
@@ -956,6 +980,7 @@ __all__ = [
     "classify_shell_command",
     "initialize_jezz_workspace",
     "is_bootstrap_init_shell_cmd",
+    "is_deletion_only_shell_cmd",
     "is_human_gated_vcs_command",
     "is_permit_issuance_shell_cmd",
     "is_supervisor_permit_locked",

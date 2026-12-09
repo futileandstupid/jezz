@@ -409,6 +409,36 @@
       "contract_symbols": [
         "jezz.__version__"
       ]
+    },
+    {
+      "mandate_id": "MND-PRETOOL-DELETION-ASSAYER-01",
+      "title": "Support permitted test and directory deletions and assayer PreToolUse allowlists",
+      "artifact_digest": "0100616b7cf56099c440d2421fcfb76488e741bbde1d9c9065969eed396139d4",
+      "invariants": [
+        "INV-001 (tests.test_pretool_deletion_and_assayer.test_head_anchored_deleted_test_resolution): verify_permit_red_baseline and seal_active_work_permit exclude absent test_files that existed at permit.head_sha, reject absent unborn test_files, enforce at least one surviving test module when require_red_first is True, and run remaining workspace tests when require_red_first is False.",
+        "INV-002 (tests.test_pretool_deletion_and_assayer.test_total_child_coverage_directory_deletion): classify_shell_command scopes rmdir and closed-flag git rm targets with unscoped=False, and evaluate_pretool_hook authorizes non-root directory deletions iff active phase scope covers at least one child and 100 percent of non-exempt disk files and HEAD-tracked paths under that directory.",
+        "INV-003 (tests.test_pretool_deletion_and_assayer.test_assayer_cli_and_mcp_pretool_policy): evaluate_pretool_hook and classify_shell_command allow read-only assayer CLI subcommands (help, seal, digest, review, dry-run pr) and four assayer read-only MCP tools, route assayer pr --apply to ASK, scope assayer init-plugin to .agents/plugins/assayer, and fail closed on unknown flags."
+      ],
+      "contract_symbols": [
+        "jezz.mcp_reload.resolve_verifiable_permit_test_files",
+        "jezz.mcp_reload.is_authorized_permit_directory_target",
+        "jezz.mcp_reload.classify_assayer_segment",
+        "jezz.plugin.classify_shell_command",
+        "jezz.hooks.evaluate_pretool_hook",
+        "jezz.mcp_charter.verify_permit_red_baseline",
+        "jezz.mcp_charter.seal_active_work_permit"
+      ]
+    },
+    {
+      "mandate_id": "MND-REL-083",
+      "title": "Bump package, blueprint, and starter template pins to v0.8.3",
+      "artifact_digest": "a36a27d6e7838edfc5a3165bf54ca792953c3899ccce0f91c35c863db4d87de1",
+      "invariants": [
+        "INV-0830 (tests.test_track12_packaging_and_action.test_release_version_and_pyproject_metadata_parity): Package version 0.8.3 matches across pyproject.toml, jezz.__version__, SERVER_VERSION, CITATION.cff, @jezz/blueprint, uv.lock, and starter template @v0.8.3 pins."
+      ],
+      "contract_symbols": [
+        "jezz.__version__"
+      ]
     }
   ],
   "architectural_notes": [],

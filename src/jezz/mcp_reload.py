@@ -1,20 +1,21 @@
-"""Package-fingerprint & fresh-interpreter hot-reload supervisor for long-lived MCP daemons."""
+"""Package-fingerprint hot-reload supervisor and PCE PreToolUse/permit filesystem helpers."""
 
 import ast
 import hashlib
 import importlib
+import itertools
 import os
+import re
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import MappingProxyType
-from typing import Annotated, Literal
+from typing import Annotated, Final, Literal
 
 import icontract
-from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, Field
 
 from jezz.guards import (
@@ -26,10 +27,53 @@ from jezz.guards import (
     InstanceGuard,
     LoopBudget,
     NonNegativeInt,
+    ShellRoSpec,
     ShortText,
     SourceCodeText,
+    build_ro_spec,
+    extract_flag_values,
+    extract_spec_positionals,
     jezz_callable,
+    matches_ro_flag_spec,
+    non_flag_tokens,
     read_bounded_text,
+    strip_benign_env_and_uv_run,
+)
+
+type _TokenSeq = Annotated[Sequence[BoundedText], Field(max_length=4096)]
+type _PathSet = Annotated[frozenset[IdentifierStr], Field(max_length=4096)]
+type _ExemptPred = Annotated[
+    Callable[[str, tuple[str, ...]], bool],
+    InstanceGuard(object),
+]
+type _SegResult = tuple[bool, tuple[BoundedText, ...], bool]
+
+_GIT_HEX40_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{40}$")
+_GIT_EMPTY_TREE_SHA1: Final[str] = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+_GIT_RM_SPEC: Final[ShellRoSpec] = build_ro_spec("-r -f --force -q --quiet --ignore-unmatch")
+
+_ASSAYER_PR_VAL_FLAGS: Final[str] = "--report --repo --pr --sha --author --bot --token-uri"
+_ASSAYER_RO_SPECS: Final[Mapping[str, ShellRoSpec]] = MappingProxyType(
+    {
+        "seal": build_ro_spec("-h --help", "--root --blueprint --dossier", allow_pos=False),
+        "digest": build_ro_spec("-h --help", "--root", allow_pos=False),
+        "review": build_ro_spec(
+            "-h --help",
+            "--root --label --author-model --reviewer-model --format",
+            allow_pos=False,
+        ),
+        "pr": build_ro_spec("-h --help", _ASSAYER_PR_VAL_FLAGS, allow_pos=False),
+    }
+)
+_ASSAYER_PR_ASK_SPEC: Final[ShellRoSpec] = build_ro_spec(
+    "--apply",
+    _ASSAYER_PR_VAL_FLAGS,
+    allow_pos=False,
+)
+_ASSAYER_INIT_PLUGIN_SPEC: Final[ShellRoSpec] = build_ro_spec(
+    "--overwrite",
+    "--root",
+    allow_pos=False,
 )
 
 
@@ -179,6 +223,8 @@ def _decode_worker_response[ResultT: BaseModel](
     resp: ReloadWorkerResponse,
     response_type: type[ResultT],
 ) -> ResultT:
+    from mcp.server.mcpserver.exceptions import ToolError
+
     if resp.status == "tool_error":
         raise ToolError(resp.error or "MCP tool execution failed.")
     if resp.status != "ok":
@@ -305,9 +351,400 @@ class HotReloadSupervisor:
         )
 
 
+def _rel_if_under_root(candidate_abs: Path, resolved_root: Path) -> str | None:
+    try:
+        rel = candidate_abs.relative_to(resolved_root).as_posix()
+    except ValueError:
+        return None
+    return rel if rel and rel != "." else None
+
+
+def _lexical_abs_preserving_leaf(raw_path: Path, anchor: Path) -> Path | None:
+    try:
+        joined = raw_path if raw_path.is_absolute() else (anchor / raw_path)
+        normed = Path(os.path.normpath(str(joined)))
+        parent_res = normed.parent.resolve()
+        return parent_res / normed.name if normed.name else parent_res
+    except OSError, ValueError:
+        return None
+
+
+@jezz_callable
+def to_repo_rel_candidates(
+    repo_root: Path,
+    candidate_str: BoundedText,
+    base_dir: Path | None = None,
+) -> tuple[IdentifierStr, ...]:
+    """Resolve ``candidate_str`` into in-workspace relative POSIX path(s), preserving symlinks."""
+    cleaned = candidate_str.strip().strip("'\"")
+    if not cleaned or "\x00" in cleaned or cleaned.startswith(("/dev/", "&", "-")):
+        return ()
+    resolved_root = repo_root.resolve()
+    anchor = base_dir.resolve() if base_dir is not None else resolved_root
+    raw_path = Path(cleaned)
+    found: list[str] = []
+    lex_abs = _lexical_abs_preserving_leaf(raw_path, anchor)
+    if lex_abs is not None and (lex_rel := _rel_if_under_root(lex_abs, resolved_root)) is not None:
+        found.append(lex_rel)
+    try:
+        res_abs = raw_path.resolve() if raw_path.is_absolute() else (anchor / raw_path).resolve()
+    except OSError, ValueError:
+        res_abs = None
+    if (
+        res_abs is not None
+        and (res_rel := _rel_if_under_root(res_abs, resolved_root)) is not None
+        and res_rel not in found
+    ):
+        found.append(res_rel)
+    return tuple(found)
+
+
+@jezz_callable
+def is_repo_root_token(repo_root: Path, cand: BoundedText, anchor: Path) -> bool:
+    """Return True iff ``cand`` resolves directly to ``repo_root`` itself."""
+    cleaned = cand.strip().strip("'\"")
+    if not cleaned or "\x00" in cleaned or cleaned.startswith(("/dev/", "&", "-")):
+        return False
+    raw_path = Path(cleaned)
+    try:
+        full = raw_path.resolve() if raw_path.is_absolute() else (anchor / raw_path).resolve()
+    except OSError, ValueError:
+        return False
+    return full == repo_root.resolve()
+
+
+def _has_git_head(resolved_root: Path) -> bool:
+    try:
+        proc = subprocess.run(
+            ("git", "-C", str(resolved_root), "rev-parse", "--verify", "HEAD"),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except OSError, subprocess.TimeoutExpired:
+        return False
+    return proc.returncode == 0 and _GIT_HEX40_RE.fullmatch(proc.stdout.strip().lower()) is not None
+
+
+def _parse_nul_git_stdout(raw_stdout: str) -> frozenset[str]:
+    entries = (tok.strip("/") for tok in raw_stdout.split("\0")[:50_000])
+    return frozenset(p for p in entries if p)
+
+
+def _query_git_tracked_at_ref(resolved_root: Path, git_ref: str) -> tuple[bool, frozenset[str]]:
+    if git_ref == "UNBORN_HEAD":
+        return True, frozenset()
+    if git_ref != "HEAD" and _GIT_HEX40_RE.fullmatch(git_ref) is None:
+        return False, frozenset()
+    try:
+        proc = subprocess.run(
+            (
+                "git",
+                "-C",
+                str(resolved_root),
+                "diff",
+                "-z",
+                "--name-only",
+                "--no-renames",
+                "--end-of-options",
+                _GIT_EMPTY_TREE_SHA1,
+                git_ref,
+            ),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except OSError, subprocess.TimeoutExpired:
+        return False, frozenset()
+    if proc.returncode != 0:
+        return False, frozenset()
+    return True, _parse_nul_git_stdout(proc.stdout)
+
+
+def _query_git_head_prefix_paths(
+    resolved_root: Path,
+    path_prefix: str,
+) -> tuple[bool, frozenset[str]]:
+    try:
+        proc = subprocess.run(
+            (
+                "git",
+                "-C",
+                str(resolved_root),
+                "diff",
+                "-z",
+                "--name-only",
+                "--no-renames",
+                _GIT_EMPTY_TREE_SHA1,
+                "HEAD",
+                "--",
+                path_prefix,
+            ),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except OSError, subprocess.TimeoutExpired:
+        return False, frozenset()
+    if proc.returncode != 0:
+        return False, frozenset()
+    return True, _parse_nul_git_stdout(proc.stdout)
+
+
+def _assert_py_test_module_non_vacuous(resolved_root: Path, rel: str) -> None:
+    if not rel.endswith(".py"):
+        return
+    tree = ast.parse(
+        read_bounded_text(ContainedPath.from_parts(resolved_root, rel)),
+        filename=rel,
+    )
+    has_test = any(
+        isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef) and n.name.startswith("test_")
+        for n in ast.walk(tree)
+    )
+    if not has_test:
+        msg = f"Test module '{rel}' defines zero test_* functions (vacuous RED suite)."
+        raise ValueError(msg)
+
+
+def _is_runnable_test_filename(name: str) -> bool:
+    low = name.lower()
+    if low.endswith(".py"):
+        return low.startswith("test_") or low.endswith("_test.py")
+    if low.endswith((".ts", ".tsx", ".js")):
+        return low.endswith(
+            (".test.ts", ".spec.ts", ".test.tsx", ".spec.tsx", ".test.js", ".spec.js")
+        )
+    return low.endswith(".rs") or low.endswith("_test.go")
+
+
+def _discover_remaining_tests_dir_modules(resolved_root: Path) -> tuple[str, ...]:
+    tests_dir = ContainedPath.from_parts(resolved_root, "tests").resolved_path
+    if not tests_dir.is_dir():
+        return ()
+    found: list[str] = []
+    budget = LoopBudget(max_steps=10_000)
+    for cand in sorted(tests_dir.rglob("*")):
+        budget.tick()
+        if (
+            not cand.is_file()
+            or "__pycache__" in cand.parts
+            or not _is_runnable_test_filename(cand.name)
+        ):
+            continue
+        found.append(cand.relative_to(resolved_root).as_posix())
+    return tuple(found[:512])
+
+
+@jezz_callable
+def resolve_verifiable_permit_test_files(
+    repo_root: Path,
+    test_files: _PathSet,
+    head_sha: IdentifierStr,
+    *,
+    require_surviving: bool,
+) -> tuple[IdentifierStr, ...]:
+    """Partition ``test_files`` against ``head_sha`` and verify non-vacuous surviving suites."""
+    resolved = repo_root.resolve()
+    ordered = sorted(test_files)
+    surviving = [
+        rel for rel in ordered if ContainedPath.from_parts(resolved, rel).resolved_path.is_file()
+    ]
+    surviving_set = set(surviving)
+    absent = [rel for rel in ordered if rel not in surviving_set]
+    if absent:
+        ok, head_tracked = _query_git_tracked_at_ref(resolved, head_sha)
+        tracked = head_tracked if ok else frozenset()
+        unborn_missing = [rel for rel in absent if rel not in tracked]
+        if unborn_missing:
+            msg = (
+                f"Declared test_files {unborn_missing} do not exist on disk yet; "
+                "write all permitted reproduction/property test files before verification."
+            )
+            raise ValueError(msg)
+    if require_surviving and not surviving:
+        msg = (
+            "All declared permit test_files were deleted; at least one surviving test "
+            "module is required when require_red_first=True."
+        )
+        raise ValueError(msg)
+    for rel in surviving:
+        _assert_py_test_module_non_vacuous(resolved, rel)
+    if surviving:
+        return tuple(surviving)
+    return _discover_remaining_tests_dir_modules(resolved)
+
+
+def _check_disk_entry(
+    resolved_root: Path,
+    entry: Path,
+    phase_scope: frozenset[str],
+    is_exempt_fn: Callable[[str, tuple[str, ...]], bool],
+    stack: list[Path],
+) -> bool:
+    if not entry.is_symlink() and entry.is_dir():
+        stack.append(entry)
+        return True
+    rel = entry.relative_to(resolved_root).as_posix()
+    if is_exempt_fn(rel, PurePosixPath(rel).parts):
+        return True
+    return (entry.is_file() or entry.is_symlink()) and rel in phase_scope
+
+
+def _all_disk_children_authorized(
+    resolved_root: Path,
+    target_dir: Path,
+    phase_scope: frozenset[str],
+    is_exempt_fn: Callable[[str, tuple[str, ...]], bool],
+) -> bool:
+    stack: list[Path] = [target_dir]
+    budget = LoopBudget(max_steps=10_000)
+    try:
+        while stack:
+            budget.tick()
+            cur = stack.pop()
+            for entry in sorted(cur.iterdir()):
+                if not _check_disk_entry(resolved_root, entry, phase_scope, is_exempt_fn, stack):
+                    return False
+    except OSError:
+        return False
+    return True
+
+
+def _resolve_contained_dir_if_valid(resolved_root: Path, norm: str) -> tuple[bool, Path | None]:
+    lex_target = resolved_root / norm
+    if lex_target.is_symlink() or lex_target.is_file():
+        return False, None
+    try:
+        contained = ContainedPath.from_parts(resolved_root, norm).resolved_path
+    except ValueError:
+        return False, None
+    if not contained.exists():
+        return True, None
+    return (True, contained) if contained.is_dir() else (False, None)
+
+
+@jezz_callable
+def is_authorized_permit_directory_target(
+    repo_root: Path,
+    rel_posix: IdentifierStr,
+    phase_scope: _PathSet,
+    governed_dir_roots: _PathSet,
+    is_exempt_fn: _ExemptPred,
+) -> bool:
+    """Return True iff directory ``rel_posix`` has 100% disk and HEAD child coverage."""
+    norm = rel_posix.strip("/")
+    parts = PurePosixPath(norm).parts
+    if len(parts) < 2 or norm in governed_dir_roots or parts[0] in {".git", ".venv"}:
+        return False
+    prefix = f"{norm}/"
+    if not any(p.startswith(prefix) for p in phase_scope):
+        return False
+    resolved = repo_root.resolve()
+    valid_dir, existing_dir = _resolve_contained_dir_if_valid(resolved, norm)
+    if not valid_dir:
+        return False
+    if existing_dir is not None and not _all_disk_children_authorized(
+        resolved, existing_dir, phase_scope, is_exempt_fn
+    ):
+        return False
+    if _has_git_head(resolved):
+        ok, head_paths = _query_git_head_prefix_paths(resolved, prefix)
+        if not ok or any(p not in phase_scope for p in head_paths if p.startswith(prefix)):
+            return False
+    return True
+
+
+@jezz_callable
+def classify_git_rm_segment(
+    git_tail: _TokenSeq,
+    sub_idx: NonNegativeInt,
+) -> _SegResult | None:
+    """Classify ``git rm`` under closed flags as a scoped mutation, or ``None`` if not ``rm``."""
+    if sub_idx >= len(git_tail) or git_tail[sub_idx] != "rm":
+        return None
+    if "-C" in git_tail[:sub_idx] or len(git_tail) > 64:
+        return True, non_flag_tokens(git_tail), True
+    pos = extract_spec_positionals(git_tail[sub_idx + 1 :], _GIT_RM_SPEC)
+    if pos is not None and pos and "-" not in pos:
+        return True, pos, False
+    return True, non_flag_tokens(git_tail), True
+
+
+@jezz_callable
+def is_deletion_segment(tokens: _TokenSeq) -> bool:
+    """Return True iff ``tokens`` is a standalone ``rm``, ``rmdir``, or ``git rm`` segment."""
+    rem, bad = strip_benign_env_and_uv_run(tokens)
+    if bad or not rem:
+        return False
+    verb, tail = PurePosixPath(rem[0]).name, rem[1:]
+    if verb in {"rm", "rmdir"}:
+        return True
+    if verb != "git":
+        return False
+    rem_git = tuple(itertools.dropwhile(lambda t: t in {"-P", "--no-pager"}, tail))
+    return bool(rem_git) and rem_git[0] == "rm"
+
+
+def _classify_assayer_init_plugin(rest: Sequence[str], tail: Sequence[str]) -> _SegResult:
+    if tuple(rest) in {("-h",), ("--help",)}:
+        return False, (), False
+    if not matches_ro_flag_spec(rest, _ASSAYER_INIT_PLUGIN_SPEC):
+        return True, non_flag_tokens(tail), True
+    roots = extract_flag_values(rest, frozenset({"--root"}))
+    if len(roots) > 1 or (roots and not roots[0].strip()):
+        return True, non_flag_tokens(tail), True
+    raw_root = roots[0].strip() if roots else "."
+    tgt = (
+        ".agents/plugins/assayer"
+        if raw_root == "."
+        else f"{raw_root.rstrip('/')}/.agents/plugins/assayer"
+    )
+    return True, (tgt,), False
+
+
+@jezz_callable
+def classify_assayer_segment(tail: _TokenSeq) -> _SegResult:
+    """Classify ``assayer`` CLI invocations under a closed positive PreToolUse flag policy."""
+    if tuple(tail) in {("-h",), ("--help",)}:
+        return False, (), False
+    if not tail:
+        return True, (), True
+    sub, rest = tail[0], tail[1:]
+    if (ro_spec := _ASSAYER_RO_SPECS.get(sub)) is not None:
+        return (
+            (False, (), False)
+            if matches_ro_flag_spec(rest, ro_spec)
+            else (
+                True,
+                non_flag_tokens(tail),
+                True,
+            )
+        )
+    if sub == "init-plugin":
+        return _classify_assayer_init_plugin(rest, tail)
+    return True, non_flag_tokens(tail), True
+
+
+@jezz_callable
+def is_gated_assayer_segment(tail: _TokenSeq) -> bool:
+    """Return True iff ``tail`` is ``assayer pr ... --apply`` under closed positive flags."""
+    return (
+        len(tail) >= 2
+        and tail[0] == "pr"
+        and "--apply" in tail[1:]
+        and matches_ro_flag_spec(tail[1:], _ASSAYER_PR_ASK_SPEC)
+    )
+
+
 @jezz_callable
 def run_reload_worker_stdio() -> NonNegativeInt:
     """Execute a single isolated MCP tool invocation from stdin and write JSON to stdout."""
+    from mcp.server.mcpserver.exceptions import ToolError
+
     raw_in = sys.stdin.read(2_000_000)
     req = ReloadWorkerRequest.model_validate_json(raw_in)
     sys.path.insert(0, str(Path(req.package_parent).resolve()))

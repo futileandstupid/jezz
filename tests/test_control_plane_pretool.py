@@ -252,7 +252,7 @@ def test_steward_cli_closed_positive_allowlist(tmp_path: Path) -> None:
         "uv run steward issue steward 7 --format json",
         "uv run steward query ContainedPath --catalog catalog/index.json",
         "uv run steward reconcile --manifest fleet.toml",
-        "uv run steward rollout --tag v0.8.2 --repo alloy --format markdown",
+        "uv run steward rollout --tag v0.8.3 --repo alloy --format markdown",
     ):
         assert classify_shell_command(ro_cmd) == (False, (), False), ro_cmd
         assert is_human_gated_vcs_command(ro_cmd) is False, ro_cmd
@@ -276,7 +276,7 @@ def test_steward_cli_closed_positive_allowlist(tmp_path: Path) -> None:
 
     for ask_cmd in (
         "uv run steward reconcile --apply",
-        "uv run steward rollout --tag v0.8.2 --apply",
+        "uv run steward rollout --tag v0.8.3 --apply",
     ):
         assert is_human_gated_vcs_command(ask_cmd) is True, ask_cmd
         assert _eval_cmd(repo, ask_cmd) == PreToolDecisionKind.ASK, ask_cmd
@@ -342,7 +342,7 @@ def test_jezz_init_sibling_bootstrap_ask_gate(
         "jezz init ../assayer --scaffold python --pre-commit",
         "uv run jezz init ../assayer --scaffold python --pre-commit "
         "--default-model google:gemini-3.8-flash",
-        "uvx --from git+https://github.com/futileandstupid/jezz@v0.8.2 "
+        "uvx --from git+https://github.com/futileandstupid/jezz@v0.8.3 "
         "jezz init ../assayer --scaffold typescript --scope workspace --overwrite",
         "uvx jezz init . --scaffold go",
     ):
