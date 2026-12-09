@@ -23,6 +23,11 @@ from jezz.codes.polyglot.cst import (
     scan_cst_string_hazards,
     scan_deferred_comments,
 )
+from jezz.codes.polyglot.rust_hazards import (
+    RS_RAW_PATH_SINKS,
+    RS_SCOPE_BOUNDARIES,
+    scan_rust_cst_hazards,
+)
 from jezz.codes.polyglot_ir import (
     PolyglotCallable,
     PolyglotImport,
@@ -31,11 +36,6 @@ from jezz.codes.polyglot_ir import (
     PolyglotUnit,
     SupportedLanguage,
     parse_cst_root,
-)
-from jezz.codes.polyglot.rust_hazards import (
-    RS_RAW_PATH_SINKS,
-    RS_SCOPE_BOUNDARIES,
-    scan_rust_cst_hazards,
 )
 from jezz.guards import (
     IdentifierStr,

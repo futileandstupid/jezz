@@ -83,14 +83,16 @@ def test_python_bus_breaker_guard_alignment() -> None:
         "class RunnerPort(Protocol):\n    def run(self) -> int: ...\n\n"
         "@dataclass(frozen=True)\nclass FrozenToken:\n    val: int\n\n"
         "class ServiceEngine:\n    def execute(self) -> int:\n        return 1\n\n"
-        "class MutableState(BaseModel):\n    model_config = STRICT_MUTABLE_CONFIG\n    n: int = 0\n\n"
+        "class MutableState(BaseModel):\n"
+        "    model_config = STRICT_MUTABLE_CONFIG\n    n: int = 0\n\n"
         "class StrictWire(BaseModel):\n    model_config = STRICT_FROZEN_CONFIG\n    k: str\n\n"
         "@jezz_callable\ndef compute(x: int) -> int:\n    return x\n",
     )
     safe_api = parse_source_unit(
         "src/demo/api/entry.py",
         "from demo.core.types import (\n"
-        "    CoreError, FrozenToken, Mode, MutableState, RunnerPort, ServiceEngine, StrictWire, compute\n"
+        "    CoreError, FrozenToken, Mode, MutableState, RunnerPort,\n"
+        "    ServiceEngine, StrictWire, compute,\n"
         ")\n"
         "from jezz.guards import jezz_callable\n\n"
         "@jezz_callable\ndef serve(x: int) -> int:\n"
@@ -111,7 +113,9 @@ def test_python_bus_breaker_guard_alignment() -> None:
         "from demo.core.loose import UnclosedSchema\n\n"
         "def build_loose(x: str) -> UnclosedSchema:\n    return UnclosedSchema(raw=x)\n",
     )
-    assert extract_blueprint((loose_model_core, loose_model_api)).buses[0].has_breaker_guard is False
+    assert (
+        extract_blueprint((loose_model_core, loose_model_api)).buses[0].has_breaker_guard is False
+    )
 
     mut_dc_core = parse_source_unit(
         "src/demo/core/mut_dc.py",
@@ -246,3 +250,11 @@ def test_final_codes_subcompartment_topology_and_blueprint_lvs() -> None:
     assert verify_blueprint_lvs(actual_bp, target_bp).is_lvs_clean is True
 
 
+def test_rust_parser_import_block_canonical_order() -> None:
+    """INV-0179: polyglot/rust.py orders polyglot.rust_hazards before polyglot_ir."""
+    rust_src = read_bounded_text(
+        ContainedPath.from_parts(REPO_ROOT, "src/jezz/codes/polyglot/rust.py")
+    )
+    assert rust_src.index("from jezz.codes.polyglot.rust_hazards") < rust_src.index(
+        "from jezz.codes.polyglot_ir"
+    )

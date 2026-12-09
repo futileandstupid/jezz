@@ -533,6 +533,17 @@
       "contract_symbols": [
         "jezz.codes.blueprint_lvs.verify_blueprint_lvs"
       ]
+    },
+    {
+      "mandate_id": "MND-CODES-RUFF-HYGIENE-01",
+      "title": "Enforce canonical import ordering and 100-column formatting across relocated polyglot modules",
+      "artifact_digest": "309474e77b027200bb1f1856175bc1e93e7e3b4d8d63f212abcbbcbaf77d2459",
+      "invariants": [
+        "INV-0179 (tests.test_codes_subcompartments.test_rust_parser_import_block_canonical_order): Module src/jezz/codes/polyglot/rust.py orders jezz.codes.polyglot.rust_hazards ahead of jezz.codes.polyglot_ir and satisfies Ruff formatting."
+      ],
+      "contract_symbols": [
+        "jezz.codes.polyglot.rust.parse_rust_unit"
+      ]
     }
   ],
   "architectural_notes": [],
