@@ -2,9 +2,13 @@
 
 import os
 import re
+import shutil
 import subprocess
+import sys
+import tarfile
 import textwrap
 import tomllib
+import zipfile
 from pathlib import Path
 
 from hypothesis import given
@@ -297,3 +301,147 @@ def test_property_units_digest_changes_under_any_source_mutation(salt: str) -> N
     baseline = parse_go_unit("calc.go", _SAMPLE_CALC_GO)
     mutated = parse_go_unit("calc.go", f"{_SAMPLE_CALC_GO}\n// {salt}\n")
     assert compute_units_digest((baseline,)) != compute_units_digest((mutated,))
+
+
+def test_release_workflow_oidc_slsa_and_34_symbol_parity() -> None:
+    """INV-018001: release.yml matches Gate 6 34-symbol Z3 proofs, keyless OIDC, and SLSA assets."""
+    root = _repo_root()
+    gate_txt = read_bounded_text(ContainedPath.from_parts(root, ".github/workflows/jbc-gate.yml"))
+    rel_txt = read_bounded_text(ContainedPath.from_parts(root, ".github/workflows/release.yml"))
+    gate_syms = set(re.findall(r"--symbol\s+([A-Za-z0-9_.]+)", gate_txt))
+    rel_syms = set(re.findall(r"--symbol\s+([A-Za-z0-9_.]+)", rel_txt))
+    assert len(gate_syms) >= 34
+    assert rel_syms == gate_syms
+
+    for required_token in (
+        "if: vars.ENABLE_PYPI_PUBLISH == 'true'",
+        "name: pypi",
+        "id-token: write",
+        "uv publish --trusted-publishing always dist/*",
+        "actions/attest-build-provenance@",
+        "dist-npm/*.tgz",
+        "uvx --no-cache --from",
+        "attach-release-assets:",
+        "gh release upload",
+        "SHA256SUMS.txt",
+    ):
+        assert required_token in rel_txt, required_token
+    assert "PYPI_API_TOKEN" not in rel_txt and "TWINE_PASSWORD" not in rel_txt
+
+    getting_started = read_bounded_text(ContainedPath.from_parts(root, "docs/getting-started.md"))
+    cli_ref = read_bounded_text(ContainedPath.from_parts(root, "docs/cli-and-mcp-reference.md"))
+    assert f"jezz-blueprint-{__version__}.tgz" in getting_started
+    assert "gh attestation verify" in getting_started
+    assert "ENABLE_PYPI_PUBLISH" in cli_ref
+
+
+def _assert_clean_archive_members(names: tuple[str, ...], tpl_prefix: str) -> None:
+    forbidden = (
+        "node_modules/",
+        "__pycache__/",
+        ".pytest_cache/",
+        ".mypy_cache/",
+        ".ruff_cache/",
+        ".hypothesis/",
+        "/target/",
+    )
+    bad = [n for n in names if any(tok in n for tok in forbidden)]
+    assert not bad, f"Transient artifacts leaked into distribution: {bad[:5]}"
+    for lang in ("python", "typescript", "rust", "go"):
+        assert any(f"{tpl_prefix}/{lang}/" in n for n in names), (tpl_prefix, lang)
+
+
+def test_hermetic_wheel_and_sdist_exclude_transient_artifacts(tmp_path: Path) -> None:
+    """INV-018002: uv build emits clean wheel/sdist with _templates and hermetic CLI execution."""
+    root = _repo_root()
+    out_dir = ContainedPath.from_parts(tmp_path, "dist_py").resolved_path
+    uv_bin = shutil.which("uv") or "uv"
+    proc = subprocess.run(
+        (uv_bin, "build", "--out-dir", str(out_dir)),
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=90,
+    )
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+
+    whl_path = ContainedPath.from_parts(out_dir, f"jezz-{__version__}-py3-none-any.whl")
+    sdist_path = ContainedPath.from_parts(out_dir, f"jezz-{__version__}.tar.gz")
+    assert whl_path.resolved_path.is_file() and sdist_path.resolved_path.is_file()
+
+    with zipfile.ZipFile(whl_path.resolved_path) as zf:
+        _assert_clean_archive_members(tuple(zf.namelist()), "jezz/_templates")
+        unpack_dir = ContainedPath.from_parts(tmp_path, "wheel_site").resolved_path
+        zf.extractall(unpack_dir)
+    with tarfile.open(sdist_path.resolved_path, "r:gz") as tf:
+        _assert_clean_archive_members(tuple(tf.getnames()), "templates")
+
+    scaf_dir = ContainedPath.from_parts(tmp_path, "hermetic_py_svc").resolved_path
+    driver = (
+        "import pathlib, sys, jezz, jezz.cli; "
+        "assert pathlib.Path(jezz.__file__).resolve().is_relative_to("
+        "pathlib.Path(sys.argv[1]).resolve()); "
+        "raise SystemExit(jezz.cli.main(tuple(sys.argv[2:])))"
+    )
+    env = {**os.environ, "PYTHONPATH": str(unpack_dir)}
+    for cli_args in (
+        ("init", str(scaf_dir), "--scaffold", "python"),
+        ("inspect", str(scaf_dir)),
+        ("prove", str(scaf_dir), "--require-deductive"),
+    ):
+        run = subprocess.run(
+            (sys.executable, "-c", driver, str(unpack_dir), *cli_args),
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        assert run.returncode == 0, f"{cli_args} failed:\n{run.stdout}\n{run.stderr}"
+
+
+def test_blueprint_npm_pack_tarball_entrypoints_and_esm_import(tmp_path: Path) -> None:
+    """INV-018003: npm pack builds clean ./dist/index.{js,d.ts} tarball importable in Node ESM."""
+    root = _repo_root()
+    bp_dir = ContainedPath.from_parts(root, "packages/jezz-blueprint").resolved_path
+    pack_out = ContainedPath.from_parts(tmp_path, "dist_npm").resolved_path
+    pack_out.mkdir(parents=True, exist_ok=True)
+    npm_bin = shutil.which("npm") or "npm"
+    proc = subprocess.run(
+        (npm_bin, "pack", "--pack-destination", str(pack_out)),
+        cwd=bp_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+
+    tgz = ContainedPath.from_parts(pack_out, f"jezz-blueprint-{__version__}.tgz").resolved_path
+    assert tgz.is_file()
+    unpack_npm = ContainedPath.from_parts(tmp_path, "npm_unpacked").resolved_path
+    unpack_npm.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(tgz, "r:gz") as tf:
+        names = set(tf.getnames())
+        tf.extractall(unpack_npm, filter="data")
+    assert {"package/package.json", "package/dist/index.js", "package/dist/index.d.ts"} <= names
+    assert not any("tests/" in n or "src/" in n or "node_modules/" in n for n in names), names
+
+    pkg_nm = ContainedPath.from_parts(unpack_npm, "package/node_modules").resolved_path
+    pkg_nm.symlink_to(ContainedPath.from_parts(bp_dir, "node_modules").resolved_path)
+    node_bin = shutil.which("node") or "node"
+    esm_probe = (
+        'import { BlueprintGraphSchema, renderCadBundle } from "./package/dist/index.js"; '
+        'if (typeof renderCadBundle !== "function" || !BlueprintGraphSchema) process.exit(1);'
+    )
+    esm_run = subprocess.run(
+        (node_bin, "--input-type=module", "-e", esm_probe),
+        cwd=unpack_npm,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert esm_run.returncode == 0, f"{esm_run.stdout}\n{esm_run.stderr}"

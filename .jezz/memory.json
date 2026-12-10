@@ -658,6 +658,19 @@
       "contract_symbols": [
         "classify_shell_command"
       ]
+    },
+    {
+      "mandate_id": "MND-RELEASE-DIST-018",
+      "title": "Harden PyPI OIDC Release Pipeline, Hermetic Wheel/Sdist Smoke Gate, and @jezz/blueprint Tarball Distribution",
+      "artifact_digest": "c1578a10e519870a542f739326a6eb419051715c62afe8bf901f08ee1bae1686",
+      "invariants": [
+        "INV-018001 (test_release_workflow_oidc_slsa_and_34_symbol_parity): release.yml enforces identical 34-symbol Z3 deductive proofs to jbc-gate.yml, attests SLSA build provenance over both dist/* Python distributions and dist-npm/*.tgz @jezz/blueprint tarballs, attaches attested assets plus SHA256SUMS.txt to tagged GitHub Releases, and keeps publish-pypi strictly keyless via OIDC Trusted Publishing under environment pypi.",
+        "INV-018002 (test_hermetic_wheel_and_sdist_exclude_transient_artifacts): uv build produces sdist and wheel distributions containing bundled jezz/_templates for all four languages with zero node_modules, target, or cache entries, and the built wheel executes jezz init --scaffold and jezz inspect hermetically.",
+        "INV-018003 (test_blueprint_npm_pack_tarball_entrypoints_and_esm_import): npm pack on packages/jezz-blueprint builds and packages clean ./dist/index.js and ./dist/index.d.ts entrypoints matching package.json exports with zero test artifacts, and Node.js ESM imports renderCadBundle from the packed tarball."
+      ],
+      "contract_symbols": [
+        "resolve_scaffold_template_dir"
+      ]
     }
   ],
   "architectural_notes": [],

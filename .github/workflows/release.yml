@@ -67,13 +67,29 @@ jobs:
             --symbol compute_cache_hit_ratio \
             --symbol compute_effective_billed_input_tokens \
             --symbol compute_input_cost_savings_ratio \
+            --symbol ProvisionPlan._require_non_empty_specs \
             --symbol resolve_gate_timeout_sec \
             --symbol PceRuntimeBudget.request_limit_for \
             --symbol explain_transition \
             --symbol resolve_compartment_limits \
             --symbol resolve_complexity_limits \
+            --symbol CertificateOfOccupancy._forbid_red_tag_certificate \
+            --symbol GateAttestation._ensure_consistent_exit_code \
+            --symbol DifferentialInspectionReport._validate_unit_accounting \
+            --symbol DifferentialScope._validate_mode_ref_pairing \
             --symbol validate_git_ref \
             --symbol clamp_solver_timeout_ms \
+            --symbol clamp_entailment_timeout_ms \
+            --symbol decrement_projection_depth \
+            --symbol AstCallOrAttrMatcher._require_non_empty_targets \
+            --symbol OracleSuiteVerdict._enforce_pass_consistency \
+            --symbol RubricWeights._enforce_unit_sum \
+            --symbol MandateDependency._reject_self_edge \
+            --symbol StopHookOutput._enforce_continue_reason \
+            --symbol ParsedEnvUri._verify_canonical_form \
+            --symbol ParsedKeychainUri._verify_canonical_form \
+            --symbol ParsedOpUri._verify_canonical_form \
+            --symbol ParsedPassUri._verify_canonical_form \
             --symbol extract_secret_scheme \
             --symbol parse_env_uri \
             --symbol parse_keychain_uri \
@@ -97,23 +113,98 @@ jobs:
           uv run python benchmarks/verify_published_claims.py
           uv run python benchmarks/reproduce_brownfield.py --tier core --strict-metrics
 
-      - name: Build sdist and wheel
+      - name: Build Python sdist/wheel and @jezz/blueprint tarball
         run: |
           uv build
-          ls -lh dist/*.whl dist/*.tar.gz
+          mkdir -p dist-npm
+          npm --prefix packages/jezz-blueprint pack --pack-destination "$PWD/dist-npm"
+          ls -lh dist/*.whl dist/*.tar.gz dist-npm/*.tgz
 
-      - name: Attest SLSA build provenance for distributions
+      - name: Verify hermetic wheel uvx execution & @jezz/blueprint tarball layout
+        env:
+          RELEASE_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          EXPECTED_VER="${RELEASE_REF_NAME#v}"
+          WHEEL_PATH="$PWD/dist/jezz-${EXPECTED_VER}-py3-none-any.whl"
+          TGZ_PATH="$PWD/dist-npm/jezz-blueprint-${EXPECTED_VER}.tgz"
+          test -f "$WHEEL_PATH"
+          test -f "$TGZ_PATH"
+          if unzip -Z1 "$WHEEL_PATH" | grep -Eq '(node_modules/|__pycache__/|\.pytest_cache/)'; then
+            echo "Transient artifacts leaked into wheel '$WHEEL_PATH'." >&2
+            exit 1
+          fi
+          tar -tzf "$TGZ_PATH" | grep -qx "package/dist/index.js"
+          tar -tzf "$TGZ_PATH" | grep -qx "package/dist/index.d.ts"
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          (
+            cd "$SMOKE_DIR"
+            uvx --no-cache --from "$WHEEL_PATH" jezz init "$SMOKE_DIR/py_svc" --scaffold python
+            uvx --no-cache --from "$WHEEL_PATH" jezz inspect "$SMOKE_DIR/py_svc"
+            uvx --no-cache --from "$WHEEL_PATH" jezz prove "$SMOKE_DIR/py_svc" --require-deductive
+          )
+
+      - name: Attest SLSA build provenance for Python and @jezz/blueprint distributions
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: "dist/*"
+          subject-path: |
+            dist/*
+            dist-npm/*.tgz
 
-      - name: Upload SLSA-attested distributions
+      - name: Upload SLSA-attested Python distributions
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-package-distributions
           path: dist/
           if-no-files-found: error
           retention-days: 7
+
+      - name: Upload SLSA-attested @jezz/blueprint tarball
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: blueprint-npm-tarball
+          path: dist-npm/
+          if-no-files-found: error
+          retention-days: 7
+
+  attach-release-assets:
+    name: Attach SLSA-Attested Distributions to GitHub Release
+    needs: build-dist
+    runs-on: ubuntu-latest
+    environment:
+      name: release
+    permissions:
+      contents: write
+    steps:
+      - name: Download SLSA-attested Python distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-package-distributions
+          path: release-assets/
+
+      - name: Download SLSA-attested @jezz/blueprint tarball
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: blueprint-npm-tarball
+          path: release-assets/
+
+      - name: Generate SHA256SUMS.txt and attach assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          (
+            cd release-assets
+            sha256sum *.whl *.tar.gz *.tgz > SHA256SUMS.txt
+          )
+          if ! gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --repo "$GH_REPO" --verify-tag \
+              --title "jezz $RELEASE_TAG" --generate-notes
+          fi
+          gh release upload "$RELEASE_TAG" release-assets/* --repo "$GH_REPO" --clobber
 
   publish-pypi:
     name: Publish to PyPI (Trusted Publisher)
