@@ -252,7 +252,7 @@ def test_steward_cli_closed_positive_allowlist(tmp_path: Path) -> None:
         "uv run steward issue steward 7 --format json",
         "uv run steward query ContainedPath --catalog catalog/index.json",
         "uv run steward reconcile --manifest fleet.toml",
-        "uv run steward rollout --tag v0.8.5 --repo alloy --format markdown",
+        "uv run steward rollout --tag v0.9.0 --repo alloy --format markdown",
     ):
         assert classify_shell_command(ro_cmd) == (False, (), False), ro_cmd
         assert is_human_gated_vcs_command(ro_cmd) is False, ro_cmd
@@ -276,7 +276,7 @@ def test_steward_cli_closed_positive_allowlist(tmp_path: Path) -> None:
 
     for ask_cmd in (
         "uv run steward reconcile --apply",
-        "uv run steward rollout --tag v0.8.5 --apply",
+        "uv run steward rollout --tag v0.9.0 --apply",
     ):
         assert is_human_gated_vcs_command(ask_cmd) is True, ask_cmd
         assert _eval_cmd(repo, ask_cmd) == PreToolDecisionKind.ASK, ask_cmd
@@ -342,7 +342,7 @@ def test_jezz_init_sibling_bootstrap_ask_gate(
         "jezz init ../assayer --scaffold python --pre-commit",
         "uv run jezz init ../assayer --scaffold python --pre-commit "
         "--default-model google:gemini-3.8-flash",
-        "uvx --from git+https://github.com/futileandstupid/jezz@v0.8.5 "
+        "uvx --from git+https://github.com/futileandstupid/jezz@v0.9.0 "
         "jezz init ../assayer --scaffold typescript --scope workspace --overwrite",
         "uvx jezz init . --scaffold go",
     ):
@@ -372,12 +372,41 @@ def test_jezz_init_sibling_bootstrap_ask_gate(
         assert _eval_cmd(repo, bad_init) == PreToolDecisionKind.DENY, bad_init
 
 
+def test_jezz_permit_segment_readonly_spec_and_chaining(tmp_path: Path) -> None:
+    """INV-090001: jezz permit --help and status|verify-red|seal classify per segment."""
+    repo = _seed_ws(tmp_path)
+    for ro_permit in (
+        "jezz permit --help",
+        "uv run jezz permit -h",
+        "uv run jezz permit status .",
+        "uv run jezz permit status . --format json && git status -s",
+        "uv run jezz permit verify-red . --timeout-sec 180 && git diff --stat",
+        "jezz permit seal . --timeout-sec 300 --permit .jezz/permit.json --format markdown",
+        "jezz permit status --help",
+    ):
+        assert classify_shell_command(ro_permit) == (False, (), False), ro_permit
+        assert _eval_cmd(repo, ro_permit) == PreToolDecisionKind.ALLOW, ro_permit
+
+    for deny_permit in (
+        "jezz permit",
+        "uv run jezz permit status . --evil-flag",
+        "uv run jezz permit status . extra_second_pos",
+        "uv run jezz permit verify-red --unknown-opt 1",
+        "uv run jezz permit open . --mandate m.json && git status",
+    ):
+        is_mut, _, unscoped = classify_shell_command(deny_permit)
+        assert is_mut and unscoped, deny_permit
+        assert _eval_cmd(repo, deny_permit) == PreToolDecisionKind.DENY, deny_permit
+
+
 @given(
     bad_flag=st.from_regex(r"--x-[a-z0-9]{3,12}", fullmatch=True),
 )
 @settings(max_examples=25, deadline=None)
 def test_property_arbitrary_steward_and_init_flags_fail_closed(bad_flag: str) -> None:
-    """Property: Unknown flags on steward CLI and jezz init fail closed to mutating/unscoped."""
+    """Property: Unknown flags on steward CLI, jezz permit, and jezz init fail closed."""
     is_mut, _, unscoped = classify_shell_command(f"uv run steward status {bad_flag}")
     assert is_mut and unscoped
+    p_mut, _, p_unscoped = classify_shell_command(f"uv run jezz permit status . {bad_flag}")
+    assert p_mut and p_unscoped
     assert is_bootstrap_init_shell_cmd(f"uv run jezz init ../assayer {bad_flag}") is False

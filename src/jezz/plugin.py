@@ -124,20 +124,14 @@ _GH_REPO_CREATE_SPEC: Final[ShellRoSpec] = build_ro_spec(
     "-d --description -h --homepage -s --source -r --remote "
     "-g --gitignore -l --license -t --team -p --template",
 )
-_STEWARD_STATUS_SPEC: Final[ShellRoSpec] = build_ro_spec(
-    "-h --help", "--manifest --format", allow_pos=False
-)
+_STEWARD_STATUS_SPEC = build_ro_spec("-h --help", "--manifest --format", allow_pos=False)
 _STEWARD_ISSUES_SPEC: Final[ShellRoSpec] = build_ro_spec(
     "-h --help", "--manifest --repo --label --format", allow_pos=False
 )
-_STEWARD_ISSUE_SPEC: Final[ShellRoSpec] = build_ro_spec("-h --help", "--manifest --format")
-_STEWARD_QUERY_SPEC: Final[ShellRoSpec] = build_ro_spec("-h --help", "--catalog --format")
-_STEWARD_RECONCILE_RO_SPEC: Final[ShellRoSpec] = build_ro_spec(
-    "-h --help", "--manifest --format", allow_pos=False
-)
-_STEWARD_RECONCILE_ASK_SPEC: Final[ShellRoSpec] = build_ro_spec(
-    "--apply", "--manifest --format", allow_pos=False
-)
+_STEWARD_ISSUE_SPEC = build_ro_spec("-h --help", "--manifest --format")
+_STEWARD_QUERY_SPEC = build_ro_spec("-h --help", "--catalog --format")
+_STEWARD_RECONCILE_RO_SPEC = build_ro_spec("-h --help", "--manifest --format", allow_pos=False)
+_STEWARD_RECONCILE_ASK_SPEC = build_ro_spec("--apply", "--manifest --format", allow_pos=False)
 _STEWARD_ROLLOUT_RO_SPEC: Final[ShellRoSpec] = build_ro_spec(
     "-h --help", "--manifest --target-repo --tag --repo --sibling-root --format", allow_pos=False
 )
@@ -147,13 +141,12 @@ _STEWARD_ROLLOUT_ASK_SPEC: Final[ShellRoSpec] = build_ro_spec(
 _STEWARD_INDEX_SPEC: Final[ShellRoSpec] = build_ro_spec(
     "", "--manifest --repo --sibling-root --format", allow_pos=False
 )
-_STEWARD_SEAL_SPEC: Final[ShellRoSpec] = build_ro_spec(
-    "", "--dossier --blueprint --format", allow_pos=False
-)
+_STEWARD_SEAL_SPEC = build_ro_spec("", "--dossier --blueprint --format", allow_pos=False)
 _JEZZ_INIT_SPEC: Final[ShellRoSpec] = build_ro_spec(
     "--pre-commit --no-pyproject --overwrite",
     "--scaffold --plugin-scope --scope --default-model --format",
 )
+_JEZZ_PERMIT_RO_SPEC = build_ro_spec("-h --help", "--format --timeout-sec --permit")
 
 
 class WorkspaceMcpToolPolicy(BaseModel):
@@ -241,12 +234,25 @@ def _classify_codes_learn(sub: str, rest: Sequence[str]) -> tuple[bool, tuple[st
     return True, (".jezz/learnings.json",), True
 
 
+def _classify_jezz_permit(rest: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
+    if _is_help_only(rest):
+        return False, (), False
+    pos = (
+        extract_spec_positionals(rest[1:], _JEZZ_PERMIT_RO_SPEC)
+        if (rest and rest[0] in _PERMIT_READONLY_SUBCOMMANDS)
+        else None
+    )
+    return _ro_unless(pos is None or len(pos) > 1, rest)
+
+
 def _classify_jezz(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]:
     if not tail or tail[0] in {"-h", "--help", "--version"}:
         return False, (), False
     sub, rest = tail[0], tail[1:]
     if sub in {"inspect", "prove", "audit"}:
         return False, (), False
+    if sub == "permit":
+        return _classify_jezz_permit(rest)
     if sub == "blueprint":
         outs = extract_flag_values(rest, frozenset({"--write-html", "--write-json"}))
         return (True, outs, False) if outs else (False, (), False)
@@ -754,19 +760,6 @@ def classify_shell_command(cmd_line: BoundedText) -> tuple[bool, tuple[BoundedTe
     segments, redirects, lex_unscoped = lex_shell_pipeline(normalized)
     if not segments and not redirects:
         return lex_unscoped, (), lex_unscoped
-    jezz_rem = (
-        None
-        if (lex_unscoped or redirects or len(segments) != 1)
-        else _single_jezz_sub_tokens(stripped)
-    )
-    if (
-        jezz_rem is not None
-        and len(jezz_rem) >= 3
-        and jezz_rem[1] == "permit"
-        and jezz_rem[2] in _PERMIT_READONLY_SUBCOMMANDS
-    ):
-        return False, (), False
-
     overflow = len(segments) > 64
     targets: list[str] = list(redirects)
     is_mutating = bool(redirects) or lex_unscoped or overflow
@@ -834,15 +827,14 @@ class WorkspaceInitReport(BaseModel):
     @jezz_callable
     def to_markdown(self) -> BoundedText:
         """Render a concise Markdown summary of ``jezz init`` actions."""
+        scaf = (
+            [f"- **Scaffold Template:** `{self.scaffold_applied}`"] if self.scaffold_applied else []
+        )
         lines = [
             f"# Jezz Workspace Initialization — `{self.repo_root.name}`",
             f"- **Workspace Root:** `{self.repo_root}`",
             f"- **Plugin Scope:** `{self.plugin_scope}`",
-            *(
-                [f"- **Scaffold Template:** `{self.scaffold_applied}`"]
-                if self.scaffold_applied
-                else []
-            ),
+            *scaf,
             f"- **Jezz Executable:** `{self.jezz_executable}`",
             f"- **`pyproject.toml` Updated:** `{self.pyproject_updated}`",
             f"- **Git Pre-Commit Installed:** `{self.pre_commit_installed}`",

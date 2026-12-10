@@ -300,3 +300,26 @@ def test_property_go_root_internal_visibility_vs_cross_service_breach(pkg_slug: 
     hits = check_cog_006((svc_breach,))
     assert len(hits) == 1
     assert hits[0].code_id == "JBC-COG-006"
+
+
+def test_starter_template_workflow_action_pins_v090() -> None:
+    """INV-090002: Bundled starter templates pin jezz@v0.9.0 and Dependabot action bumps."""
+    expected_workflow_pins: dict[ScaffoldTemplate, tuple[str, ...]] = {
+        ScaffoldTemplate.PYTHON: ("uses: astral-sh/setup-uv@v10.4.2",),
+        ScaffoldTemplate.TYPESCRIPT: ("uses: actions/setup-node@v7",),
+        ScaffoldTemplate.GO: ("uses: actions/setup-go@v7",),
+        ScaffoldTemplate.RUST: ("uses: dtolnay/rust-toolchain@stable",),
+    }
+    for template, extra_pins in expected_workflow_pins.items():
+        tpl_dir = resolve_scaffold_template_dir(template)
+        wf_txt = read_bounded_text(
+            ContainedPath.from_parts(tpl_dir, ".github/workflows/jbc-gate.yml")
+        )
+        assert "uses: futileandstupid/jezz@v0.9.0" in wf_txt, template
+        assert "futileandstupid/jezz@v0.8.5" not in wf_txt, template
+        for pin in extra_pins:
+            assert pin in wf_txt, (template, pin)
+        for doc_rel in ("README.md", "AGENTS.md"):
+            doc_txt = read_bounded_text(ContainedPath.from_parts(tpl_dir, doc_rel))
+            assert "jezz@v0.9.0" in doc_txt, (template, doc_rel)
+            assert "jezz@v0.8.5" not in doc_txt, (template, doc_rel)
