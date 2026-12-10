@@ -11,8 +11,8 @@
 - **Go Vet & `testing/quick` Property Suite:**
   `go vet ./... && go test ./...`
 - **JBC Edition 1.3 Static Inspection:**
-  `uvx --from git+https://github.com/futileandstupid/jezz@v0.8.5 jezz inspect .`
+  `uvx --from git+https://github.com/futileandstupid/jezz@v0.9.0 jezz inspect .`
 - **Z3 Deductive Contract Proof Discharge:**
-  `uvx --from git+https://github.com/futileandstupid/jezz@v0.8.5 jezz prove . --require-deductive`
+  `uvx --from git+https://github.com/futileandstupid/jezz@v0.9.0 jezz prove . --require-deductive`
 - **Blueprint CAD & LVS Equivalence Gate (Refresh `blueprint.json` When Modifying Boundaries):**
-  `uvx --from git+https://github.com/futileandstupid/jezz@v0.8.5 jezz blueprint . --verify-target blueprint.json`
+  `uvx --from git+https://github.com/futileandstupid/jezz@v0.9.0 jezz blueprint . --verify-target blueprint.json`

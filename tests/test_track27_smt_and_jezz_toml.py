@@ -476,7 +476,7 @@ def test_jezz_toml_precedence_and_self_hosted_smt_report(tmp_path: Path) -> None
     self_units = discover_workspace_units(REPO_ROOT)
     self_rep = prove_workspace_contracts(self_units)
     assert not self_rep.has_failures
-    assert self_rep.proved_deductive_count >= 1
+    assert self_rep.proved_deductive_count >= 33
 
 
 def test_polyglot_branching_expressions_and_dossier_smt_failure(tmp_path: Path) -> None:

@@ -629,6 +629,35 @@
       "contract_symbols": [
         "jezz.__version__"
       ]
+    },
+    {
+      "mandate_id": "MND-SMT-MODULAR-016",
+      "title": "Two-Phase Topological SMT Callee Summaries and Closed Polyglot Record Projection",
+      "artifact_digest": "7551b80ab18caaa3c432179961d3c11b6d09a18d55fa1a8887e337e6dc1085d5",
+      "invariants": [
+        "INV-016001 (test_modular_callee_summary_soundness_and_anti_bootstrapping): Across Python, TypeScript, Rust, and Go, a call site inside caller g assumes callee f postcondition Q_f iff f lies in a strictly lower Tarjan topological stratum with status PROVED_DEDUCTIVE and Z3 proves call-site precondition entailment UNSAT(P_g and Gamma and not P_f).",
+        "INV-016002 (test_weak_summary_witness_filter_and_global_assert_safety): Global SmtAssert safety holds even when followed by SmtAssume, and any SAT model on an obligation with summary Skolem symbols validates candidate inputs against lowered callee body statements so weak callee summaries downgrade to UNPROVED_OPAQUE with zero spurious counterexamples.",
+        "INV-016003 (test_closed_vs_mutable_polyglot_record_projection): Field reads up to depth 3 lower into bounded Z3 scalar variables iff record types and bindings are statically immutable across Python frozen BaseModel or frozen dataclass or NamedTuple, TypeScript readonly Zod or readonly interfaces, Rust non-mut structs without interior mutability, and Go non-mutated non-escaped value structs.",
+        "INV-016004 (test_self_hosted_deductive_lift_and_non_opacification): Cross-module TypeAlias and ModelClassSpec propagation synthesizes zero new UNPROVED_OPAQUE obligations on uncontracted callables while lifting self-hosted PROVED_DEDUCTIVE obligations on jezz to at least 33 with zero vacuous contracts and zero counterexamples."
+      ],
+      "contract_symbols": [
+        "prove_workspace_contracts",
+        "discharge_obligation",
+        "extract_workspace_obligations"
+      ]
+    },
+    {
+      "mandate_id": "MND-RELEASE-V090-01",
+      "title": "Consolidate jezz permit PreTool Classification, Sync Starter Templates, and Release v0.9.0",
+      "artifact_digest": "badb2275ef27b991e0ac3e6842c9b8762ca30ed46d10267e05788dfd870892a0",
+      "invariants": [
+        "INV-090001 (test_jezz_permit_segment_readonly_spec_and_chaining): classify_shell_command classifies jezz permit --help, jezz permit -h, and single-segment or chained jezz permit status, verify-red, and seal invocations with closed positive flags (--format, --timeout-sec, --permit, and at most 1 positional path) as read-only while rejecting unknown flags and jezz permit open.",
+        "INV-090002 (test_starter_template_workflow_action_pins_v090): Bundled starter template workflows pin futileandstupid/jezz@v0.9.0 alongside astral-sh/setup-uv@v10.4.2 in Python, actions/setup-node@v7 in TypeScript, and actions/setup-go@v7 in Go.",
+        "INV-090003 (test_release_version_and_pyproject_metadata_parity): Package metadata across pyproject.toml, jezz.__version__, SERVER_VERSION, CITATION.cff, and packages/jezz-blueprint/package.json aligns at 0.9.0."
+      ],
+      "contract_symbols": [
+        "classify_shell_command"
+      ]
     }
   ],
   "architectural_notes": [],

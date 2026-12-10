@@ -80,13 +80,29 @@ jobs:
             --symbol compute_cache_hit_ratio \
             --symbol compute_effective_billed_input_tokens \
             --symbol compute_input_cost_savings_ratio \
+            --symbol ProvisionPlan._require_non_empty_specs \
             --symbol resolve_gate_timeout_sec \
             --symbol PceRuntimeBudget.request_limit_for \
             --symbol explain_transition \
             --symbol resolve_compartment_limits \
             --symbol resolve_complexity_limits \
+            --symbol CertificateOfOccupancy._forbid_red_tag_certificate \
+            --symbol GateAttestation._ensure_consistent_exit_code \
+            --symbol DifferentialInspectionReport._validate_unit_accounting \
+            --symbol DifferentialScope._validate_mode_ref_pairing \
             --symbol validate_git_ref \
             --symbol clamp_solver_timeout_ms \
+            --symbol clamp_entailment_timeout_ms \
+            --symbol decrement_projection_depth \
+            --symbol AstCallOrAttrMatcher._require_non_empty_targets \
+            --symbol OracleSuiteVerdict._enforce_pass_consistency \
+            --symbol RubricWeights._enforce_unit_sum \
+            --symbol MandateDependency._reject_self_edge \
+            --symbol StopHookOutput._enforce_continue_reason \
+            --symbol ParsedEnvUri._verify_canonical_form \
+            --symbol ParsedKeychainUri._verify_canonical_form \
+            --symbol ParsedOpUri._verify_canonical_form \
+            --symbol ParsedPassUri._verify_canonical_form \
             --symbol extract_secret_scheme \
             --symbol parse_env_uri \
             --symbol parse_keychain_uri \

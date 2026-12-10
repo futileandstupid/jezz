@@ -50,8 +50,8 @@
       "wall_rating": "compartment_wall",
       "module_count": 20,
       "max_modules": 35,
-      "public_symbol_count": 408,
-      "breaker_count": 355,
+      "public_symbol_count": 438,
+      "breaker_count": 374,
       "topological_rank": 1,
       "redline_status": "existing"
     },
@@ -8031,6 +8031,12 @@
       "guard_kind": "strict_schema"
     },
     {
+      "breaker_id": "jezz/codes::cb:SummaryCallSpec",
+      "room_id": "jezz/codes",
+      "symbol_name": "SummaryCallSpec",
+      "guard_kind": "strict_schema"
+    },
+    {
       "breaker_id": "jezz/codes::cb:SymbolGraphEntry",
       "room_id": "jezz/codes",
       "symbol_name": "SymbolGraphEntry",
@@ -8091,12 +8097,6 @@
       "guard_kind": "jezz_callable"
     },
     {
-      "breaker_id": "jezz/codes::cb:apply_field_call_kwargs",
-      "room_id": "jezz/codes",
-      "symbol_name": "apply_field_call_kwargs",
-      "guard_kind": "jezz_callable"
-    },
-    {
       "breaker_id": "jezz/codes::cb:assemble_inspection_report",
       "room_id": "jezz/codes",
       "symbol_name": "assemble_inspection_report",
@@ -8145,15 +8145,27 @@
       "guard_kind": "jezz_callable"
     },
     {
-      "breaker_id": "jezz/codes::cb:build_model_ctor_return_stmts",
+      "breaker_id": "jezz/codes::cb:build_poly_call_aliases",
       "room_id": "jezz/codes",
-      "symbol_name": "build_model_ctor_return_stmts",
+      "symbol_name": "build_poly_call_aliases",
+      "guard_kind": "jezz_callable"
+    },
+    {
+      "breaker_id": "jezz/codes::cb:build_poly_workspace_records",
+      "room_id": "jezz/codes",
+      "symbol_name": "build_poly_workspace_records",
       "guard_kind": "jezz_callable"
     },
     {
       "breaker_id": "jezz/codes::cb:build_pure_helper_spec",
       "room_id": "jezz/codes",
       "symbol_name": "build_pure_helper_spec",
+      "guard_kind": "jezz_callable"
+    },
+    {
+      "breaker_id": "jezz/codes::cb:build_py_call_aliases",
+      "room_id": "jezz/codes",
+      "symbol_name": "build_py_call_aliases",
       "guard_kind": "jezz_callable"
     },
     {
@@ -8172,6 +8184,18 @@
       "breaker_id": "jezz/codes::cb:build_unicode_alphabet_map",
       "room_id": "jezz/codes",
       "symbol_name": "build_unicode_alphabet_map",
+      "guard_kind": "jezz_callable"
+    },
+    {
+      "breaker_id": "jezz/codes::cb:build_unit_poly_call_aliases",
+      "room_id": "jezz/codes",
+      "symbol_name": "build_unit_poly_call_aliases",
+      "guard_kind": "jezz_callable"
+    },
+    {
+      "breaker_id": "jezz/codes::cb:build_unit_py_call_aliases",
+      "room_id": "jezz/codes",
+      "symbol_name": "build_unit_py_call_aliases",
       "guard_kind": "jezz_callable"
     },
     {
@@ -8475,6 +8499,12 @@
       "guard_kind": "jezz_callable"
     },
     {
+      "breaker_id": "jezz/codes::cb:clamp_entailment_timeout_ms",
+      "room_id": "jezz/codes",
+      "symbol_name": "clamp_entailment_timeout_ms",
+      "guard_kind": "jezz_callable"
+    },
+    {
       "breaker_id": "jezz/codes::cb:clamp_solver_timeout_ms",
       "room_id": "jezz/codes",
       "symbol_name": "clamp_solver_timeout_ms",
@@ -8490,6 +8520,12 @@
       "breaker_id": "jezz/codes::cb:class_has_self_mutator",
       "room_id": "jezz/codes",
       "symbol_name": "class_has_self_mutator",
+      "guard_kind": "jezz_callable"
+    },
+    {
+      "breaker_id": "jezz/codes::cb:classify_cls_frozen_mode",
+      "room_id": "jezz/codes",
+      "symbol_name": "classify_cls_frozen_mode",
       "guard_kind": "jezz_callable"
     },
     {
@@ -8529,15 +8565,15 @@
       "guard_kind": "jezz_callable"
     },
     {
-      "breaker_id": "jezz/codes::cb:collect_local_shadowed_names",
+      "breaker_id": "jezz/codes::cb:collect_immutable_poly_record_param",
       "room_id": "jezz/codes",
-      "symbol_name": "collect_local_shadowed_names",
+      "symbol_name": "collect_immutable_poly_record_param",
       "guard_kind": "jezz_callable"
     },
     {
-      "breaker_id": "jezz/codes::cb:collect_model_param_bindings",
+      "breaker_id": "jezz/codes::cb:collect_local_shadowed_names",
       "room_id": "jezz/codes",
-      "symbol_name": "collect_model_param_bindings",
+      "symbol_name": "collect_local_shadowed_names",
       "guard_kind": "jezz_callable"
     },
     {
@@ -8556,6 +8592,12 @@
       "breaker_id": "jezz/codes::cb:collect_per_unit_discrepancies",
       "room_id": "jezz/codes",
       "symbol_name": "collect_per_unit_discrepancies",
+      "guard_kind": "jezz_callable"
+    },
+    {
+      "breaker_id": "jezz/codes::cb:collect_py_call_targets",
+      "room_id": "jezz/codes",
+      "symbol_name": "collect_py_call_targets",
       "guard_kind": "jezz_callable"
     },
     {
@@ -8685,6 +8727,12 @@
       "guard_kind": "jezz_callable"
     },
     {
+      "breaker_id": "jezz/codes::cb:concat_smt_strings",
+      "room_id": "jezz/codes",
+      "symbol_name": "concat_smt_strings",
+      "guard_kind": "jezz_callable"
+    },
+    {
       "breaker_id": "jezz/codes::cb:contains_credential_literal",
       "room_id": "jezz/codes",
       "symbol_name": "contains_credential_literal",
@@ -8703,6 +8751,12 @@
       "guard_kind": "jezz_callable"
     },
     {
+      "breaker_id": "jezz/codes::cb:decrement_projection_depth",
+      "room_id": "jezz/codes",
+      "symbol_name": "decrement_projection_depth",
+      "guard_kind": "jezz_callable"
+    },
+    {
       "breaker_id": "jezz/codes::cb:detect_hazard_triggers",
       "room_id": "jezz/codes",
       "symbol_name": "detect_hazard_triggers",
@@ -8712,6 +8766,12 @@
       "breaker_id": "jezz/codes::cb:detect_unit_triggers",
       "room_id": "jezz/codes",
       "symbol_name": "detect_unit_triggers",
+      "guard_kind": "jezz_callable"
+    },
+    {
+      "breaker_id": "jezz/codes::cb:discharge_modular_strata",
+      "room_id": "jezz/codes",
+      "symbol_name": "discharge_modular_strata",
       "guard_kind": "jezz_callable"
     },
     {
@@ -8745,6 +8805,12 @@
       "guard_kind": "jezz_callable"
     },
     {
+      "breaker_id": "jezz/codes::cb:enrich_py_workspace_models",
+      "room_id": "jezz/codes",
+      "symbol_name": "enrich_py_workspace_models",
+      "guard_kind": "jezz_callable"
+    },
+    {
       "breaker_id": "jezz/codes::cb:eval_python_const_str",
       "room_id": "jezz/codes",
       "symbol_name": "eval_python_const_str",
@@ -8760,6 +8826,12 @@
       "breaker_id": "jezz/codes::cb:evaluate_custom_registry",
       "room_id": "jezz/codes",
       "symbol_name": "evaluate_custom_registry",
+      "guard_kind": "jezz_callable"
+    },
+    {
+      "breaker_id": "jezz/codes::cb:exec_smt_stmts",
+      "room_id": "jezz/codes",
+      "symbol_name": "exec_smt_stmts",
       "guard_kind": "jezz_callable"
     },
     {
@@ -8847,6 +8919,12 @@
       "guard_kind": "jezz_callable"
     },
     {
+      "breaker_id": "jezz/codes::cb:extract_model_field_spec",
+      "room_id": "jezz/codes",
+      "symbol_name": "extract_model_field_spec",
+      "guard_kind": "jezz_callable"
+    },
+    {
       "breaker_id": "jezz/codes::cb:extract_npm_package_root",
       "room_id": "jezz/codes",
       "symbol_name": "extract_npm_package_root",
@@ -8874,6 +8952,12 @@
       "breaker_id": "jezz/codes::cb:extract_polyglot_unit_obligations",
       "room_id": "jezz/codes",
       "symbol_name": "extract_polyglot_unit_obligations",
+      "guard_kind": "jezz_callable"
+    },
+    {
+      "breaker_id": "jezz/codes::cb:extract_polyglot_unit_with_context",
+      "room_id": "jezz/codes",
+      "symbol_name": "extract_polyglot_unit_with_context",
       "guard_kind": "jezz_callable"
     },
     {
@@ -8967,15 +9051,9 @@
       "guard_kind": "jezz_callable"
     },
     {
-      "breaker_id": "jezz/codes::cb:fold_guarded_helper_stmts",
+      "breaker_id": "jezz/codes::cb:fold_binary_chain",
       "room_id": "jezz/codes",
-      "symbol_name": "fold_guarded_helper_stmts",
-      "guard_kind": "jezz_callable"
-    },
-    {
-      "breaker_id": "jezz/codes::cb:fold_straight_line_stmts",
-      "room_id": "jezz/codes",
-      "symbol_name": "fold_straight_line_stmts",
+      "symbol_name": "fold_binary_chain",
       "guard_kind": "jezz_callable"
     },
     {
@@ -9039,9 +9117,21 @@
       "guard_kind": "jezz_callable"
     },
     {
+      "breaker_id": "jezz/codes::cb:instantiate_verified_summary_call",
+      "room_id": "jezz/codes",
+      "symbol_name": "instantiate_verified_summary_call",
+      "guard_kind": "jezz_callable"
+    },
+    {
       "breaker_id": "jezz/codes::cb:is_abstract_or_overload",
       "room_id": "jezz/codes",
       "symbol_name": "is_abstract_or_overload",
+      "guard_kind": "jezz_callable"
+    },
+    {
+      "breaker_id": "jezz/codes::cb:is_after_model_validator_fn",
+      "room_id": "jezz/codes",
+      "symbol_name": "is_after_model_validator_fn",
       "guard_kind": "jezz_callable"
     },
     {
@@ -9243,6 +9333,12 @@
       "guard_kind": "jezz_callable"
     },
     {
+      "breaker_id": "jezz/codes::cb:lower_poly_expr_with_summaries",
+      "room_id": "jezz/codes",
+      "symbol_name": "lower_poly_expr_with_summaries",
+      "guard_kind": "jezz_callable"
+    },
+    {
       "breaker_id": "jezz/codes::cb:lower_py_callable_frame",
       "room_id": "jezz/codes",
       "symbol_name": "lower_py_callable_frame",
@@ -9405,6 +9501,12 @@
       "guard_kind": "jezz_callable"
     },
     {
+      "breaker_id": "jezz/codes::cb:prove_entailment_z3",
+      "room_id": "jezz/codes",
+      "symbol_name": "prove_entailment_z3",
+      "guard_kind": "jezz_callable"
+    },
+    {
       "breaker_id": "jezz/codes::cb:prove_obligations",
       "room_id": "jezz/codes",
       "symbol_name": "prove_obligations",
@@ -9489,6 +9591,18 @@
       "guard_kind": "jezz_callable"
     },
     {
+      "breaker_id": "jezz/codes::cb:resolve_model_ctor_fields",
+      "room_id": "jezz/codes",
+      "symbol_name": "resolve_model_ctor_fields",
+      "guard_kind": "jezz_callable"
+    },
+    {
+      "breaker_id": "jezz/codes::cb:resolve_poly_type_spec",
+      "room_id": "jezz/codes",
+      "symbol_name": "resolve_poly_type_spec",
+      "guard_kind": "jezz_callable"
+    },
+    {
       "breaker_id": "jezz/codes::cb:resolve_polyglot_import_target",
       "room_id": "jezz/codes",
       "symbol_name": "resolve_polyglot_import_target",
@@ -9564,6 +9678,12 @@
       "breaker_id": "jezz/codes::cb:scan_typescript_cst_hazards",
       "room_id": "jezz/codes",
       "symbol_name": "scan_typescript_cst_hazards",
+      "guard_kind": "jezz_callable"
+    },
+    {
+      "breaker_id": "jezz/codes::cb:seal_proof_report",
+      "room_id": "jezz/codes",
+      "symbol_name": "seal_proof_report",
       "guard_kind": "jezz_callable"
     },
     {
@@ -9654,12 +9774,6 @@
       "breaker_id": "jezz/codes::cb:unwrap_instance_guarded_name",
       "room_id": "jezz/codes",
       "symbol_name": "unwrap_instance_guarded_name",
-      "guard_kind": "jezz_callable"
-    },
-    {
-      "breaker_id": "jezz/codes::cb:unwrap_optional_type_node",
-      "room_id": "jezz/codes",
-      "symbol_name": "unwrap_optional_type_node",
       "guard_kind": "jezz_callable"
     },
     {
@@ -10945,7 +11059,7 @@
         "is_test_source_path",
         "read_bounded_text"
       ],
-      "call_count": 185,
+      "call_count": 202,
       "has_breaker_guard": true,
       "redline_status": "existing"
     },
