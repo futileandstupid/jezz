@@ -114,3 +114,18 @@ require_double_dash = true # default true; set false only for CLIs like ffmpeg l
 | `enable-cache` | `"false"` | Enable `astral-sh/setup-uv` dependency caching (`"true"` or `"false"`). |
 
 **Action Outputs (`steps.<id>.outputs`):** `inspect-exit-code`, `audit-exit-code`, `blueprint-exit-code`, and `prove-exit-code`.
+
+---
+
+## 5. Release Distribution, SLSA Provenance, & PyPI Trusted Publishing (`.github/workflows/release.yml`)
+
+Tagged `v*.*.*` releases run the full 32-code `jezz inspect . --final` + 34-symbol Z3 `--require-deductive` + `92%` coverage + hermetic `uvx` wheel smoke gate before attesting SLSA build provenance (`actions/attest-build-provenance`) and attaching `jezz-<ver>-py3-none-any.whl`, `jezz-<ver>.tar.gz`, `jezz-blueprint-<ver>.tgz`, and `SHA256SUMS.txt` to the GitHub Release:
+
+- **PyPI OIDC Trusted Publisher Coordinates (`publish-pypi`, zero stored API tokens):**
+  - **PyPI Project Name:** `jezz`
+  - **GitHub Owner / Repository:** `futileandstupid` / `jezz`
+  - **Workflow Filename:** `release.yml`
+  - **GitHub Environment Name:** `pypi`
+  - **Activation Gate:** Set repository variable `ENABLE_PYPI_PUBLISH=true` after registering the Pending Publisher on `https://pypi.org/manage/account/publishing/`.
+- **Standalone `@jezz/blueprint` Tarball Consumption & Provenance Check:**
+  `npm install https://github.com/futileandstupid/jezz/releases/download/v<ver>/jezz-blueprint-<ver>.tgz` and `gh attestation verify <artifact> --repo futileandstupid/jezz`.

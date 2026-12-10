@@ -26,6 +26,8 @@ uvx --from git+https://github.com/futileandstupid/jezz@v0.9.0 jezz blueprint . -
 uvx --from git+https://github.com/futileandstupid/jezz@v0.9.0 jezz init my-service --scaffold rust
 ```
 
+> **Release Artifacts & SLSA Attestations:** Tagged GitHub Releases publish SLSA-attested Python wheels (`jezz-<ver>-py3-none-any.whl`), sdists, and standalone `@jezz/blueprint` TypeScript CAD tarballs (`jezz-blueprint-<ver>.tgz`) verifiable via `gh attestation verify <artifact> --repo futileandstupid/jezz` (see [Getting Started](docs/getting-started.md#slsa-attested-release-wheels--jezzblueprint-typescript-tarballs)).
+
 ### 1-Click GitHub Starter Templates & Live PR Showcase
 
 | Ecosystem | Template Repository | Live Showcase |

@@ -61,6 +61,8 @@ exclude = [
     "**/.ruff_cache",
     "**/.hypothesis",
     "**/dist",
+    "**/.DS_Store",
+    "**/.coverage",
 ]
 
 [tool.hatch.build.targets.sdist]

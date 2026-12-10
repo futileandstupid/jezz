@@ -23,6 +23,22 @@ uvx --from git+https://github.com/futileandstupid/jezz@v0.9.0 jezz prove .
 uvx --from git+https://github.com/futileandstupid/jezz@v0.9.0 jezz blueprint . --write-html blueprint.html
 ```
 
+### SLSA-Attested Release Wheels & `@jezz/blueprint` TypeScript Tarballs
+
+Tagged GitHub Releases (`v*.*.*`) attach SLSA-attested Python wheels (`jezz-0.9.0-py3-none-any.whl`), source distributions (`jezz-0.9.0.tar.gz`), standalone `@jezz/blueprint` TypeScript CAD packages (`jezz-blueprint-0.9.0.tgz`), and `SHA256SUMS.txt` (with keyless PyPI OIDC Trusted Publishing gated on `ENABLE_PYPI_PUBLISH=true`):
+
+```bash
+# Run directly from a pre-built release wheel (or `uvx jezz==0.9.0 ...` once PyPI OIDC is enabled)
+uvx --from https://github.com/futileandstupid/jezz/releases/download/v0.9.0/jezz-0.9.0-py3-none-any.whl jezz inspect .
+
+# Install standalone @jezz/blueprint CAD renderer in TypeScript/Node.js (>=22)
+npm install https://github.com/futileandstupid/jezz/releases/download/v0.9.0/jezz-blueprint-0.9.0.tgz
+
+# Verify GitHub Actions SLSA build provenance on any downloaded release artifact
+gh attestation verify jezz-0.9.0-py3-none-any.whl --repo futileandstupid/jezz
+gh attestation verify jezz-blueprint-0.9.0.tgz --repo futileandstupid/jezz
+```
+
 ---
 
 ## Rung 2 — Scaffold a Turnkey Starter Project (`Python`, `TypeScript`, `Rust`, `Go`)
