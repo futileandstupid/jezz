@@ -671,6 +671,23 @@
       "contract_symbols": [
         "resolve_scaffold_template_dir"
       ]
+    },
+    {
+      "mandate_id": "MND-JEZZ-BOT-PR-GUARD-01",
+      "title": "PreToolUse Bot-PR Separation Guard and Steward PR Allowlisting",
+      "artifact_digest": "fb41bd9f863762cd66e1d651865652c5845213a02c7ca88eaca8ee4287a8113e",
+      "invariants": [
+        "INV-001 (test_steward_pr_and_bot_pr_separation_pretool_gate): steward_open_pr allows dry-run invocations and prompts ASK when apply is non-False, while steward pr allows closed read-only flags and prompts ASK on --apply or sibling --project ../steward invocations.",
+        "INV-002 (test_pretool_policy_decomposition_and_exports): evaluate_pretool_hook denies gh pr create when pretool require_bot_pr is enabled or when -R/--repo targets a repository listed in bot_pr_repos, while preserving <= 1000 LOC across all src/jezz production modules.",
+        "INV-003 (test_workspace_inspector_preserves_sec001_policy): build_workspace_inspector preserves ManifestDependencies sec001_policy loaded from workspace configuration."
+      ],
+      "contract_symbols": [
+        "STEWARD_CONDITIONAL_MCP_TOOLS",
+        "command_violates_bot_pr_policy",
+        "is_gated_sibling_steward_segment",
+        "evaluate_pretool_hook",
+        "build_workspace_inspector"
+      ]
     }
   ],
   "architectural_notes": [],

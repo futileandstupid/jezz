@@ -318,6 +318,7 @@ def build_workspace_inspector(
         runtime_roots=base.manifest.runtime_roots,
         dev_roots=base.manifest.dev_roots,
         workspace_roots=frozenset(base.manifest.workspace_roots | local_py),
+        sec001_policy=base.manifest.sec001_policy,
     )
     poly_base = base.polyglot_manifest
     poly_manifest = PolyglotManifest(

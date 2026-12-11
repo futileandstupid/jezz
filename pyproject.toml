@@ -139,3 +139,9 @@ default = "google:gemini-3.8-flash"
 [tool.jezz.gates]
 timeout_sec = 600.0
 
+[tool.jezz.pretool]
+require_bot_pr = true
+bot_pr_repos = ["jezz"]
+
+
+

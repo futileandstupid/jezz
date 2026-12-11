@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -19,7 +20,9 @@ import icontract
 from pydantic import BaseModel, Field
 
 from jezz.guards import (
+    BENIGN_READONLY_ENV_VARS,
     STRICT_FROZEN_CONFIG,
+    UV_RUN_SAFE_FLAGS,
     BoundedText,
     ContainedPath,
     FiniteFloat,
@@ -34,8 +37,10 @@ from jezz.guards import (
     extract_flag_values,
     extract_spec_positionals,
     jezz_callable,
+    lex_shell_pipeline,
     matches_ro_flag_spec,
     non_flag_tokens,
+    normalize_shell_command,
     read_bounded_text,
     strip_benign_env_and_uv_run,
 )
@@ -75,6 +80,21 @@ _ASSAYER_INIT_PLUGIN_SPEC: Final[ShellRoSpec] = build_ro_spec(
     "--root",
     allow_pos=False,
 )
+_STEWARD_PR_VAL_FLAGS: Final[str] = (
+    "--manifest --repo --title --body --body-file --head --base "
+    "--checkout --app-id --installation-id --app-slug --private-key-uri --format"
+)
+STEWARD_PR_RO_SPEC: Final[ShellRoSpec] = build_ro_spec(
+    "-h --help",
+    _STEWARD_PR_VAL_FLAGS,
+    allow_pos=False,
+)
+STEWARD_PR_ASK_SPEC: Final[ShellRoSpec] = build_ro_spec(
+    "--apply",
+    _STEWARD_PR_VAL_FLAGS,
+    allow_pos=False,
+)
+_REPO_SLUG_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^\.?[a-z0-9][a-z0-9._-]{0,99}$")
 
 
 class ReloadWorkerRequest(BaseModel):
@@ -738,6 +758,156 @@ def is_gated_assayer_segment(tail: _TokenSeq) -> bool:
         and "--apply" in tail[1:]
         and matches_ro_flag_spec(tail[1:], _ASSAYER_PR_ASK_SPEC)
     )
+
+
+@jezz_callable
+def is_gated_steward_pr_tail(rest: _TokenSeq) -> bool:
+    """Return True iff ``rest`` is ``steward pr ... --apply`` under closed positive flags."""
+    return "--apply" in rest and matches_ro_flag_spec(rest, STEWARD_PR_ASK_SPEC)
+
+
+def _step_sibling_uv_flag(
+    after_env: Sequence[str],
+    idx: int,
+    seen_project: bool,
+) -> tuple[int, bool, bool]:
+    tok = after_env[idx]
+    if tok in UV_RUN_SAFE_FLAGS:
+        return 1, seen_project, False
+    if tok == "--project" and idx + 1 < len(after_env) and not seen_project:
+        ok = after_env[idx + 1] in {"../steward", "./../steward"}
+        return (2, True, False) if ok else (-1, seen_project, True)
+    if tok.startswith("--project=") and not seen_project:
+        ok = tok.removeprefix("--project=") in {"../steward", "./../steward"}
+        return (1, True, False) if ok else (-1, seen_project, True)
+    return 0, seen_project, True
+
+
+def _strip_sibling_steward_uv_prefix(after_env: Sequence[str]) -> Sequence[str] | None:
+    if len(after_env) < 5 or PurePosixPath(after_env[0]).name != "uv" or after_env[1] != "run":
+        return None
+    idx, total = 2, len(after_env)
+    seen_project = False
+    budget = LoopBudget(max_steps=total + 2)
+    while idx < total:
+        budget.tick()
+        step, seen_project, stop = _step_sibling_uv_flag(after_env, idx, seen_project)
+        if step < 0:
+            return None
+        if stop:
+            break
+        idx += step
+    return after_env[idx:] if seen_project else None
+
+
+@jezz_callable
+def is_gated_sibling_steward_segment(seg: _TokenSeq) -> bool:
+    """Return True iff ``seg`` is ``uv run --project ../steward steward pr ...`` (ASK-gated)."""
+    env_prefix = list(itertools.takewhile(lambda t: "=" in t and not t.startswith("-"), seg))
+    if any(tok.split("=", maxsplit=1)[0] not in BENIGN_READONLY_ENV_VARS for tok in env_prefix):
+        return False
+    rem = _strip_sibling_steward_uv_prefix(seg[len(env_prefix) :])
+    if rem is None or len(rem) < 2 or PurePosixPath(rem[0]).name != "steward" or rem[1] != "pr":
+        return False
+    pr_tail = rem[2:]
+    return matches_ro_flag_spec(pr_tail, STEWARD_PR_RO_SPEC) or is_gated_steward_pr_tail(pr_tail)
+
+
+def _load_optional_pretool_table(
+    file_path: ContainedPath,
+    *,
+    nested_tool: bool,
+) -> Mapping[str, object] | None:
+    if not file_path.resolved_path.is_file():
+        return None
+    doc = tomllib.loads(read_bounded_text(file_path))
+    if not nested_tool:
+        pre = doc.get("pretool")
+        return pre if isinstance(pre, Mapping) else None
+    tool_tbl = doc.get("tool")
+    jezz_tbl = tool_tbl.get("jezz") if isinstance(tool_tbl, Mapping) else None
+    pre = jezz_tbl.get("pretool") if isinstance(jezz_tbl, Mapping) else None
+    return pre if isinstance(pre, Mapping) else None
+
+
+def _extract_slugs_from_table(tbl: Mapping[str, object]) -> set[str]:
+    raw_repos = tbl.get("bot_pr_repos")
+    if not isinstance(raw_repos, Sequence) or isinstance(raw_repos, str | bytes):
+        return set()
+    return {
+        item.strip().lower()
+        for item in raw_repos[:64]
+        if isinstance(item, str) and _REPO_SLUG_TOKEN_RE.fullmatch(item.strip().lower())
+    }
+
+
+def _read_bot_pr_policy_toml(repo_root: Path) -> tuple[bool, frozenset[str]]:
+    resolved = repo_root.resolve()
+    candidates = (
+        _load_optional_pretool_table(
+            ContainedPath.from_parts(resolved, "jezz.toml"),
+            nested_tool=False,
+        ),
+        _load_optional_pretool_table(
+            ContainedPath.from_parts(resolved, "pyproject.toml"),
+            nested_tool=True,
+        ),
+    )
+    tables = [t for t in candidates if t is not None]
+    req_bot = any(tbl.get("require_bot_pr") is True for tbl in tables)
+    slugs: set[str] = set()
+    for tbl in tables:
+        slugs.update(_extract_slugs_from_table(tbl))
+    return req_bot, frozenset(slugs)
+
+
+def _gh_pr_create_hits_bot_policy(
+    rem: Sequence[str],
+    *,
+    require_bot_pr: bool,
+    bot_pr_repos: frozenset[str],
+) -> bool:
+    if len(rem) < 3 or PurePosixPath(rem[0]).name != "gh" or (rem[1], rem[2]) != ("pr", "create"):
+        return False
+    repo_vals = extract_flag_values(rem[3:], frozenset({"-R", "--repo"}))
+    if not repo_vals:
+        return require_bot_pr
+    for raw_val in repo_vals:
+        slug = raw_val.strip().rstrip("/").rsplit("/", maxsplit=1)[-1].removesuffix(".git").lower()
+        if slug in bot_pr_repos or (require_bot_pr and not bot_pr_repos):
+            return True
+    return False
+
+
+@jezz_callable
+def command_violates_bot_pr_policy(repo_root: Path, cmd_line: BoundedText) -> BoundedText | None:
+    """Return a DENY reason iff ``cmd_line`` runs ``gh pr create`` on a bot-separated repository."""
+    try:
+        req_bot, bot_repos = _read_bot_pr_policy_toml(repo_root)
+    except OSError, ValueError:
+        return None
+    if not req_bot and not bot_repos:
+        return None
+    normalized = normalize_shell_command(cmd_line.strip()) if cmd_line.strip() else None
+    if normalized is None:
+        return None
+    segments, _, lex_unscoped = lex_shell_pipeline(normalized)
+    if lex_unscoped:
+        return None
+    for seg in segments[:64]:
+        rem, bad = strip_benign_env_and_uv_run(seg)
+        if not bad and _gh_pr_create_hits_bot_policy(
+            rem, require_bot_pr=req_bot, bot_pr_repos=bot_repos
+        ):
+            return (
+                "JBC/PCE PreToolUse Gate (BOT_PR_SEPARATION_REQUIRED): Direct 'gh pr create' "
+                "authenticates as the active human account and deadlocks "
+                "main-statutory-protection self-review. Publish the pull request under the "
+                "Private GitHub App bot identity via 'uv run steward pr --repo <slug> --apply' "
+                "(or 'uv run --project ../steward steward pr --repo <slug> --checkout . --apply' "
+                "/ MCP 'steward_open_pr')."
+            )
+    return None
 
 
 @jezz_callable
