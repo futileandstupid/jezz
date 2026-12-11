@@ -20,6 +20,7 @@ from jezz.agents.overlay_staging import (
     MeasuredSubprocessResult,
     is_monkeypatched_subprocess_run,
     reap_popen_with_wait4,
+    run_trampoline_gate,
 )
 from jezz.agents.polyglot_prompts import detect_workspace_languages, is_polyglot_test_path
 from jezz.agents.workspace import (
@@ -91,6 +92,40 @@ def _failed_attestation(
     )
 
 
+def _argv_to_ts_trampoline(argv: tuple[str, ...]) -> tuple[str, tuple[str, ...]] | None:
+    head = argv[0]
+    if head == "vitest" and argv[1:2] == ("run",):
+        return "vitest", argv[2:]
+    if argv == ("npm", "test", "--silent"):
+        return "npm_test", ()
+    if head == "node" and argv[1:3] == ("--test", "--"):
+        return "node_test", argv[3:]
+    return ("tsc", argv[1:]) if head == "tsc" else None
+
+
+def _go_target_to_args(tgt: str) -> tuple[str, ...]:
+    if tgt == "./...":
+        return ()
+    return (".",) if tgt == "." else (tgt.removeprefix("./"),)
+
+
+def _argv_to_compiled_trampoline(argv: tuple[str, ...]) -> tuple[str, tuple[str, ...]] | None:
+    head, sub = argv[0], (argv[1] if len(argv) >= 2 else "")
+    if head == "cargo" and sub in {"test", "check"}:
+        c_kind = "cargo_test" if sub == "test" else "cargo_check"
+        return c_kind, ((argv[-1],) if "-p" in argv else ())
+    if head == "go" and len(argv) >= 3 and sub in {"test", "vet"}:
+        g_kind = "go_test" if sub == "test" else "go_vet"
+        return g_kind, _go_target_to_args(argv[-1])
+    return None
+
+
+def _argv_to_polyglot_trampoline(argv: tuple[str, ...]) -> tuple[str, tuple[str, ...]] | None:
+    if not argv:
+        return None
+    return _argv_to_ts_trampoline(argv) or _argv_to_compiled_trampoline(argv)
+
+
 def _exec_polyglot_cmd(
     argv: tuple[str, ...],
     repo_root: Path,
@@ -108,6 +143,8 @@ def _exec_polyglot_cmd(
             timeout=timeout_sec,
         )
         return MeasuredSubprocessResult(cp.returncode, cp.stdout or "", cp.stderr or "", 1024)
+    if (tspec := _argv_to_polyglot_trampoline(argv)) is not None:
+        return run_trampoline_gate(tspec[0], tspec[1], repo_root, merged_env, timeout_sec)
     with (
         tempfile.TemporaryFile() as out_f,
         tempfile.TemporaryFile() as err_f,

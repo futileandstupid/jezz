@@ -9,7 +9,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import tracemalloc
 import uuid
@@ -25,14 +24,15 @@ from pydantic_ai import FunctionToolset, ModelRetry, RunContext
 
 from jezz.agents.env_introspect import inspect_installed_package_api
 from jezz.agents.overlay_staging import (
+    SCRUBBED_OUTER_PYTEST_ENV,
     MeasuredSubprocessResult,
     OverlayWorkerRequest,
     StagedOverlayEntry,
     is_monkeypatched_subprocess_run,
     preview_unit_smt_contracts,
-    reap_popen_with_wait4,
     run_isolated_overlay_import_check,
     run_overlay_worker_cli,
+    run_trampoline_gate,
 )
 from jezz.agents.overlay_staging import find_type_alias_misuse as find_type_alias_misuse
 from jezz.agents.polyglot_prompts import is_polyglot_test_path
@@ -378,13 +378,18 @@ def _has_workspace_venv(repo_root: Path) -> bool:
 
 
 def _build_python_gate_env(repo_root: Path, *, has_venv: bool) -> dict[str, str]:
+    clean = {k: v for k, v in os.environ.items() if k not in SCRUBBED_OUTER_PYTEST_ENV}
     if has_venv:
-        return {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
+        return clean
     src_dir = ContainedPath.from_parts(repo_root, "src").resolved_path
     py_entry = str(src_dir) if src_dir.is_dir() else str(repo_root.resolve())
-    prior = os.environ.get("PYTHONPATH", "")
+    prior = clean.get("PYTHONPATH", "")
     merged_py = f"{py_entry}{os.pathsep}{prior}" if prior else py_entry
-    return {**os.environ, "PYTHONPATH": merged_py}
+    return {**clean, "PYTHONPATH": merged_py}
+
+
+def _extract_py_trampoline_targets(extra_args: tuple[str, ...]) -> tuple[str, ...]:
+    return extra_args[extra_args.index("--") + 1 :] if "--" in extra_args else ()
 
 
 def _build_python_gate_cmd(
@@ -461,25 +466,9 @@ class UvSubprocessGateRunner:
                     cp.returncode, cp.stdout or "", cp.stderr or "", 1024
                 )
             else:
-                with (
-                    tempfile.TemporaryFile() as out_f,
-                    tempfile.TemporaryFile() as err_f,
-                    subprocess.Popen(
-                        cmd,
-                        cwd=repo_root,
-                        env=gate_env,
-                        stdin=subprocess.DEVNULL,
-                        stdout=out_f,
-                        stderr=err_f,
-                    ) as p_obj,
-                ):
-                    try:
-                        proc = reap_popen_with_wait4(p_obj, out_f, err_f, cmd, self._timeout_sec)
-                    finally:
-                        if p_obj.returncode is None:
-                            with contextlib.suppress(ProcessLookupError, OSError):
-                                p_obj.kill()
-                                p_obj.wait(timeout=1.0)
+                t_kind = f"{'uv' if has_venv else 'py'}_{tool_name}"
+                t_args = _extract_py_trampoline_targets(extra_args)
+                proc = run_trampoline_gate(t_kind, t_args, repo_root, gate_env, self._timeout_sec)
         except FileNotFoundError:
             el = (time.perf_counter() - t0) * 1000.0
             msg = f"Required gate binary '{cmd[0]}' not found on PATH."

@@ -69,7 +69,7 @@ _GIT_RO_SPEC = _g.build_ro_spec(
 )
 _GH_REL_FLAGS: Final[frozenset[str]] = _words("--target --title -t --notes -n --notes-file -F")
 _GH_JSON_V = "--json -q --jq -L --limit -R --repo"
-_GH_COMMON_RO_SPEC = _g.build_ro_spec("--json -q --jq --web -w", _GH_JSON_V)
+_GH_COMMON_RO_SPEC = _g.build_ro_spec("--json -q --jq --web -w --log --log-failed", _GH_JSON_V)
 _GH_ISSUE_RO_SPEC = _g.build_ro_spec(
     "-c --comments --web -w",
     f"{_GH_JSON_V} -s --state -l --label -a --assignee -A --author -m --milestone -S --search",

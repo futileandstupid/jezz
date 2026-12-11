@@ -708,24 +708,6 @@
       ]
     },
     {
-      "mandate_id": "MND-ASSAYER-RENOV-03",
-      "title": "Permit 3: Subprocess Overlay Isolation, Child-RSS Telemetry, and Gate Integrity",
-      "artifact_digest": "e3b3d33478168c9bc4a71935b1bc0cfc5e19867a28f9fb6b378758344f25893e",
-      "invariants": [
-        "INV-301 (test_verify_runtime_importable_patches_preserves_host_modules_and_rollback_dirs): verify_runtime_importable_patches isolates candidate imports in a timeout-bounded subprocess without mutating host sys.modules or leaking SystemExit, and restore_checkpoint prunes directories created post-checkpoint.",
-        "INV-302 (test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss): InProcessGateRunner requires real test/type execution rather than fabricating unbacked pytest/mypy attestations, and subprocess gate runners measure child peak RSS via wait4/rusage instead of hardcoding peak_memory_kb=1024.",
-        "INV-303 (test_subprocess_antigravity_runner_reaps_child_on_cancelled_error): SubprocessAntigravityRunner.run_turn terminates and awaits unfinished child processes inside a finally block across TimeoutError and asyncio.CancelledError."
-      ],
-      "contract_symbols": [
-        "verify_runtime_importable_patches",
-        "InProcessGateRunner",
-        "SubprocessAntigravityRunner",
-        "test_verify_runtime_importable_patches_preserves_host_modules_and_rollback_dirs",
-        "test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss",
-        "test_subprocess_antigravity_runner_reaps_child_on_cancelled_error"
-      ]
-    },
-    {
       "mandate_id": "MND-ASSAYER-RENOV-04",
       "title": "Permit 4: Canonical Unit Discovery, CLI Hermetic Gate Routing, and Workdir Parity",
       "artifact_digest": "17eada6d2da5ab7e24b8e199425f2fcbf1f5a88f8aa404f5bf17728b14c5804f",
@@ -763,9 +745,27 @@
       ]
     },
     {
+      "mandate_id": "MND-ASSAYER-RENOV-03",
+      "title": "Permit 3: Subprocess Overlay Isolation, Child-RSS Telemetry, and Gate Integrity",
+      "artifact_digest": "7e5e9dff8398dc7c4cad073698aaec8fa37e33cc0443a0de0895874d1c61b468",
+      "invariants": [
+        "INV-301 (test_verify_runtime_importable_patches_preserves_host_modules_and_rollback_dirs): verify_runtime_importable_patches isolates candidate imports in a timeout-bounded subprocess without mutating host sys.modules or leaking SystemExit, and restore_checkpoint prunes directories created post-checkpoint.",
+        "INV-302 (test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss): InProcessGateRunner requires real test/type execution rather than fabricating unbacked pytest/mypy attestations, and subprocess gate runners measure child peak RSS via wait4/rusage instead of hardcoding peak_memory_kb=1024.",
+        "INV-303 (test_subprocess_antigravity_runner_reaps_child_on_cancelled_error): SubprocessAntigravityRunner.run_turn terminates and awaits unfinished child processes inside a finally block across TimeoutError and asyncio.CancelledError."
+      ],
+      "contract_symbols": [
+        "verify_runtime_importable_patches",
+        "InProcessGateRunner",
+        "SubprocessAntigravityRunner",
+        "test_verify_runtime_importable_patches_preserves_host_modules_and_rollback_dirs",
+        "test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss",
+        "test_subprocess_antigravity_runner_reaps_child_on_cancelled_error"
+      ]
+    },
+    {
       "mandate_id": "MND-ASSAYER-RENOV-01",
       "title": "Permit 1: PreToolUse Gate, Shell Allowlist, and MCP Envelope Hardening",
-      "artifact_digest": "dcbe97b9300961188ba4f2243417b23e7647c8b2c2e7780d490317a750379cd6",
+      "artifact_digest": "3f8c1e106f00137a709bc7a754f8ce2b5db57b05372c3718fab6f9dfb3eef092",
       "invariants": [
         "INV-101 (test_pretool_blocks_exempt_dir_code_write_and_ungoverned_test_execution): is_governed_workspace_path governs all executable code and config artifacts (.py, .ts, .tsx, .js, .mjs, .cjs, .rs, .go, .cargo/**) even inside exempt build/cache directories, and read-only test-runner specs reject positional targets outside canonical governed source/test roots.",
         "INV-102 (test_pretool_cli_parser_write_flags_parity): classify_shell_command enforces closed ShellRoSpec flag tables across all jezz subcommands and extracts every output-path flag (--write-json, --write-html, --write-svg-a1, --write-svg-e1, --output) as governed targets.",

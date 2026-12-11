@@ -134,6 +134,7 @@ def test_pretool_blocks_exempt_dir_code_write_and_ungoverned_test_execution(
         "uv run pytest tests/test_cli.py::test_help",
         "vitest run src/app.test.ts",
         "vitest run packages/jezz-blueprint/tests/lvs.test.ts",
+        "gh run view 48859481500 --log-failed",
     ):
         assert classify_shell_command(allowed_cmd) == (False, (), False), allowed_cmd
 

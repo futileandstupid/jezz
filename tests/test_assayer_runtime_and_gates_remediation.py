@@ -8,6 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -20,6 +21,7 @@ from jezz.agents.workspace import (
     WorkspaceSandbox,
     verify_runtime_importable_patches,
 )
+from jezz.codes import parse_typescript_unit
 from jezz.codes.inspector import BuildingInspector, ManifestDependencies, load_workspace_units
 from jezz.codes.permits import GateKind, OccupancyRuling
 from jezz.codes.rules.vrf import check_vrf_006
@@ -111,8 +113,32 @@ def test_add_prop(a: int, b: int) -> None:
 '''
 
 
+def _inflate_parent_hiwater_rss() -> None:
+    buf = bytearray(540 * 1024 * 1024)
+    for idx in range(0, len(buf), 65_536):
+        buf[idx] = 1
+    assert buf[0] == 1
+
+
+def _assert_ts_trampoline_gates(tmp_path: Path) -> None:
+    ts_ws = ContainedPath.from_parts(tmp_path, "ts_trampoline_ws").resolved_path
+    _write_rel(ts_ws, "package.json", '{"name": "demo-ts", "version": "1.0.0"}\n')
+    ts_src = "export const ok: number = 1;\n"
+    _write_rel(ts_ws, "src/app.test.ts", ts_src)
+    v_sh = _write_rel(ts_ws, "node_modules/.bin/vitest", "#!/bin/sh\necho '1 passed'\n")
+    t_sh = _write_rel(ts_ws, "node_modules/.bin/tsc", "#!/bin/sh\nexit 0\n")
+    v_sh.chmod(0o755)
+    t_sh.chmod(0o755)
+    ts_unit = parse_typescript_unit("src/app.test.ts", ts_src)
+    ts_sb = WorkspaceSandbox(ts_ws, frozenset({"src/app.test.ts"}))
+    ts_atts = TypeScriptSubprocessGateRunner(timeout_sec=10.0).run_gates(ts_sb, (ts_unit,))
+    assert len(ts_atts) == 2
+    assert all(a.passed for a in ts_atts)
+
+
 def test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """INV-302 (FND-CLM-001): InProcessGateRunner rejects broken code & subprocess measures RSS."""
     ws_broken = ContainedPath.from_parts(tmp_path, "broken_ws").resolved_path
@@ -140,6 +166,11 @@ def test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss(
     final_rep = inspector.inspect_final(units, attestations=atts)
     assert final_rep.ruling == OccupancyRuling.RED_TAG
 
+    _inflate_parent_hiwater_rss()
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--unknown-outer-pytest-flag")
+    monkeypatch.setenv("COV_CORE_SOURCE", "nonexistent_outer_cov_pkg")
+    monkeypatch.setenv("JEZZ_FORCE_RSS_TRAMPOLINE", "1")
+
     rss_ws = ContainedPath.from_parts(tmp_path, "rss_ws").resolved_path
     _write_rel(
         rss_ws,
@@ -158,9 +189,11 @@ def test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss(
     rss_sb = WorkspaceSandbox(rss_ws, frozenset({"tests/test_big_alloc.py"}))
     rss_att = UvSubprocessGateRunner(ratchet_to_scope=True).run_gates(rss_sb, rss_units)[0]
     assert rss_att.passed is True
-    assert rss_att.peak_memory_kb > 4096
+    assert 4096 < rss_att.peak_memory_kb <= rss_att.max_memory_kb
+    assert check_vrf_006((rss_att,)) == []
     tight_att = rss_att.model_copy(update={"max_memory_kb": 2048})
     assert len(check_vrf_006((tight_att,))) == 1
+    _assert_ts_trampoline_gates(tmp_path)
 
 
 def _pid_is_alive(pid: int) -> bool:
