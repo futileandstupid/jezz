@@ -292,8 +292,9 @@ def test_property_checkpoint_restore_prunes_only_post_checkpoint_dirs(
                 assert not dir_cp.resolved_path.exists()
 
 
-def test_agents_package_lazy_reexports_and_dir_parity() -> None:
+def test_agents_package_lazy_reexports_and_dir_parity(tmp_path: Path) -> None:
     """Verify PEP 562 lazy re-exports in jezz.agents resolve all 14 submodules cleanly."""
+    assert "PceWorkflowOrchestrator" in agents_pkg.__all__
     assert dir(agents_pkg) == sorted(agents_pkg.__all__)
     representative_exports = (
         "SubprocessAntigravityRunner",
@@ -316,6 +317,9 @@ def test_agents_package_lazy_reexports_and_dir_parity() -> None:
         resolved = getattr(agents_pkg, sym)
         assert resolved is not None
         assert getattr(agents_pkg, sym) is resolved
+    missing_attr = "NONEXISTENT_AGENTS_EXPORT_SYMBOL"
     with pytest.raises(AttributeError):
-        _ = getattr(agents_pkg, "NONEXISTENT_AGENTS_EXPORT_SYMBOL")
-
+        _ = getattr(agents_pkg, missing_attr)
+    sb = WorkspaceSandbox(tmp_path, frozenset())
+    custom_atts = InProcessGateRunner(dynamic_check=lambda _sb, _u: 1).run_gates(sb, ())
+    assert len(custom_atts) == 2

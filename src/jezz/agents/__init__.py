@@ -550,6 +550,7 @@ __all__ = [
     "PceRunStatus",
     "PceRuntimeBudget",
     "PceWorkflowMode",
+    "PceWorkflowOrchestrator",
     "PceWorkflowResult",
     "PolyglotSubprocessGateRunner",
     "PolyglotSubprocessProvisionRunner",

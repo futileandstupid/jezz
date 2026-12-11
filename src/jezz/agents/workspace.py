@@ -66,6 +66,7 @@ if TYPE_CHECKING or __name__ != "__main__":
     from jezz.codes.permits import CodePermit, GateAttestation, GateKind
     from jezz.codes.polyglot_ir import InspectedUnit, PolyglotUnit
     from jezz.codes.ratchet import DifferentialScope, inspect_differential_rough_in
+    from jezz.codes.smt import prove_workspace_contracts
     from jezz.methodology.dossier import extract_compiled_symbols
     from jezz.methodology.mandate import DomainInvariant, EngineeringMandate, ModuleWriteScope
 

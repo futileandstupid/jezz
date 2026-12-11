@@ -765,18 +765,14 @@
     },
     {
       "mandate_id": "MND-ASSAYER-RENOV-03",
-      "title": "Permit 3D: Lean Subprocess Worker & Lazy Agents Package Initialization",
-      "artifact_digest": "6d9921792d7bad6510f27b8605fbd93f28b6902994324560cd8149224e37a57b",
+      "title": "Permit 3E: Restore PceWorkflowOrchestrator __all__ Export and InProcessGateRunner SMT Import",
+      "artifact_digest": "9499635c97dc26f8568a3829c449a3f9196b75aa290a2b1ed2d148eaf5039148",
       "invariants": [
-        "INV-301 (test_verify_runtime_importable_patches_preserves_host_modules_and_rollback_dirs): verify_runtime_importable_patches isolates candidate imports in a lean timeout-bounded subprocess without eagerly importing pydantic_ai/z3, mutating host sys.modules, or leaking SystemExit, and restore_checkpoint prunes directories created post-checkpoint.",
-        "INV-302 (test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss): InProcessGateRunner requires real test/type execution rather than fabricating unbacked pytest/mypy attestations, and subprocess gate runners measure child peak RSS via wait4/rusage instead of hardcoding peak_memory_kb=1024.",
-        "INV-303 (test_subprocess_antigravity_runner_reaps_child_on_cancelled_error): SubprocessAntigravityRunner.run_turn terminates and awaits unfinished child processes inside a finally block across TimeoutError and asyncio.CancelledError."
+        "INV-301 (test_agents_package_lazy_reexports_and_dir_parity): jezz.agents.__all__ exports PceWorkflowOrchestrator and InProcessGateRunner(dynamic_check=...) executes prove_workspace_contracts without NameError."
       ],
       "contract_symbols": [
-        "verify_runtime_importable_patches",
-        "test_verify_runtime_importable_patches_preserves_host_modules_and_rollback_dirs",
-        "test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss",
-        "test_subprocess_antigravity_runner_reaps_child_on_cancelled_error"
+        "InProcessGateRunner",
+        "test_agents_package_lazy_reexports_and_dir_parity"
       ]
     }
   ],
