@@ -707,13 +707,13 @@ def _is_gated_vcs_seg(seg: Sequence[str]) -> bool:
     )
 
 
-def _mutating_unredirected_segments(cmd_line: str, max_segs: int) -> list[tuple[str, ...]] | None:
+def _mutating_unredirected_segments(cmd_line: str, max_segs: int) -> list[tuple[str, ...]]:
     normalized = _g.normalize_shell_command(cmd_line.strip()) if cmd_line.strip() else None
     if normalized is None:
-        return None
+        return []
     segments, redirects, lex_unscoped = _g.lex_shell_pipeline(normalized)
     if lex_unscoped or redirects or not (1 <= len(segments) <= max_segs):
-        return None
+        return []
     return [seg for seg in segments if _classify_single_segment(seg) != (False, (), False)]
 
 

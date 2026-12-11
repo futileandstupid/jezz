@@ -2,6 +2,8 @@
 
 import argparse
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -283,3 +285,17 @@ def test_pretool_namespaced_call_mcp_tool_and_onboard_write_flag(
                 mode=PreToolEnforcementMode.DENY,
             )
             assert mut_dec == PreToolDecisionKind.DENY, (tool_id, write_args)
+
+
+def test_gate_modules_pass_mypy_strict() -> None:
+    """Ensure governed gate modules pass strict static type checking."""
+    repo_root = Path(__file__).resolve().parents[1]
+    proc = subprocess.run(
+        (sys.executable, "-m", "mypy", "--", "src/jezz/plugin.py", "src/jezz/hooks.py"),
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30.0,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"

@@ -690,25 +690,6 @@
       ]
     },
     {
-      "mandate_id": "MND-ASSAYER-RENOV-01",
-      "title": "Permit 1: PreToolUse Gate, Shell Allowlist, and MCP Envelope Hardening",
-      "artifact_digest": "93ed87e041ebfc5350e1c4ba959cdd97765b831ff53b8b6975ccf1c97b6c3dd4",
-      "invariants": [
-        "INV-101 (test_pretool_blocks_exempt_dir_code_write_and_ungoverned_test_execution): is_governed_workspace_path governs all executable code and config artifacts (.py, .ts, .tsx, .js, .mjs, .cjs, .rs, .go, .cargo/**) even inside exempt build/cache directories, and read-only test-runner specs reject positional targets outside canonical governed source/test roots.",
-        "INV-102 (test_pretool_cli_parser_write_flags_parity): classify_shell_command enforces closed ShellRoSpec flag tables across all jezz subcommands and extracts every output-path flag (--write-json, --write-html, --write-svg-a1, --write-svg-e1, --output) as governed targets.",
-        "INV-103 (test_pretool_namespaced_call_mcp_tool_and_onboard_write_flag): parse_pretool_hook_json normalizes namespace prefixes before unwrapping call_mcp_tool envelopes, and evaluate_pretool_hook gates jbc_onboard_custom_code whenever write_to_workspace or persist is truthy."
-      ],
-      "contract_symbols": [
-        "is_governed_workspace_path",
-        "parse_pretool_hook_json",
-        "evaluate_pretool_hook",
-        "classify_shell_command",
-        "test_pretool_blocks_exempt_dir_code_write_and_ungoverned_test_execution",
-        "test_pretool_cli_parser_write_flags_parity",
-        "test_pretool_namespaced_call_mcp_tool_and_onboard_write_flag"
-      ]
-    },
-    {
       "mandate_id": "MND-ASSAYER-RENOV-02",
       "title": "Permit 2: Polyglot SMT Lowering Soundness and Canonical Permit Path Partitioning",
       "artifact_digest": "2431afd27490112121686bbed7b01bc62a8959f9fd61bd05bd5ab359c2c47bb4",
@@ -779,6 +760,25 @@
       ],
       "contract_symbols": [
         "test_action_and_cli_resolve_permit_blueprint_dossier_under_workdir"
+      ]
+    },
+    {
+      "mandate_id": "MND-ASSAYER-RENOV-01",
+      "title": "Permit 1: PreToolUse Gate, Shell Allowlist, and MCP Envelope Hardening",
+      "artifact_digest": "dcbe97b9300961188ba4f2243417b23e7647c8b2c2e7780d490317a750379cd6",
+      "invariants": [
+        "INV-101 (test_pretool_blocks_exempt_dir_code_write_and_ungoverned_test_execution): is_governed_workspace_path governs all executable code and config artifacts (.py, .ts, .tsx, .js, .mjs, .cjs, .rs, .go, .cargo/**) even inside exempt build/cache directories, and read-only test-runner specs reject positional targets outside canonical governed source/test roots.",
+        "INV-102 (test_pretool_cli_parser_write_flags_parity): classify_shell_command enforces closed ShellRoSpec flag tables across all jezz subcommands and extracts every output-path flag (--write-json, --write-html, --write-svg-a1, --write-svg-e1, --output) as governed targets.",
+        "INV-103 (test_pretool_namespaced_call_mcp_tool_and_onboard_write_flag): parse_pretool_hook_json normalizes namespace prefixes before unwrapping call_mcp_tool envelopes, and evaluate_pretool_hook gates jbc_onboard_custom_code whenever write_to_workspace or persist is truthy."
+      ],
+      "contract_symbols": [
+        "is_governed_workspace_path",
+        "parse_pretool_hook_json",
+        "evaluate_pretool_hook",
+        "classify_shell_command",
+        "test_pretool_blocks_exempt_dir_code_write_and_ungoverned_test_execution",
+        "test_pretool_cli_parser_write_flags_parity",
+        "test_pretool_namespaced_call_mcp_tool_and_onboard_write_flag"
       ]
     }
   ],
