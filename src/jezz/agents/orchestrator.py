@@ -10,6 +10,7 @@ from pydantic_graph import Graph, GraphBuilder
 
 from jezz.agents.memory import TelemetryEventKind, record_telemetry_event
 from jezz.agents.nodes import ElicitationCallback, FrameNode, PceGraphDeps, PceInteractionHooks
+from jezz.agents.polyglot_gates import PolyglotSubprocessGateRunner
 from jezz.agents.provision import InProcessProvisionRunner, ProvisionPort
 from jezz.agents.schemas import (
     ElicitationTicket,
@@ -20,7 +21,6 @@ from jezz.agents.schemas import (
 from jezz.agents.specialists import PceModelSuite
 from jezz.agents.workspace import (
     DynamicGatePort,
-    InProcessGateRunner,
     WorkspaceSandbox,
 )
 from jezz.behaviors.runtime import AgentExecutionState
@@ -125,7 +125,7 @@ class PceWorkflowOrchestrator:
         self._models = models
         self._ports = _SubstratePorts(
             inspector=inspector,
-            gate_runner=gate_runner or InProcessGateRunner(),
+            gate_runner=gate_runner or PolyglotSubprocessGateRunner(),
             provision_runner=provision_runner or InProcessProvisionRunner(),
         )
         self._budget = budget or PceRuntimeBudget()

@@ -597,8 +597,8 @@ def test_rt_05_patch_headers_exempt_depth_and_test_relpath_lock(tmp_path: Path) 
         )
         is False
     )
-    assert is_governed_workspace_path("target/debug/deps/foo.rs") is False
-    assert is_governed_workspace_path("packages/jezz-blueprint/dist/index.js") is False
+    assert is_governed_workspace_path("target/debug/deps/foo.rs") is True
+    assert is_governed_workspace_path("packages/jezz-blueprint/dist/index.js") is True
     assert is_governed_workspace_path("src/jezz/__pycache__/mod.cpython-314.pyc") is False
 
     t_set, i_set = partition_permit_paths(
@@ -611,9 +611,9 @@ def test_rt_05_patch_headers_exempt_depth_and_test_relpath_lock(tmp_path: Path) 
         )
     )
     assert i_set == frozenset(
-        {"src/demo/test_runner.py", "src/demo/app_test.py", "src/demo/widget.test.ts"}
+        {"src/demo/test_runner.py", "src/demo/app_test.py", "src/demo/tests/test_unit.py"}
     )
-    assert t_set == frozenset({"tests/test_app.py", "src/demo/tests/test_unit.py"})
+    assert t_set == frozenset({"tests/test_app.py", "src/demo/widget.test.ts"})
 
     mandate = EngineeringMandate(
         mandate_id="MND-RT-PHASE",

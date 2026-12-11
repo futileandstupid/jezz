@@ -688,6 +688,98 @@
         "evaluate_pretool_hook",
         "build_workspace_inspector"
       ]
+    },
+    {
+      "mandate_id": "MND-ASSAYER-RENOV-01",
+      "title": "Permit 1: PreToolUse Gate, Shell Allowlist, and MCP Envelope Hardening",
+      "artifact_digest": "93ed87e041ebfc5350e1c4ba959cdd97765b831ff53b8b6975ccf1c97b6c3dd4",
+      "invariants": [
+        "INV-101 (test_pretool_blocks_exempt_dir_code_write_and_ungoverned_test_execution): is_governed_workspace_path governs all executable code and config artifacts (.py, .ts, .tsx, .js, .mjs, .cjs, .rs, .go, .cargo/**) even inside exempt build/cache directories, and read-only test-runner specs reject positional targets outside canonical governed source/test roots.",
+        "INV-102 (test_pretool_cli_parser_write_flags_parity): classify_shell_command enforces closed ShellRoSpec flag tables across all jezz subcommands and extracts every output-path flag (--write-json, --write-html, --write-svg-a1, --write-svg-e1, --output) as governed targets.",
+        "INV-103 (test_pretool_namespaced_call_mcp_tool_and_onboard_write_flag): parse_pretool_hook_json normalizes namespace prefixes before unwrapping call_mcp_tool envelopes, and evaluate_pretool_hook gates jbc_onboard_custom_code whenever write_to_workspace or persist is truthy."
+      ],
+      "contract_symbols": [
+        "is_governed_workspace_path",
+        "parse_pretool_hook_json",
+        "evaluate_pretool_hook",
+        "classify_shell_command",
+        "test_pretool_blocks_exempt_dir_code_write_and_ungoverned_test_execution",
+        "test_pretool_cli_parser_write_flags_parity",
+        "test_pretool_namespaced_call_mcp_tool_and_onboard_write_flag"
+      ]
+    },
+    {
+      "mandate_id": "MND-ASSAYER-RENOV-02",
+      "title": "Permit 2: Polyglot SMT Lowering Soundness and Canonical Permit Path Partitioning",
+      "artifact_digest": "2431afd27490112121686bbed7b01bc62a8959f9fd61bd05bd5ab359c2c47bb4",
+      "invariants": [
+        "INV-201 (test_smt_polyglot_truncated_remainder_soundness): Polyglot SMT lowering models '%' in Rust, Go, and TypeScript with dividend-signed truncated remainder (x - trunc_div(x, y) * y), preserving (x / y) * y + (x % y) == x and rejecting negative remainders under result >= 0.",
+        "INV-202 (test_smt_directive_string_literals_and_enum_domain_parity): normalize_directive_syntax preserves quoted string literals byte-for-byte, and BUILTIN_PYTHON_TYPE_SPECS / BUILTIN_ENUM_CONSTANTS derive enum domain values directly from runtime StrEnum definitions.",
+        "INV-203 (test_property_partition_permit_paths_matches_is_test_source_path): partition_permit_paths delegates directly to guards.is_test_source_path so Go *_test.go, colocated TS *.test.ts, and src/**/tests/*.py classify identically across inspector, permit issuance, and PreToolUse phase locks."
+      ],
+      "contract_symbols": [
+        "extract_polyglot_unit_obligations",
+        "normalize_directive_syntax",
+        "partition_permit_paths",
+        "test_smt_polyglot_truncated_remainder_soundness",
+        "test_smt_directive_string_literals_and_enum_domain_parity",
+        "test_property_partition_permit_paths_matches_is_test_source_path"
+      ]
+    },
+    {
+      "mandate_id": "MND-ASSAYER-RENOV-03",
+      "title": "Permit 3: Subprocess Overlay Isolation, Child-RSS Telemetry, and Gate Integrity",
+      "artifact_digest": "e3b3d33478168c9bc4a71935b1bc0cfc5e19867a28f9fb6b378758344f25893e",
+      "invariants": [
+        "INV-301 (test_verify_runtime_importable_patches_preserves_host_modules_and_rollback_dirs): verify_runtime_importable_patches isolates candidate imports in a timeout-bounded subprocess without mutating host sys.modules or leaking SystemExit, and restore_checkpoint prunes directories created post-checkpoint.",
+        "INV-302 (test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss): InProcessGateRunner requires real test/type execution rather than fabricating unbacked pytest/mypy attestations, and subprocess gate runners measure child peak RSS via wait4/rusage instead of hardcoding peak_memory_kb=1024.",
+        "INV-303 (test_subprocess_antigravity_runner_reaps_child_on_cancelled_error): SubprocessAntigravityRunner.run_turn terminates and awaits unfinished child processes inside a finally block across TimeoutError and asyncio.CancelledError."
+      ],
+      "contract_symbols": [
+        "verify_runtime_importable_patches",
+        "InProcessGateRunner",
+        "SubprocessAntigravityRunner",
+        "test_verify_runtime_importable_patches_preserves_host_modules_and_rollback_dirs",
+        "test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss",
+        "test_subprocess_antigravity_runner_reaps_child_on_cancelled_error"
+      ]
+    },
+    {
+      "mandate_id": "MND-ASSAYER-RENOV-04",
+      "title": "Permit 4: Canonical Unit Discovery, CLI Hermetic Gate Routing, and Workdir Parity",
+      "artifact_digest": "17eada6d2da5ab7e24b8e199425f2fcbf1f5a88f8aa404f5bf17728b14c5804f",
+      "invariants": [
+        "INV-401 (test_load_workspace_units_deduplicates_symlinks_and_skips_dirs): load_workspace_units filters non-files, enforces LoopBudget, and deduplicates canonical resolved ContainedPaths so symlinks and *.py/ directories cannot duplicate units or raise IsADirectoryError.",
+        "INV-402 (test_action_and_cli_resolve_permit_blueprint_dossier_under_workdir): CLI --permit and dossier_json arguments (and action.yml composite invocations) resolve relative paths against repo_path / JEZZ_WORKDIR with ContainedPath fallback to Path.cwd(), and CLI --gate-runner in-process routes through hermetic no-sync subprocess execution."
+      ],
+      "contract_symbols": [
+        "load_workspace_units",
+        "build_cli_parser",
+        "test_load_workspace_units_deduplicates_symlinks_and_skips_dirs",
+        "test_action_and_cli_resolve_permit_blueprint_dossier_under_workdir"
+      ]
+    },
+    {
+      "mandate_id": "MND-ASSAYER-RENOV-03B",
+      "title": "Permit 3B: Align DAG Planner Fixture Assertion with Backed InProcessGateRunner",
+      "artifact_digest": "0edbf6c43597834f2f3e89552d813c3bd15ba4fc4250b4d94d7aa5331eae1bfe",
+      "invariants": [
+        "INV-304 (test_parallel_instrument_fan_out_across_multiple_test_scopes): test_parallel_instrument_fan_out_across_multiple_test_scopes certifies occupancy under backed InProcessGateRunner execution."
+      ],
+      "contract_symbols": [
+        "test_parallel_instrument_fan_out_across_multiple_test_scopes"
+      ]
+    },
+    {
+      "mandate_id": "MND-ASSAYER-RENOV-04B",
+      "title": "Permit 4B: Strict Mypy Export Alignment in Discovery and CLI Remediation Suite",
+      "artifact_digest": "c94c338afa38b390864f0a96b56c696ebd217411c9694ee11be409cda01a3d3b",
+      "invariants": [
+        "INV-403 (test_action_and_cli_resolve_permit_blueprint_dossier_under_workdir): test_action_and_cli_resolve_permit_blueprint_dossier_under_workdir passes mypy --strict without referencing unexported module attributes."
+      ],
+      "contract_symbols": [
+        "test_action_and_cli_resolve_permit_blueprint_dossier_under_workdir"
+      ]
     }
   ],
   "architectural_notes": [],

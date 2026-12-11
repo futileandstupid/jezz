@@ -19,7 +19,6 @@ from jezz.agents import (
     DynamicGatePort,
     ElicitationCallback,
     ElicitationTicket,
-    InProcessGateRunner,
     InProcessProvisionRunner,
     PceRunStatus,
     PceRuntimeBudget,
@@ -189,6 +188,21 @@ def format_workflow_markdown(result: PceWorkflowResult) -> BoundedText:
     return "\n".join(lines)
 
 
+def _resolve_repo_or_cwd_file(repo_root: Path | None, candidate: Path) -> Path:
+    if candidate.is_absolute():
+        return candidate.resolve()
+    if repo_root is not None:
+        with contextlib.suppress(ValueError):
+            in_repo = ContainedPath.from_parts(repo_root.resolve(), candidate.as_posix())
+            if in_repo.resolved_path.is_file():
+                return in_repo.resolved_path
+    with contextlib.suppress(ValueError):
+        in_cwd = ContainedPath.from_parts(Path.cwd().resolve(), candidate.as_posix())
+        if in_cwd.resolved_path.is_file():
+            return in_cwd.resolved_path
+    return candidate.resolve()
+
+
 def _read_json_file(file_path: Path) -> str:
     resolved = file_path.resolve()
     if not resolved.is_file():
@@ -209,11 +223,13 @@ def _resolve_cli_permit(
     raw_profile: str | None,
     *,
     default_id: str,
+    repo_root: Path | None = None,
 ) -> CodePermit | None:
     if permit_path is None and raw_profile is None:
         return None
     if permit_path is not None:
-        loaded = CodePermit.model_validate_json(_read_json_file(permit_path))
+        resolved_permit = _resolve_repo_or_cwd_file(repo_root, permit_path)
+        loaded = CodePermit.model_validate_json(_read_json_file(resolved_permit))
         if raw_profile is None:
             return loaded
         return loaded.model_copy(update={"profile": PermitProfile(raw_profile)})
@@ -296,7 +312,12 @@ def _handle_inspect(ns: argparse.Namespace, streams: CliIoStreams) -> CliExitCod
     is_diff = ns.changed_since is not None or bool(ns.staged)
     final_mode = bool(getattr(ns, "final", False))
     default_id = _default_inspect_permit_id(is_diff=is_diff, final_mode=final_mode)
-    permit = _resolve_cli_permit(ns.permit, getattr(ns, "profile", None), default_id=default_id)
+    permit = _resolve_cli_permit(
+        ns.permit,
+        getattr(ns, "profile", None),
+        default_id=default_id,
+        repo_root=resolved_repo,
+    )
     allow_plugins = True if bool(getattr(ns, "allow_custom_plugins", False)) else None
     inspector = build_workspace_inspector(
         resolved_repo,
@@ -327,8 +348,10 @@ def _handle_inspect(ns: argparse.Namespace, streams: CliIoStreams) -> CliExitCod
 
 
 def _handle_audit(ns: argparse.Namespace, streams: CliIoStreams) -> CliExitCode:
-    dossier = EngineeringDossier.model_validate_json(_read_json_file(ns.dossier_json))
-    repo_dir: Path = ns.repo if ns.repo is not None else ns.dossier_json.resolve().parent
+    explicit_repo: Path | None = ns.repo.resolve() if ns.repo is not None else None
+    resolved_dossier = _resolve_repo_or_cwd_file(explicit_repo, ns.dossier_json)
+    dossier = EngineeringDossier.model_validate_json(_read_json_file(resolved_dossier))
+    repo_dir: Path = explicit_repo if explicit_repo is not None else resolved_dossier.parent
     _, units = _require_units(repo_dir, ns.target_dirs)
     audit_report = audit_pce_dossier(dossier, units)
     rendered = (
@@ -385,16 +408,18 @@ type _LoadedWorkflowInputs = tuple[
 ]
 
 
-def _load_workflow_inputs(ns: argparse.Namespace) -> _LoadedWorkflowInputs:
+def _load_workflow_inputs(ns: argparse.Namespace, repo_root: Path) -> _LoadedWorkflowInputs:
     answers = tuple(str(c) for c in (ns.clarifications or ()))
     if ns.resume_elicitation is not None:
         if not answers:
             msg = "--resume-elicitation requires at least one --clarification answer."
             raise ValueError(msg)
-        ticket = ElicitationTicket.model_validate_json(_read_json_file(ns.resume_elicitation))
+        resolved_ticket = _resolve_repo_or_cwd_file(repo_root, ns.resume_elicitation)
+        ticket = ElicitationTicket.model_validate_json(_read_json_file(resolved_ticket))
         return ticket, None, "", answers
     if ns.mandate is not None:
-        mandate = EngineeringMandate.model_validate_json(_read_json_file(ns.mandate))
+        resolved_mandate = _resolve_repo_or_cwd_file(repo_root, ns.mandate)
+        mandate = EngineeringMandate.model_validate_json(_read_json_file(resolved_mandate))
         return None, mandate, "", answers
     return None, None, str(ns.prompt), answers
 
@@ -474,12 +499,13 @@ def _build_cli_gate_and_provision_runners(
     raw_gate_timeout = getattr(ns, "gate_timeout", None)
     gates_cfg = discover_gates_config(tuple(search_roots))
     gate_timeout = resolve_gate_timeout_sec(raw_gate_timeout, project_config=gates_cfg)
-    if ns.gate_runner != GateRunnerChoice.SUBPROCESS:
-        return InProcessGateRunner(), InProcessProvisionRunner()
-    return (
-        PolyglotSubprocessGateRunner(timeout_sec=gate_timeout, ratchet_to_scope=ratchet_flag),
-        PolyglotSubprocessProvisionRunner(),
+    gate_runner = PolyglotSubprocessGateRunner(
+        timeout_sec=gate_timeout,
+        ratchet_to_scope=ratchet_flag,
     )
+    if ns.gate_runner != GateRunnerChoice.SUBPROCESS:
+        return gate_runner, InProcessProvisionRunner()
+    return gate_runner, PolyglotSubprocessProvisionRunner()
 
 
 def _execute_pce_run(
@@ -494,7 +520,7 @@ def _execute_pce_run(
     if timeout_sec <= 0.0 or timeout_sec > 3600.0:
         msg = f"Invalid --timeout-sec={timeout_sec}; expected (0, 3600]."
         raise ValueError(msg)
-    loaded = _load_workflow_inputs(ns)
+    loaded = _load_workflow_inputs(ns, resolved_repo)
     ratchet_flag = bool(getattr(ns, "ratchet", False))
     roots = (resolved_repo, Path.cwd())
     runner, provisioner = _build_cli_gate_and_provision_runners(ns, roots, ratchet_flag)
@@ -582,6 +608,7 @@ def _run_workflow_command(
         ns.permit,
         getattr(ns, "profile", None),
         default_id="PERMIT-CLI-PROFILE",
+        repo_root=resolved_repo,
     )
     result = (
         _execute_pce_run(ns, resolved_repo, permit, streams)

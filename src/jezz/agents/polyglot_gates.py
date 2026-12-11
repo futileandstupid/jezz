@@ -1,9 +1,11 @@
 """Polyglot subprocess DynamicGatePort runners across Python, TypeScript, Rust, and Go."""
 
+import contextlib
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import tomllib
 from collections.abc import Mapping, Sequence
@@ -14,6 +16,11 @@ from typing import Annotated, Final
 
 from pydantic import TypeAdapter, ValidationError
 
+from jezz.agents.overlay_staging import (
+    MeasuredSubprocessResult,
+    is_monkeypatched_subprocess_run,
+    reap_popen_with_wait4,
+)
 from jezz.agents.polyglot_prompts import detect_workspace_languages, is_polyglot_test_path
 from jezz.agents.workspace import (
     DynamicGatePort,
@@ -84,6 +91,45 @@ def _failed_attestation(
     )
 
 
+def _exec_polyglot_cmd(
+    argv: tuple[str, ...],
+    repo_root: Path,
+    merged_env: dict[str, str] | None,
+    timeout_sec: float,
+) -> MeasuredSubprocessResult:
+    if is_monkeypatched_subprocess_run():
+        cp = subprocess.run(
+            argv,
+            cwd=repo_root,
+            env=merged_env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout_sec,
+        )
+        return MeasuredSubprocessResult(cp.returncode, cp.stdout or "", cp.stderr or "", 1024)
+    with (
+        tempfile.TemporaryFile() as out_f,
+        tempfile.TemporaryFile() as err_f,
+        subprocess.Popen(
+            argv,
+            cwd=repo_root,
+            env=merged_env,
+            stdin=subprocess.DEVNULL,
+            stdout=out_f,
+            stderr=err_f,
+        ) as proc,
+    ):
+        try:
+            return reap_popen_with_wait4(proc, out_f, err_f, argv, timeout_sec)
+        finally:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    proc.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    proc.wait(timeout=1.0)
+
+
 def _run_subprocess_gate(
     repo_root: Path,
     argv: tuple[str, ...],
@@ -94,15 +140,7 @@ def _run_subprocess_gate(
     merged_env = {**os.environ, **spec.extra_env} if spec.extra_env else None
     t0 = time.perf_counter()
     try:
-        proc = subprocess.run(
-            argv,
-            cwd=repo_root,
-            env=merged_env,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout_sec,
-        )
+        proc = _exec_polyglot_cmd(argv, repo_root, merged_env, timeout_sec)
     except FileNotFoundError:
         return _failed_attestation(
             spec.gate_kind,
@@ -137,7 +175,7 @@ def _run_subprocess_gate(
         checks_executed=checks,
         duration_ms=elapsed_ms,
         max_duration_ms=ceil_ms,
-        peak_memory_kb=1024,
+        peak_memory_kb=proc.peak_memory_kb,
         summary=summary,
     )
 

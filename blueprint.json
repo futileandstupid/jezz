@@ -11,8 +11,8 @@
       "wall_rating": "package_lobby",
       "module_count": 14,
       "max_modules": 35,
-      "public_symbol_count": 170,
-      "breaker_count": 147,
+      "public_symbol_count": 173,
+      "breaker_count": 150,
       "topological_rank": 1,
       "redline_status": "existing"
     },
@@ -24,8 +24,8 @@
       "wall_rating": "compartment_wall",
       "module_count": 19,
       "max_modules": 35,
-      "public_symbol_count": 185,
-      "breaker_count": 132,
+      "public_symbol_count": 193,
+      "breaker_count": 139,
       "topological_rank": 1,
       "redline_status": "existing"
     },
@@ -50,8 +50,8 @@
       "wall_rating": "compartment_wall",
       "module_count": 20,
       "max_modules": 35,
-      "public_symbol_count": 438,
-      "breaker_count": 374,
+      "public_symbol_count": 439,
+      "breaker_count": 375,
       "topological_rank": 1,
       "redline_status": "existing"
     },
@@ -5961,6 +5961,12 @@
       "guard_kind": "jezz_callable"
     },
     {
+      "breaker_id": "jezz::cb:command_violates_bot_pr_policy",
+      "room_id": "jezz",
+      "symbol_name": "command_violates_bot_pr_policy",
+      "guard_kind": "jezz_callable"
+    },
+    {
       "breaker_id": "jezz::cb:compute_package_fingerprint",
       "room_id": "jezz",
       "symbol_name": "compute_package_fingerprint",
@@ -6156,6 +6162,18 @@
       "breaker_id": "jezz::cb:is_gated_assayer_segment",
       "room_id": "jezz",
       "symbol_name": "is_gated_assayer_segment",
+      "guard_kind": "jezz_callable"
+    },
+    {
+      "breaker_id": "jezz::cb:is_gated_sibling_steward_segment",
+      "room_id": "jezz",
+      "symbol_name": "is_gated_sibling_steward_segment",
+      "guard_kind": "jezz_callable"
+    },
+    {
+      "breaker_id": "jezz::cb:is_gated_steward_pr_tail",
+      "room_id": "jezz",
+      "symbol_name": "is_gated_steward_pr_tail",
       "guard_kind": "jezz_callable"
     },
     {
@@ -6699,6 +6717,18 @@
       "guard_kind": "strict_schema"
     },
     {
+      "breaker_id": "jezz/agents::cb:OverlayWorkerRequest",
+      "room_id": "jezz/agents",
+      "symbol_name": "OverlayWorkerRequest",
+      "guard_kind": "strict_schema"
+    },
+    {
+      "breaker_id": "jezz/agents::cb:OverlayWorkerResponse",
+      "room_id": "jezz/agents",
+      "symbol_name": "OverlayWorkerResponse",
+      "guard_kind": "strict_schema"
+    },
+    {
       "breaker_id": "jezz/agents::cb:PackageApiSummary",
       "room_id": "jezz/agents",
       "symbol_name": "PackageApiSummary",
@@ -6756,6 +6786,12 @@
       "breaker_id": "jezz/agents::cb:SealedMandateMemoryEntry",
       "room_id": "jezz/agents",
       "symbol_name": "SealedMandateMemoryEntry",
+      "guard_kind": "strict_schema"
+    },
+    {
+      "breaker_id": "jezz/agents::cb:StagedOverlayEntry",
+      "room_id": "jezz/agents",
+      "symbol_name": "StagedOverlayEntry",
       "guard_kind": "strict_schema"
     },
     {
@@ -7089,6 +7125,12 @@
       "guard_kind": "jezz_callable"
     },
     {
+      "breaker_id": "jezz/agents::cb:is_monkeypatched_subprocess_run",
+      "room_id": "jezz/agents",
+      "symbol_name": "is_monkeypatched_subprocess_run",
+      "guard_kind": "jezz_callable"
+    },
+    {
       "breaker_id": "jezz/agents::cb:is_polyglot_test_path",
       "room_id": "jezz/agents",
       "symbol_name": "is_polyglot_test_path",
@@ -7215,6 +7257,12 @@
       "guard_kind": "jezz_callable"
     },
     {
+      "breaker_id": "jezz/agents::cb:reap_popen_with_wait4",
+      "room_id": "jezz/agents",
+      "symbol_name": "reap_popen_with_wait4",
+      "guard_kind": "jezz_callable"
+    },
+    {
       "breaker_id": "jezz/agents::cb:record_certified_mandate_memory",
       "room_id": "jezz/agents",
       "symbol_name": "record_certified_mandate_memory",
@@ -7293,9 +7341,21 @@
       "guard_kind": "jezz_callable"
     },
     {
+      "breaker_id": "jezz/agents::cb:run_isolated_overlay_import_check",
+      "room_id": "jezz/agents",
+      "symbol_name": "run_isolated_overlay_import_check",
+      "guard_kind": "jezz_callable"
+    },
+    {
       "breaker_id": "jezz/agents::cb:run_memory_compaction",
       "room_id": "jezz/agents",
       "symbol_name": "run_memory_compaction",
+      "guard_kind": "jezz_callable"
+    },
+    {
+      "breaker_id": "jezz/agents::cb:run_overlay_worker_cli",
+      "room_id": "jezz/agents",
+      "symbol_name": "run_overlay_worker_cli",
       "guard_kind": "jezz_callable"
     },
     {
@@ -9357,6 +9417,12 @@
       "guard_kind": "jezz_callable"
     },
     {
+      "breaker_id": "jezz/codes::cb:map_unquoted_directive_spans",
+      "room_id": "jezz/codes",
+      "symbol_name": "map_unquoted_directive_spans",
+      "guard_kind": "jezz_callable"
+    },
+    {
       "breaker_id": "jezz/codes::cb:match_char_split_assign",
       "room_id": "jezz/codes",
       "symbol_name": "match_char_split_assign",
@@ -10798,7 +10864,6 @@
       "target_room": "jezz/agents",
       "port_symbols": [
         "CliModelOverrides",
-        "InProcessGateRunner",
         "InProcessProvisionRunner",
         "OrchestratorObservationInput",
         "PceInteractionHooks",
@@ -10823,7 +10888,7 @@
         "save_workspace_memory",
         "triage_telemetry_events"
       ],
-      "call_count": 32,
+      "call_count": 31,
       "has_breaker_guard": true,
       "redline_status": "existing"
     },
@@ -10959,7 +11024,7 @@
         "read_pyproject_jezz_table",
         "read_workspace_jezz_table"
       ],
-      "call_count": 51,
+      "call_count": 54,
       "has_breaker_guard": true,
       "redline_status": "existing"
     },
@@ -11013,7 +11078,7 @@
         "prove_workspace_contracts",
         "record_inspection_to_state"
       ],
-      "call_count": 55,
+      "call_count": 57,
       "has_breaker_guard": true,
       "redline_status": "existing"
     },
@@ -11059,7 +11124,7 @@
         "is_test_source_path",
         "read_bounded_text"
       ],
-      "call_count": 202,
+      "call_count": 204,
       "has_breaker_guard": true,
       "redline_status": "existing"
     },
@@ -11188,7 +11253,7 @@
         "is_test_source_path",
         "read_bounded_text"
       ],
-      "call_count": 12,
+      "call_count": 13,
       "has_breaker_guard": true,
       "redline_status": "existing"
     },
