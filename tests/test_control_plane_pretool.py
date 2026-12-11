@@ -138,7 +138,7 @@ def _assert_steward_mcp_builtin_decisions(repo: Path) -> None:
         nested = evaluate_pretool_hook(parse_pretool_hook_json(wire))
         assert nested.decision == PreToolDecisionKind.ALLOW, ro_tool
 
-    for cond_tool in ("steward_reconcile_fleet", "steward_rollout_pins"):
+    for cond_tool in ("steward_reconcile_fleet", "steward_rollout_pins", "steward_open_pr"):
         for ok_args in ("{}", '{"apply": false}'):
             dec = evaluate_pretool_hook(
                 PreToolHookInput(
@@ -410,3 +410,91 @@ def test_property_arbitrary_steward_and_init_flags_fail_closed(bad_flag: str) ->
     p_mut, _, p_unscoped = classify_shell_command(f"uv run jezz permit status . {bad_flag}")
     assert p_mut and p_unscoped
     assert is_bootstrap_init_shell_cmd(f"uv run jezz init ../assayer {bad_flag}") is False
+
+
+def test_steward_pr_and_bot_pr_separation_pretool_gate(tmp_path: Path) -> None:
+    """INV-001/002: steward pr ALLOW/ASK and [pretool] require_bot_pr / bot_pr_repos gh DENY."""
+    plain_repo = _seed_ws(tmp_path / "plain")
+    ro_pr = 'uv run steward pr --repo jezz --title "feat: bot pr" --head feat/bot --format json'
+    assert classify_shell_command(ro_pr) == (False, (), False)
+    assert _eval_cmd(plain_repo, ro_pr) == PreToolDecisionKind.ALLOW
+
+    for ask_pr in (
+        'uv run steward pr --repo jezz --title "feat: bot pr" --body "Closes #18" --apply',
+        'uv run --project ../steward steward pr --repo jezz --checkout . --title "feat: x"',
+        'uv run --project ../steward steward pr --repo jezz --checkout . --title "feat: x" --apply',
+    ):
+        assert is_human_gated_vcs_command(ask_pr) is True, ask_pr
+        assert _eval_cmd(plain_repo, ask_pr) == PreToolDecisionKind.ASK, ask_pr
+
+    for bad_pr in (
+        'uv run --project /tmp/evil_pkg steward pr --repo jezz --title "x" --apply',
+        'uv run steward pr --repo jezz --title "x" --unknown-flag',
+    ):
+        assert _eval_cmd(plain_repo, bad_pr) == PreToolDecisionKind.DENY, bad_pr
+
+    bot_repo = _seed_ws(
+        tmp_path / "bot_enforced",
+        pyproj_extra="\n[tool.jezz.pretool]\nrequire_bot_pr = true\n",
+    )
+    blocked = evaluate_pretool_hook(
+        PreToolHookInput(
+            tool_name="run_command",
+            command_line='gh pr create --title "feat: human pr" --body "deadlocks"',
+            workspace_paths=(str(bot_repo),),
+        )
+    )
+    assert blocked.decision == PreToolDecisionKind.DENY
+    assert "BOT_PR_SEPARATION_REQUIRED" in (blocked.reason or "")
+
+    ctrl_repo = _seed_ws(
+        tmp_path / "ctrl",
+        pyproj_extra='\n[tool.jezz.pretool]\nbot_pr_repos = ["jezz"]\n',
+    )
+    assert (
+        _eval_cmd(ctrl_repo, 'gh pr create --repo futileandstupid/jezz --title "x" --body "y"')
+        == PreToolDecisionKind.DENY
+    )
+    assert (
+        _eval_cmd(ctrl_repo, 'gh pr create -R jezz --title "x" --body "y"')
+        == PreToolDecisionKind.DENY
+    )
+    assert (
+        _eval_cmd(ctrl_repo, 'gh pr create --repo futileandstupid/alloy --title "x" --body "y"')
+        == PreToolDecisionKind.ASK
+    )
+    assert (
+        _eval_cmd(ctrl_repo, 'gh pr create --title "chore: local repo" --body "ok"')
+        == PreToolDecisionKind.ASK
+    )
+
+
+def test_workspace_inspector_preserves_sec001_policy(tmp_path: Path) -> None:
+    """INV-003: build_workspace_inspector retains [tool.jezz.sec_001] allowed_binaries policy."""
+    sec_toml = (
+        "\n[tool.jezz.sec_001.allowed_binaries.gh]\n"
+        'allowed_subcommands = ["auth"]\n'
+        'allowed_flags = ["--user"]\n'
+        'value_flags = ["--user"]\n'
+    )
+    repo = _seed_ws(tmp_path / "sec001_ws", pyproj_extra=sec_toml)
+    (repo / "src" / "pkg" / "core.py").write_text(
+        "import subprocess\n"
+        "from jezz.guards import IdentifierStr, jezz_callable\n\n"
+        "@jezz_callable\n"
+        "def fetch_tok(login: IdentifierStr) -> str:\n"
+        '    proc = subprocess.run(("gh", "auth", "token", "--user", login), '
+        "capture_output=True, text=True, check=False, timeout=10)\n"
+        "    return proc.stdout.strip()\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_core.py").write_text(
+        "from pkg.core import fetch_tok\n\n\n"
+        "def test_ok() -> None:\n    assert callable(fetch_tok)\n",
+        encoding="utf-8",
+    )
+    units = discover_workspace_units(repo)
+    inspector = build_workspace_inspector(repo, units)
+    assert inspector.manifest.sec001_policy.lookup_binary("gh") is not None
+    report = inspector.inspect_rough_in(units)
+    assert report.is_occupiable, [f.message for f in report.unwaived_violations()]

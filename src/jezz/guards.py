@@ -99,7 +99,7 @@ UV_RUN_SAFE_FLAGS: Final[frozenset[str]] = _words(
 )
 PERMIT_ISSUANCE_TOOLS: Final[frozenset[str]] = _words("pce_open_permit pce_seal_charter")
 STEWARD_CONDITIONAL_MCP_TOOLS: Final[frozenset[str]] = _words(
-    "steward_reconcile_fleet steward_rollout_pins"
+    "steward_reconcile_fleet steward_rollout_pins steward_open_pr"
 )
 READONLY_TOOL_ALLOWLIST: Final[frozenset[str]] = _words(
     "read_file view_file view_file_outline view_code_item grep_search find_by_name "

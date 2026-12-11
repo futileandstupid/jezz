@@ -54,10 +54,13 @@ from jezz.guards import (
     strip_benign_env_and_uv_run,
 )
 from jezz.mcp_reload import (
+    STEWARD_PR_RO_SPEC,
     classify_assayer_segment,
     classify_git_rm_segment,
     is_deletion_segment,
     is_gated_assayer_segment,
+    is_gated_sibling_steward_segment,
+    is_gated_steward_pr_tail,
 )
 
 JEZZ_REPO_URL: Final[str] = "https://github.com/futileandstupid/jezz"
@@ -296,6 +299,7 @@ def _classify_steward(tail: Sequence[str]) -> tuple[bool, tuple[str, ...], bool]
         "issues": _STEWARD_ISSUES_SPEC,
         "reconcile": _STEWARD_RECONCILE_RO_SPEC,
         "rollout": _STEWARD_ROLLOUT_RO_SPEC,
+        "pr": STEWARD_PR_RO_SPEC,
     }
     if (spec := ro_specs.get(sub)) is not None:
         return _ro_unless(not matches_ro_flag_spec(rest, spec), tail)
@@ -646,10 +650,12 @@ def _is_gated_steward_segment(tail: Sequence[str]) -> bool:
         return "--apply" in rest and matches_ro_flag_spec(rest, _STEWARD_RECONCILE_ASK_SPEC)
     if sub == "rollout":
         return "--apply" in rest and matches_ro_flag_spec(rest, _STEWARD_ROLLOUT_ASK_SPEC)
-    return False
+    return sub == "pr" and is_gated_steward_pr_tail(rest)
 
 
 def _is_gated_vcs_seg(seg: Sequence[str]) -> bool:
+    if is_gated_sibling_steward_segment(seg):
+        return True
     rem, bad = strip_benign_env_and_uv_run(seg)
     if bad or not rem:
         return False

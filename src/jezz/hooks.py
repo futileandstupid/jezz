@@ -25,6 +25,7 @@ from jezz.guards import (
     read_bounded_text,
 )
 from jezz.mcp_reload import (
+    command_violates_bot_pr_policy,
     is_authorized_permit_directory_target,
     is_repo_root_token,
     to_repo_rel_candidates,
@@ -583,6 +584,31 @@ def _decide_bootstrap_init(repo_root: Path, cwd_anchor: Path, cmd_str: str) -> P
     )
 
 
+def _evaluate_special_command_gate(
+    repo_root: Path,
+    cwd_anchor: Path,
+    cmd_str: str,
+    cfg: PreToolHookConfig,
+) -> PreToolHookOutput | None:
+    if is_permit_issuance_shell_cmd(cmd_str):
+        return _decide_permit_issuance(repo_root, cfg)
+    if is_bootstrap_init_shell_cmd(cmd_str):
+        return _decide_bootstrap_init(repo_root, cwd_anchor, cmd_str)
+    if (bot_pr_err := command_violates_bot_pr_policy(repo_root, cmd_str)) is not None:
+        return _record_and_return_pretool(
+            repo_root, PreToolHookOutput(decision=PreToolDecisionKind.DENY, reason=bot_pr_err)
+        )
+    if is_human_gated_vcs_command(cmd_str):
+        msg = (
+            "JBC/PCE PreToolUse Gate (VCS_RELEASE_CONFIRMATION): Human confirmation required "
+            "for Git history, push, pull-request, issue, release, or fleet apply operation."
+        )
+        return _record_and_return_pretool(
+            repo_root, PreToolHookOutput(decision=PreToolDecisionKind.ASK, reason=msg)
+        )
+    return None
+
+
 def _evaluate_command_pretool(
     repo_root: Path,
     cwd_anchor: Path,
@@ -598,18 +624,10 @@ def _evaluate_command_pretool(
         return _record_and_return_pretool(
             repo_root, _evaluate_governed_targets(repo_root, [], True, cfg.mode)
         )
-    if not payload.args_truncated and is_permit_issuance_shell_cmd(cmd_str):
-        return _decide_permit_issuance(repo_root, cfg)
-    if not payload.args_truncated and is_bootstrap_init_shell_cmd(cmd_str):
-        return _decide_bootstrap_init(repo_root, cwd_anchor, cmd_str)
-    if not payload.args_truncated and is_human_gated_vcs_command(cmd_str):
-        msg = (
-            "JBC/PCE PreToolUse Gate (VCS_RELEASE_CONFIRMATION): Human confirmation required "
-            "for Git history, push, pull-request, issue, release, or fleet apply operation."
-        )
-        return _record_and_return_pretool(
-            repo_root, PreToolHookOutput(decision=PreToolDecisionKind.ASK, reason=msg)
-        )
+    if not payload.args_truncated and (
+        gated := _evaluate_special_command_gate(repo_root, cwd_anchor, cmd_str, cfg)
+    ):
+        return gated
     is_mutating, cmd_targets, unscoped = _extract_command_mutation_targets(
         repo_root, cmd_str, cwd_anchor
     )
