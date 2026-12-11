@@ -261,6 +261,7 @@ def _run_cli_final_gates(
     runner = PolyglotSubprocessGateRunner(
         timeout_sec=gate_timeout,
         ratchet_to_scope=(scoped_paths is not None),
+        max_memory_kb=gates_cfg.max_memory_kb if gates_cfg is not None else 524_288,
     )
     return runner.run_gates(sandbox, units)
 
@@ -502,6 +503,7 @@ def _build_cli_gate_and_provision_runners(
     gate_runner = PolyglotSubprocessGateRunner(
         timeout_sec=gate_timeout,
         ratchet_to_scope=ratchet_flag,
+        max_memory_kb=gates_cfg.max_memory_kb if gates_cfg is not None else 524_288,
     )
     if ns.gate_runner != GateRunnerChoice.SUBPROCESS:
         return gate_runner, InProcessProvisionRunner()

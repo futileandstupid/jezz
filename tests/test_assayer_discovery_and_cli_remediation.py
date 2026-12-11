@@ -6,6 +6,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -20,13 +21,14 @@ from jezz.agents.polyglot_gates import PolyglotSubprocessGateRunner
 from jezz.agents.provision import InProcessProvisionRunner, ProvisionPort
 from jezz.agents.schemas import PceRuntimeBudget
 from jezz.agents.specialists import PceModelSuite
-from jezz.agents.workspace import DynamicGatePort
+from jezz.agents.workspace import DynamicGatePort, WorkspaceSandbox
 from jezz.behaviors import build_greenfield_contract_first_graph
 from jezz.cli import main
 from jezz.codes.blueprint import extract_blueprint
 from jezz.codes.discovery import discover_workspace_units
 from jezz.codes.inspector import BuildingInspector, compute_units_digest, load_workspace_units
 from jezz.codes.permits import CodePermit, GateAttestation, GateKind, issue_certificate
+from jezz.codes.polyglot_ir import InspectedUnit
 from jezz.guards import ContainedPath, read_bounded_text
 from jezz.methodology import (
     DomainInvariant,
@@ -80,6 +82,9 @@ dependencies = ["icontract>=2.7", "jezz>=0.9.0"]
 
 [dependency-groups]
 dev = ["pytest>=9.0", "hypothesis>=6.100"]
+
+[tool.jezz.gates]
+max_memory_kb = 1048576
 """
 
 
@@ -258,7 +263,50 @@ def _assert_action_composite_gate(tmp_path: Path, mono: Path) -> None:
     assert "audit_rc=0" in gh_lines
 
 
+def _stub_passing_gates(
+    _self: PolyglotSubprocessGateRunner,
+    _sandbox: WorkspaceSandbox,
+    _units: Sequence[InspectedUnit],
+) -> tuple[GateAttestation, ...]:
+    return (
+        GateAttestation(
+            gate_kind=GateKind.DYNAMIC_SUITE,
+            tool_name="pytest",
+            passed=True,
+            exit_code=0,
+            checks_executed=2,
+            summary="2 passed",
+        ),
+        GateAttestation(
+            gate_kind=GateKind.STATIC_TYPES,
+            tool_name="mypy",
+            passed=True,
+            exit_code=0,
+            checks_executed=2,
+            summary="Success",
+        ),
+    )
+
+
 def _assert_cli_inprocess_uses_subprocess_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen_mem_kb: list[int] = []
+    orig_runner = PolyglotSubprocessGateRunner
+
+    def _spy_gate_runner(
+        timeout_sec: float = 45.0,
+        *,
+        ratchet_to_scope: bool = False,
+        max_memory_kb: int = 524_288,
+    ) -> PolyglotSubprocessGateRunner:
+        seen_mem_kb.append(max_memory_kb)
+        return orig_runner(
+            timeout_sec=timeout_sec,
+            ratchet_to_scope=ratchet_to_scope,
+            max_memory_kb=max_memory_kb,
+        )
+
+    monkeypatch.setattr(cli_mod, "PolyglotSubprocessGateRunner", _spy_gate_runner)
+    monkeypatch.setattr(PolyglotSubprocessGateRunner, "run_gates", _stub_passing_gates)
     captured_ports: list[tuple[DynamicGatePort | None, ProvisionPort | None]] = []
     orig_orch = PceWorkflowOrchestrator
 
@@ -299,6 +347,12 @@ def _assert_cli_inprocess_uses_subprocess_gate(monkeypatch: pytest.MonkeyPatch) 
     assert len(captured_ports) == 1
     assert isinstance(captured_ports[0][0], PolyglotSubprocessGateRunner)
     assert isinstance(captured_ports[0][1], InProcessProvisionRunner)
+    rc_final = main(
+        ["inspect", "services/api", "--final", "--permit", "permit.json"],
+        stdout=io.StringIO(),
+    )
+    assert rc_final == 0
+    assert seen_mem_kb == [1_048_576, 1_048_576]
 
 
 def test_action_and_cli_resolve_permit_blueprint_dossier_under_workdir(

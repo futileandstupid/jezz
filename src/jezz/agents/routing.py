@@ -175,6 +175,7 @@ class JezzGatesConfig(BaseModel):
     model_config = STRICT_FROZEN_CONFIG
 
     timeout_sec: GateTimeoutSec = 45.0
+    max_memory_kb: Annotated[int, Field(ge=64, le=16_777_216)] = 524_288
 
 
 class CliModelOverrides(BaseModel):

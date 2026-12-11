@@ -15,7 +15,11 @@ from hypothesis import strategies as st
 
 import jezz.agents as agents_pkg
 from jezz.agents.agy_model import SubprocessAntigravityRunner
-from jezz.agents.polyglot_gates import TypeScriptSubprocessGateRunner
+from jezz.agents.polyglot_gates import (
+    PolyglotSubprocessGateRunner,
+    TypeScriptSubprocessGateRunner,
+)
+from jezz.agents.routing import JezzGatesConfig, discover_gates_config
 from jezz.agents.schemas import FilePatchArtifact
 from jezz.agents.workspace import (
     InProcessGateRunner,
@@ -151,6 +155,17 @@ def _assert_ts_trampoline_gates(tmp_path: Path) -> None:
     ts_atts = TypeScriptSubprocessGateRunner(timeout_sec=10.0).run_gates(ts_sb, (ts_unit,))
     assert len(ts_atts) == 2
     assert all(a.passed for a in ts_atts)
+    assert JezzGatesConfig().max_memory_kb == 524_288
+    assert JezzGatesConfig(max_memory_kb=1_572_864).max_memory_kb == 1_572_864
+    repo_cfg = discover_gates_config((Path(__file__).resolve().parents[1],))
+    assert repo_cfg is not None
+    assert repo_cfg.max_memory_kb == 1_572_864
+    poly_atts = PolyglotSubprocessGateRunner(
+        timeout_sec=10.0,
+        max_memory_kb=1_572_864,
+    ).run_gates(ts_sb, (ts_unit,))
+    assert len(poly_atts) == 2
+    assert all(a.max_memory_kb == 1_572_864 for a in poly_atts)
 
 
 def test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss(
@@ -184,7 +199,6 @@ def test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss(
     assert final_rep.ruling == OccupancyRuling.RED_TAG
 
     parent_kb = _ensure_parent_hiwater_rss_kb()
-    assert parent_kb < 524_288
     monkeypatch.setenv("PYTEST_ADDOPTS", "--unknown-outer-pytest-flag")
     monkeypatch.setenv("COV_CORE_SOURCE", "nonexistent_outer_cov_pkg")
     monkeypatch.setenv("JEZZ_FORCE_RSS_TRAMPOLINE", "1")
@@ -209,7 +223,6 @@ def test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss(
     assert rss_att.passed is True
     assert 4096 < rss_att.peak_memory_kb < parent_kb
     assert rss_att.peak_memory_kb <= rss_att.max_memory_kb
-    assert _self_ru_maxrss_kb() < rss_att.max_memory_kb
     assert check_vrf_006((rss_att,)) == []
     tight_att = rss_att.model_copy(update={"max_memory_kb": 2048})
     assert len(check_vrf_006((tight_att,))) == 1

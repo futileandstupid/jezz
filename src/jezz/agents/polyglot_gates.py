@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Final
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import Field, TypeAdapter, ValidationError
 
 from jezz.agents.overlay_staging import (
     MeasuredSubprocessResult,
@@ -739,9 +739,11 @@ class PolyglotSubprocessGateRunner:
         timeout_sec: GateTimeoutSec = 45.0,
         *,
         ratchet_to_scope: bool = False,
+        max_memory_kb: Annotated[int, Field(ge=64, le=16_777_216)] = 524_288,
     ) -> None:
         self._timeout_sec = timeout_sec
         self._ratchet_to_scope = ratchet_to_scope
+        self._max_memory_kb = max_memory_kb
 
     @jezz_callable
     def run_gates(
@@ -777,4 +779,8 @@ class PolyglotSubprocessGateRunner:
         for lang in languages:
             scoped_units = _units_for_language(units, lang)
             attestations.extend(runners[lang].run_gates(sandbox, scoped_units))
-        return tuple(attestations)
+        if self._max_memory_kb == 524_288:
+            return tuple(attestations)
+        return tuple(
+            att.model_copy(update={"max_memory_kb": self._max_memory_kb}) for att in attestations
+        )

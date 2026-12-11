@@ -708,21 +708,6 @@
       ]
     },
     {
-      "mandate_id": "MND-ASSAYER-RENOV-04",
-      "title": "Permit 4: Canonical Unit Discovery, CLI Hermetic Gate Routing, and Workdir Parity",
-      "artifact_digest": "17eada6d2da5ab7e24b8e199425f2fcbf1f5a88f8aa404f5bf17728b14c5804f",
-      "invariants": [
-        "INV-401 (test_load_workspace_units_deduplicates_symlinks_and_skips_dirs): load_workspace_units filters non-files, enforces LoopBudget, and deduplicates canonical resolved ContainedPaths so symlinks and *.py/ directories cannot duplicate units or raise IsADirectoryError.",
-        "INV-402 (test_action_and_cli_resolve_permit_blueprint_dossier_under_workdir): CLI --permit and dossier_json arguments (and action.yml composite invocations) resolve relative paths against repo_path / JEZZ_WORKDIR with ContainedPath fallback to Path.cwd(), and CLI --gate-runner in-process routes through hermetic no-sync subprocess execution."
-      ],
-      "contract_symbols": [
-        "load_workspace_units",
-        "build_cli_parser",
-        "test_load_workspace_units_deduplicates_symlinks_and_skips_dirs",
-        "test_action_and_cli_resolve_permit_blueprint_dossier_under_workdir"
-      ]
-    },
-    {
       "mandate_id": "MND-ASSAYER-RENOV-03B",
       "title": "Permit 3B: Align DAG Planner Fixture Assertion with Backed InProcessGateRunner",
       "artifact_digest": "0edbf6c43597834f2f3e89552d813c3bd15ba4fc4250b4d94d7aa5331eae1bfe",
@@ -765,13 +750,27 @@
     },
     {
       "mandate_id": "MND-ASSAYER-RENOV-03",
-      "title": "Permit 3F: Bound Parent RSS Probe Below Outer VRF-006 512 MiB Ceiling",
-      "artifact_digest": "f99e5bda9f2870a562306182fc8bfae54e4b343ecd42282cf03fceeb1a424247",
+      "title": "Permit 3G: Configurable [tool.jezz.gates] max_memory_kb Ceiling",
+      "artifact_digest": "1c09e1376a274d879ba5fc7cc7f0eecce26c5a6a48c8335d217526e254b536b6",
       "invariants": [
-        "INV-302 (test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss): test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss verifies child peak_memory_kb < parent_ru_maxrss_kb without inflating the outer pytest process above JBC-VRF-006's 524288 KiB ceiling."
+        "INV-302 (test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss): JezzGatesConfig and PolyglotSubprocessGateRunner enforce configurable [tool.jezz.gates] max_memory_kb ceilings while subprocess gate runners measure child peak RSS via wait4/rusage."
       ],
       "contract_symbols": [
+        "JezzGatesConfig",
+        "PolyglotSubprocessGateRunner",
         "test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss"
+      ]
+    },
+    {
+      "mandate_id": "MND-ASSAYER-RENOV-04",
+      "title": "Permit 4C: CLI [tool.jezz.gates] max_memory_kb Wiring",
+      "artifact_digest": "90736b51fd64b48d7571ca031311e534aeb5d9f995fc28d3cc80034f03fddd1e",
+      "invariants": [
+        "INV-402 (test_action_and_cli_resolve_permit_blueprint_dossier_under_workdir): CLI inspect --final and workflow gate runners propagate [tool.jezz.gates] max_memory_kb from workspace configuration into PolyglotSubprocessGateRunner."
+      ],
+      "contract_symbols": [
+        "build_cli_parser",
+        "test_action_and_cli_resolve_permit_blueprint_dossier_under_workdir"
       ]
     }
   ],
