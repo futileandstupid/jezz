@@ -765,14 +765,13 @@
     },
     {
       "mandate_id": "MND-ASSAYER-RENOV-03",
-      "title": "Permit 3E: Restore PceWorkflowOrchestrator __all__ Export and InProcessGateRunner SMT Import",
-      "artifact_digest": "9499635c97dc26f8568a3829c449a3f9196b75aa290a2b1ed2d148eaf5039148",
+      "title": "Permit 3F: Bound Parent RSS Probe Below Outer VRF-006 512 MiB Ceiling",
+      "artifact_digest": "f99e5bda9f2870a562306182fc8bfae54e4b343ecd42282cf03fceeb1a424247",
       "invariants": [
-        "INV-301 (test_agents_package_lazy_reexports_and_dir_parity): jezz.agents.__all__ exports PceWorkflowOrchestrator and InProcessGateRunner(dynamic_check=...) executes prove_workspace_contracts without NameError."
+        "INV-302 (test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss): test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss verifies child peak_memory_kb < parent_ru_maxrss_kb without inflating the outer pytest process above JBC-VRF-006's 524288 KiB ceiling."
       ],
       "contract_symbols": [
-        "InProcessGateRunner",
-        "test_agents_package_lazy_reexports_and_dir_parity"
+        "test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss"
       ]
     }
   ],

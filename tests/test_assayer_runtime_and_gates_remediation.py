@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import os
+import resource
 import stat
 import sys
 import tempfile
@@ -120,11 +121,20 @@ def test_add_prop(a: int, b: int) -> None:
 '''
 
 
-def _inflate_parent_hiwater_rss() -> None:
-    buf = bytearray(540 * 1024 * 1024)
-    for idx in range(0, len(buf), 65_536):
-        buf[idx] = 1
-    assert buf[0] == 1
+def _self_ru_maxrss_kb() -> int:
+    raw = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    return max(1, raw // 1024) if sys.platform == "darwin" else max(1, raw)
+
+
+def _ensure_parent_hiwater_rss_kb() -> int:
+    curr_kb = _self_ru_maxrss_kb()
+    if curr_kb < 184_320:
+        buf = bytearray(160 * 1024 * 1024)
+        for idx in range(0, len(buf), 65_536):
+            buf[idx] = 1
+        assert buf[0] == 1
+        del buf
+    return _self_ru_maxrss_kb()
 
 
 def _assert_ts_trampoline_gates(tmp_path: Path) -> None:
@@ -173,7 +183,8 @@ def test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss(
     final_rep = inspector.inspect_final(units, attestations=atts)
     assert final_rep.ruling == OccupancyRuling.RED_TAG
 
-    _inflate_parent_hiwater_rss()
+    parent_kb = _ensure_parent_hiwater_rss_kb()
+    assert parent_kb < 524_288
     monkeypatch.setenv("PYTEST_ADDOPTS", "--unknown-outer-pytest-flag")
     monkeypatch.setenv("COV_CORE_SOURCE", "nonexistent_outer_cov_pkg")
     monkeypatch.setenv("JEZZ_FORCE_RSS_TRAMPOLINE", "1")
@@ -185,8 +196,8 @@ def test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss(
         (
             '"""RSS allocation probe."""\n\n'
             "def test_big_alloc() -> None:\n"
-            '    """Touch 32 MiB buffer so child RSS exceeds 4 MiB."""\n'
-            "    buf = bytearray(32 * 1024 * 1024)\n"
+            '    """Touch 8 MiB buffer so child RSS exceeds 4 MiB while below parent RSS."""\n'
+            "    buf = bytearray(8 * 1024 * 1024)\n"
             "    for idx in range(0, len(buf), 4096):\n"
             "        buf[idx] = 1\n"
             "    assert buf[0] == 1\n"
@@ -196,7 +207,9 @@ def test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss(
     rss_sb = WorkspaceSandbox(rss_ws, frozenset({"tests/test_big_alloc.py"}))
     rss_att = UvSubprocessGateRunner(ratchet_to_scope=True).run_gates(rss_sb, rss_units)[0]
     assert rss_att.passed is True
-    assert 4096 < rss_att.peak_memory_kb <= rss_att.max_memory_kb
+    assert 4096 < rss_att.peak_memory_kb < parent_kb
+    assert rss_att.peak_memory_kb <= rss_att.max_memory_kb
+    assert _self_ru_maxrss_kb() < rss_att.max_memory_kb
     assert check_vrf_006((rss_att,)) == []
     tight_att = rss_att.model_copy(update={"max_memory_kb": 2048})
     assert len(check_vrf_006((tight_att,))) == 1
