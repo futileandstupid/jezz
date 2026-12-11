@@ -745,24 +745,6 @@
       ]
     },
     {
-      "mandate_id": "MND-ASSAYER-RENOV-03",
-      "title": "Permit 3: Subprocess Overlay Isolation, Child-RSS Telemetry, and Gate Integrity",
-      "artifact_digest": "7e5e9dff8398dc7c4cad073698aaec8fa37e33cc0443a0de0895874d1c61b468",
-      "invariants": [
-        "INV-301 (test_verify_runtime_importable_patches_preserves_host_modules_and_rollback_dirs): verify_runtime_importable_patches isolates candidate imports in a timeout-bounded subprocess without mutating host sys.modules or leaking SystemExit, and restore_checkpoint prunes directories created post-checkpoint.",
-        "INV-302 (test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss): InProcessGateRunner requires real test/type execution rather than fabricating unbacked pytest/mypy attestations, and subprocess gate runners measure child peak RSS via wait4/rusage instead of hardcoding peak_memory_kb=1024.",
-        "INV-303 (test_subprocess_antigravity_runner_reaps_child_on_cancelled_error): SubprocessAntigravityRunner.run_turn terminates and awaits unfinished child processes inside a finally block across TimeoutError and asyncio.CancelledError."
-      ],
-      "contract_symbols": [
-        "verify_runtime_importable_patches",
-        "InProcessGateRunner",
-        "SubprocessAntigravityRunner",
-        "test_verify_runtime_importable_patches_preserves_host_modules_and_rollback_dirs",
-        "test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss",
-        "test_subprocess_antigravity_runner_reaps_child_on_cancelled_error"
-      ]
-    },
-    {
       "mandate_id": "MND-ASSAYER-RENOV-01",
       "title": "Permit 1: PreToolUse Gate, Shell Allowlist, and MCP Envelope Hardening",
       "artifact_digest": "3f8c1e106f00137a709bc7a754f8ce2b5db57b05372c3718fab6f9dfb3eef092",
@@ -779,6 +761,22 @@
         "test_pretool_blocks_exempt_dir_code_write_and_ungoverned_test_execution",
         "test_pretool_cli_parser_write_flags_parity",
         "test_pretool_namespaced_call_mcp_tool_and_onboard_write_flag"
+      ]
+    },
+    {
+      "mandate_id": "MND-ASSAYER-RENOV-03",
+      "title": "Permit 3D: Lean Subprocess Worker & Lazy Agents Package Initialization",
+      "artifact_digest": "6d9921792d7bad6510f27b8605fbd93f28b6902994324560cd8149224e37a57b",
+      "invariants": [
+        "INV-301 (test_verify_runtime_importable_patches_preserves_host_modules_and_rollback_dirs): verify_runtime_importable_patches isolates candidate imports in a lean timeout-bounded subprocess without eagerly importing pydantic_ai/z3, mutating host sys.modules, or leaking SystemExit, and restore_checkpoint prunes directories created post-checkpoint.",
+        "INV-302 (test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss): InProcessGateRunner requires real test/type execution rather than fabricating unbacked pytest/mypy attestations, and subprocess gate runners measure child peak RSS via wait4/rusage instead of hardcoding peak_memory_kb=1024.",
+        "INV-303 (test_subprocess_antigravity_runner_reaps_child_on_cancelled_error): SubprocessAntigravityRunner.run_turn terminates and awaits unfinished child processes inside a finally block across TimeoutError and asyncio.CancelledError."
+      ],
+      "contract_symbols": [
+        "verify_runtime_importable_patches",
+        "test_verify_runtime_importable_patches_preserves_host_modules_and_rollback_dirs",
+        "test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss",
+        "test_subprocess_antigravity_runner_reaps_child_on_cancelled_error"
       ]
     }
   ],

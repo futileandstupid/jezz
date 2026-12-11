@@ -17,12 +17,10 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
-from typing import Annotated, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Annotated, Protocol, runtime_checkable
 
 from pydantic import Field
-from pydantic_ai import FunctionToolset, ModelRetry, RunContext
 
-from jezz.agents.env_introspect import inspect_installed_package_api
 from jezz.agents.overlay_staging import (
     SCRUBBED_OUTER_PYTEST_ENV,
     MeasuredSubprocessResult,
@@ -35,23 +33,6 @@ from jezz.agents.overlay_staging import (
     run_trampoline_gate,
 )
 from jezz.agents.overlay_staging import find_type_alias_misuse as find_type_alias_misuse
-from jezz.agents.polyglot_prompts import is_polyglot_test_path
-from jezz.agents.schemas import FilePatchArtifact
-from jezz.codes.adapters import parse_any_source_unit
-from jezz.codes.ast_graph import build_workspace_ast_graph, extract_symbol_source_slice
-from jezz.codes.ast_utils import (
-    SourceUnit,
-    infer_is_test_file,
-    infer_module_name,
-    parse_source_unit,
-)
-from jezz.codes.codebook import CODE_BOOK
-from jezz.codes.discovery import discover_workspace_units
-from jezz.codes.inspector import BuildingInspector
-from jezz.codes.permits import CodePermit, GateAttestation, GateKind
-from jezz.codes.polyglot_ir import InspectedUnit, PolyglotUnit
-from jezz.codes.ratchet import DifferentialScope, inspect_differential_rough_in
-from jezz.codes.smt import prove_workspace_contracts
 from jezz.guards import (
     BoundedText,
     ContainedPath,
@@ -64,8 +45,29 @@ from jezz.guards import (
     jezz_callable,
     read_bounded_text,
 )
-from jezz.methodology.dossier import extract_compiled_symbols
-from jezz.methodology.mandate import DomainInvariant, EngineeringMandate, ModuleWriteScope
+
+if TYPE_CHECKING or __name__ != "__main__":
+    from pydantic_ai import FunctionToolset, ModelRetry, RunContext
+
+    from jezz.agents.env_introspect import inspect_installed_package_api
+    from jezz.agents.polyglot_prompts import is_polyglot_test_path
+    from jezz.agents.schemas import FilePatchArtifact
+    from jezz.codes.adapters import parse_any_source_unit
+    from jezz.codes.ast_graph import build_workspace_ast_graph, extract_symbol_source_slice
+    from jezz.codes.ast_utils import (
+        SourceUnit,
+        infer_is_test_file,
+        infer_module_name,
+        parse_source_unit,
+    )
+    from jezz.codes.codebook import CODE_BOOK
+    from jezz.codes.discovery import discover_workspace_units
+    from jezz.codes.inspector import BuildingInspector
+    from jezz.codes.permits import CodePermit, GateAttestation, GateKind
+    from jezz.codes.polyglot_ir import InspectedUnit, PolyglotUnit
+    from jezz.codes.ratchet import DifferentialScope, inspect_differential_rough_in
+    from jezz.methodology.dossier import extract_compiled_symbols
+    from jezz.methodology.mandate import DomainInvariant, EngineeringMandate, ModuleWriteScope
 
 type DynamicCheckFn = Callable[["WorkspaceSandbox", Sequence[InspectedUnit]], PositiveInt]
 type GateTimeoutSec = Annotated[FiniteFloat, Field(gt=0.0, le=600.0)]

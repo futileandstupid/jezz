@@ -12,6 +12,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+import jezz.agents as agents_pkg
 from jezz.agents.agy_model import SubprocessAntigravityRunner
 from jezz.agents.polyglot_gates import TypeScriptSubprocessGateRunner
 from jezz.agents.schemas import FilePatchArtifact
@@ -48,8 +49,14 @@ def test_verify_runtime_importable_patches_preserves_host_modules_and_rollback_d
 
     clean_patch = FilePatchArtifact(
         file_path="src/jezz/temp_mod.py",
-        source_code='"""Temp."""\nVALUE: int = 1\n',
-        rationale="probe isolated import",
+        source_code=(
+            '"""Temp."""\n'
+            "import sys\n"
+            'assert "pydantic_ai" not in sys.modules, "child worker eagerly loaded pydantic_ai"\n'
+            'assert "z3" not in sys.modules, "child worker eagerly loaded z3"\n'
+            "VALUE: int = 1\n"
+        ),
+        rationale="probe lean isolated import",
     )
     assert verify_runtime_importable_patches(sb, (clean_patch,)) is None
     assert sys.modules["jezz.agents.workspace"].WorkspaceSandbox is ws_before
@@ -283,3 +290,32 @@ def test_property_checkpoint_restore_prunes_only_post_checkpoint_dirs(
                 assert dir_cp.resolved_path.is_dir()
             else:
                 assert not dir_cp.resolved_path.exists()
+
+
+def test_agents_package_lazy_reexports_and_dir_parity() -> None:
+    """Verify PEP 562 lazy re-exports in jezz.agents resolve all 14 submodules cleanly."""
+    assert dir(agents_pkg) == sorted(agents_pkg.__all__)
+    representative_exports = (
+        "SubprocessAntigravityRunner",
+        "PromptCacheMode",
+        "PackageApiSummary",
+        "TelemetryEventKind",
+        "FrameNode",
+        "PceWorkflowOrchestrator",
+        "PolyglotSubprocessGateRunner",
+        "JBC_GO_BRIEF",
+        "TlsResilientModel",
+        "InProcessProvisionRunner",
+        "CliModelOverrides",
+        "FilePatchArtifact",
+        "PceModelSuite",
+        "WorkspaceSandbox",
+    )
+    for sym in representative_exports:
+        vars(agents_pkg).pop(sym, None)
+        resolved = getattr(agents_pkg, sym)
+        assert resolved is not None
+        assert getattr(agents_pkg, sym) is resolved
+    with pytest.raises(AttributeError):
+        _ = getattr(agents_pkg, "NONEXISTENT_AGENTS_EXPORT_SYMBOL")
+

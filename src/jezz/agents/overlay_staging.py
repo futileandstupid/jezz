@@ -13,13 +13,10 @@ from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Annotated, Final, cast
+from typing import IO, TYPE_CHECKING, Annotated, Final, cast
 
 from pydantic import BaseModel, Field, ValidationError
 
-from jezz.codes.ast_utils import SourceUnit, dotted_expr_name
-from jezz.codes.polyglot_ir import InspectedUnit, PolyglotUnit
-from jezz.codes.smt import ContractProofStatus, prove_workspace_contracts
 from jezz.guards import (
     STRICT_FROZEN_CONFIG,
     WIRE_TUPLE_VALIDATOR,
@@ -33,10 +30,21 @@ from jezz.guards import (
     jezz_callable,
 )
 
-type GuardedInspectedUnit = Annotated[
-    InspectedUnit,
-    InstanceGuard((SourceUnit, PolyglotUnit)),
-]
+_MAIN_SPEC_NAME: Final[str] = str(
+    getattr(getattr(sys.modules.get("__main__"), "__spec__", None), "name", "") or ""
+)
+if TYPE_CHECKING or _MAIN_SPEC_NAME not in {
+    "jezz.agents.overlay_staging",
+    "jezz.agents.workspace",
+}:
+    from jezz.codes.ast_utils import SourceUnit, dotted_expr_name
+    from jezz.codes.polyglot_ir import InspectedUnit, PolyglotUnit
+    from jezz.codes.smt import ContractProofStatus, prove_workspace_contracts
+
+    type GuardedInspectedUnit = Annotated[
+        InspectedUnit,
+        InstanceGuard((SourceUnit, PolyglotUnit)),
+    ]
 
 _OVERLAY_RESULT_MARKER: Final[str] = "__JEZZ_OVERLAY_JSON__:"
 SCRUBBED_OUTER_PYTEST_ENV: Final[frozenset[str]] = frozenset(
