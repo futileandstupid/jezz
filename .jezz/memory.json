@@ -783,6 +783,20 @@
       "contract_symbols": [
         "test_composite_github_action_and_workflow_dogfood_hygiene"
       ]
+    },
+    {
+      "mandate_id": "MND-RELEASE-V091-01",
+      "title": "Bump package, blueprint, starter templates, and documentation metadata to v0.9.1",
+      "artifact_digest": "71caac5be8f79eea208c037637133cba1e59c91a5f85f5eae690ec58ba536565",
+      "invariants": [
+        "INV-0910 (test_release_version_and_pyproject_metadata_parity): Package version 0.9.1 matches across pyproject.toml, jezz.__version__, SERVER_VERSION, CITATION.cff, @jezz/blueprint package manifests, uv.lock, starter template @v0.9.1 pins, and user documentation.",
+        "INV-0911 (test_starter_template_workflow_action_pins_v090): Bundled Python, TypeScript, Rust, and Go starter templates pin futileandstupid/jezz@v0.9.1 across workflows, README.md, and AGENTS.md without residual v0.9.0 pins."
+      ],
+      "contract_symbols": [
+        "jezz.__version__",
+        "test_release_version_and_pyproject_metadata_parity",
+        "test_starter_template_workflow_action_pins_v090"
+      ]
     }
   ],
   "architectural_notes": [],
