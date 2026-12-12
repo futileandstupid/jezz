@@ -128,7 +128,7 @@ class _RssTrampolineRequest(BaseModel):
     model_config = STRICT_FROZEN_CONFIG
 
     result_fd: PositiveInt
-    timeout_sec: Annotated[FiniteFloat, Field(gt=0.0, le=600.0)]
+    timeout_sec: Annotated[FiniteFloat, Field(gt=0.0, le=1800.0)]
     kind: IdentifierStr
     args: Annotated[tuple[BoundedText, ...], WIRE_TUPLE_VALIDATOR, Field(max_length=4096)] = ()
     env_pairs: Annotated[
@@ -206,7 +206,7 @@ def reap_popen_with_wait4(
     out_f: Annotated[IO[bytes], InstanceGuard(object)],
     err_f: Annotated[IO[bytes], InstanceGuard(object)],
     argv: Annotated[Sequence[BoundedText], Field(min_length=1, max_length=4096)],
-    timeout_sec: Annotated[FiniteFloat, Field(gt=0.0, le=600.0)],
+    timeout_sec: Annotated[FiniteFloat, Field(gt=0.0, le=1800.0)],
 ) -> MeasuredSubprocessResult:
     """Reap ``proc`` via ``os.wait4`` under a watchdog timer and decode temp output streams."""
     timed_out, peak_kb = _wait4_proc_rusage(proc, timeout_sec)
@@ -436,7 +436,7 @@ def _exec_trampoline_subprocess(
                 if proc.stdin is not None:
                     proc.stdin.write(req_bytes)
                     proc.stdin.close()
-                proc.wait(timeout=600.0)
+                proc.wait(timeout=1815.0)
                 raw_resp = os.read(res_r, 32_768)
                 return raw_resp, int(proc.returncode or 0)
             finally:
@@ -469,7 +469,7 @@ def run_trampoline_gate(
     args: Annotated[Sequence[BoundedText], Field(max_length=4096)],
     repo_root: Path,
     env: Annotated[Mapping[BoundedText, BoundedText], Field(max_length=4096)] | None,
-    timeout_sec: Annotated[FiniteFloat, Field(gt=0.0, le=600.0)],
+    timeout_sec: Annotated[FiniteFloat, Field(gt=0.0, le=1800.0)],
 ) -> MeasuredSubprocessResult:
     """Execute a gate tool directly on macOS or via a clean trampoline process on Linux."""
     arg_tup = tuple(args)

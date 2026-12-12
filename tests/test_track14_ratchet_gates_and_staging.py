@@ -22,6 +22,7 @@ from jezz.agents import (
     resolve_gate_timeout_sec,
     verify_runtime_importable_patches,
 )
+from jezz.agents.overlay_staging import run_trampoline_gate
 from jezz.cli import main
 from jezz.codes import (
     BuildingInspector,
@@ -168,6 +169,20 @@ def test_polyglot_ratchet_scopes_compiler_and_test_invocations(
     _assert_rust_and_go_ratchet_scoping(tmp_path, monkeypatch)
 
 
+def _assert_trampoline_accepts_extended_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_bin = ContainedPath.from_parts(tmp_path, "trampoline_bin").resolved_path
+    tsc_shim = _write(fake_bin, "tsc", "#!/bin/sh\nexit 0\n")
+    tsc_shim.chmod(0o755)
+    monkeypatch.setenv("JEZZ_FORCE_RSS_TRAMPOLINE", "1")
+    res = run_trampoline_gate("tsc", ("--version",), tmp_path, {"PATH": str(fake_bin)}, 900.0)
+    assert res.returncode == 0
+    repo_cfg = discover_gates_config((Path(__file__).resolve().parents[1],))
+    assert repo_cfg is not None and repo_cfg.timeout_sec == 900.0
+
+
 def test_gate_timeout_configurable_via_cli_and_pyproject_up_to_600s(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -175,23 +190,24 @@ def test_gate_timeout_configurable_via_cli_and_pyproject_up_to_600s(
     _write(
         tmp_path,
         "pyproject.toml",
-        '[project]\nname = "demo"\nversion = "0.1.0"\n\n[tool.jezz.gates]\ntimeout_sec = 180.0\n',
+        '[project]\nname = "demo"\nversion = "0.1.0"\n\n[tool.jezz.gates]\ntimeout_sec = 900.0\n',
     )
     cfg = discover_gates_config((tmp_path,))
-    assert cfg is not None and cfg.timeout_sec == 180.0
+    assert cfg is not None and cfg.timeout_sec == 900.0
     assert (
         resolve_gate_timeout_sec(cli_timeout_sec=None, project_config=cfg, default_sec=45.0)
-        == 180.0
+        == 900.0
     )
     assert (
-        resolve_gate_timeout_sec(cli_timeout_sec=300.0, project_config=cfg, default_sec=45.0)
-        == 300.0
+        resolve_gate_timeout_sec(cli_timeout_sec=1800.0, project_config=cfg, default_sec=45.0)
+        == 1800.0
     )
 
     with pytest.raises(ValidationError):
-        JezzGatesConfig(timeout_sec=601.0)
+        JezzGatesConfig(timeout_sec=1801.0)
     with pytest.raises(ValidationError):
         UvSubprocessGateRunner(timeout_sec=0.0)
+    _assert_trampoline_accepts_extended_timeout(tmp_path, monkeypatch)
 
     monkeypatch.setattr(
         "jezz.agents.workspace.subprocess.run",
@@ -234,7 +250,7 @@ def test_gate_timeout_configurable_via_cli_and_pyproject_up_to_600s(
             "--prompt",
             "Add helper",
             "--gate-timeout",
-            "650",
+            "1850",
         ],
         stderr=err_buf,
     )
@@ -300,11 +316,11 @@ def test_overlay_smoke_import_supports_flat_and_src_layouts_in_o_delta(
 @given(
     cli_val=st.one_of(
         st.none(),
-        st.floats(min_value=0.5, max_value=600.0, allow_nan=False, allow_infinity=False),
+        st.floats(min_value=0.5, max_value=1800.0, allow_nan=False, allow_infinity=False),
     ),
     cfg_val=st.one_of(
         st.none(),
-        st.floats(min_value=0.5, max_value=600.0, allow_nan=False, allow_infinity=False),
+        st.floats(min_value=0.5, max_value=1800.0, allow_nan=False, allow_infinity=False),
     ),
     default_val=st.floats(min_value=1.0, max_value=120.0, allow_nan=False, allow_infinity=False),
 )
@@ -319,7 +335,7 @@ def test_property_gate_timeout_precedence_and_bounds(
         project_config=cfg,
         default_sec=default_val,
     )
-    assert 0.0 < resolved <= 600.0
+    assert 0.0 < resolved <= 1800.0
     if cli_val is not None:
         assert resolved == cli_val
     elif cfg_val is not None:

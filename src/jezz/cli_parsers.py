@@ -142,7 +142,7 @@ def _register_workflow_subparser(
         dest="gate_timeout",
         type=float,
         default=None,
-        help="Per-subprocess gate timeout in seconds ((0, 600], overrides [tool.jezz.gates]).",
+        help="Per-subprocess gate timeout in seconds ((0, 1800], overrides [tool.jezz.gates]).",
     )
     p_wf.add_argument("--timeout-sec", type=float, default=600.0)
     p_wf.add_argument("--write-dossier", default=None, help="Relative path to save dossier JSON.")
@@ -278,7 +278,7 @@ def _register_inspect_subparser(
         dest="gate_timeout",
         type=float,
         default=None,
-        help="Per-subprocess gate timeout in seconds ((0, 600], overrides [tool.jezz.gates]).",
+        help="Per-subprocess gate timeout in seconds ((0, 1800], overrides [tool.jezz.gates]).",
     )
     diff_grp = p_ins.add_mutually_exclusive_group()
     diff_grp.add_argument(

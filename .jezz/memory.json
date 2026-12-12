@@ -772,6 +772,22 @@
         "build_cli_parser",
         "test_action_and_cli_resolve_permit_blueprint_dossier_under_workdir"
       ]
+    },
+    {
+      "mandate_id": "MND-GATE-TIMEOUT-01",
+      "title": "Raise GateTimeoutSec & Trampoline Ceiling to 1800s and Configure 900s CI Gate Timeout",
+      "artifact_digest": "26c5e21972edb45c358de7e9ce9b2e52687040db906bdd072573dc8c4b225923",
+      "invariants": [
+        "INV-1401 (test_gate_timeout_configurable_via_cli_and_pyproject_up_to_600s): GateTimeoutSec, resolve_gate_timeout_sec, and run_trampoline_gate accept finite timeouts in (0.0, 1800.0] and reject values > 1800.0, while jezz configures timeout_sec = 900.0.",
+        "INV-1402 (test_property_gate_timeout_precedence_and_bounds): resolve_gate_timeout_sec preserves --gate-timeout -> [tool.jezz.gates] -> default precedence across (0.0, 1800.0] and discharges deductively under Z3."
+      ],
+      "contract_symbols": [
+        "resolve_gate_timeout_sec",
+        "run_trampoline_gate",
+        "build_cli_parser",
+        "test_gate_timeout_configurable_via_cli_and_pyproject_up_to_600s",
+        "test_property_gate_timeout_precedence_and_bounds"
+      ]
     }
   ],
   "architectural_notes": [],
