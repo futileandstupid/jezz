@@ -323,6 +323,7 @@ def test_composite_action_omits_dev_deps_and_release_metadata_valid() -> None:
 
     release_wf = read_bounded_text(ContainedPath.from_parts(root, ".github/workflows/release.yml"))
     assert not any(tok in release_wf for tok in _HOST_ROOT_TOKENS)
-    assert "--cov=jezz --cov-fail-under=92" in release_wf
+    assert "Enforce JBC Edition 1.3 & Verification Suite" in release_wf
+    assert "--cov=jezz" not in release_wf
     assert "uv build" in release_wf
     assert "id-token: write" in release_wf

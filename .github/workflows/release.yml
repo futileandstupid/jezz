@@ -4,19 +4,25 @@ on:
   push:
     tags:
       - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build, smoke-test wheel & @jezz/blueprint tarball, and attest SLSA without publishing a GitHub Release"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 jobs:
   build-dist:
-    name: Verify Version Parity & Build Distributions
+    name: Build, Smoke-Test & SLSA-Attest Distributions
     runs-on: ubuntu-latest
-    timeout-minutes: 35
-    environment:
-      name: release
+    timeout-minutes: 15
     permissions:
       contents: read
+      checks: read
       id-token: write
       attestations: write
     steps:
@@ -33,8 +39,8 @@ jobs:
       - name: Install pinned Python runtime (.python-version)
         run: uv python install
 
-      - name: Sync locked environment
-        run: uv sync --locked --all-groups
+      - name: Sync locked runtime environment
+        run: uv sync --locked --no-dev
 
       - name: Setup Node.js for @jezz/blueprint CAD package
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -46,72 +52,58 @@ jobs:
       - name: Install Node.js dependencies for @jezz/blueprint CAD package
         run: npm --prefix packages/jezz-blueprint ci
 
-      - name: Verify Git tag matches package version
+      - name: Verify tag version parity & upstream JBC v1.3 Statutory Gate
+        id: verify-gate
         env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_REF_NAME: ${{ github.ref_name }}
         run: |
-          EXPECTED_VER="${RELEASE_REF_NAME#v}"
+          set -euo pipefail
           ACTUAL_VER="$(uv run --no-sync python -c 'import jezz; print(jezz.__version__)')"
-          if [[ "$EXPECTED_VER" != "$ACTUAL_VER" ]]; then
-            echo "Tag version '$EXPECTED_VER' mismatches jezz.__version__ '$ACTUAL_VER'." >&2
+          BP_VER="$(node -p 'require("./packages/jezz-blueprint/package.json").version')"
+          if [[ "$ACTUAL_VER" != "$BP_VER" ]]; then
+            echo "jezz.__version__ '$ACTUAL_VER' mismatches @jezz/blueprint '$BP_VER'." >&2
             exit 1
           fi
-
-      - name: Enforce JBC Edition 1.3, Z3 Proofs, & Dynamic Suite Gates
-        run: |
-          uv run jezz inspect . --final --gate-timeout 900
-          uv run jezz prove .
-          uv run jezz prove . --require-deductive \
-            --symbol normalize_agy_usage \
-            --symbol parse_antigravity_model_id \
-            --symbol compute_cache_hit_ratio \
-            --symbol compute_effective_billed_input_tokens \
-            --symbol compute_input_cost_savings_ratio \
-            --symbol ProvisionPlan._require_non_empty_specs \
-            --symbol resolve_gate_timeout_sec \
-            --symbol PceRuntimeBudget.request_limit_for \
-            --symbol explain_transition \
-            --symbol resolve_compartment_limits \
-            --symbol resolve_complexity_limits \
-            --symbol CertificateOfOccupancy._forbid_red_tag_certificate \
-            --symbol GateAttestation._ensure_consistent_exit_code \
-            --symbol DifferentialInspectionReport._validate_unit_accounting \
-            --symbol DifferentialScope._validate_mode_ref_pairing \
-            --symbol validate_git_ref \
-            --symbol clamp_solver_timeout_ms \
-            --symbol clamp_entailment_timeout_ms \
-            --symbol decrement_projection_depth \
-            --symbol AstCallOrAttrMatcher._require_non_empty_targets \
-            --symbol OracleSuiteVerdict._enforce_pass_consistency \
-            --symbol RubricWeights._enforce_unit_sum \
-            --symbol MandateDependency._reject_self_edge \
-            --symbol StopHookOutput._enforce_continue_reason \
-            --symbol ParsedEnvUri._verify_canonical_form \
-            --symbol ParsedKeychainUri._verify_canonical_form \
-            --symbol ParsedOpUri._verify_canonical_form \
-            --symbol ParsedPassUri._verify_canonical_form \
-            --symbol extract_secret_scheme \
-            --symbol parse_env_uri \
-            --symbol parse_keychain_uri \
-            --symbol parse_op_uri \
-            --symbol parse_pass_uri \
-            --symbol compute_weighted_certified_score
-          for tpl in python typescript rust go; do
-            uv run jezz prove "templates/$tpl" --require-deductive
-          done
-          uv run mypy .
-          uv run ruff check .
-          uv run pytest -q --cov=jezz --cov-fail-under=92
-
-      - name: Verify @jezz/blueprint TypeScript strict check & Vitest CAD suite
-        run: |
-          npm --prefix packages/jezz-blueprint run typecheck
-          npm --prefix packages/jezz-blueprint test
-
-      - name: Verify brownfield corpus lockfile & published claims parity
-        run: |
-          uv run python benchmarks/verify_published_claims.py
-          uv run python benchmarks/reproduce_brownfield.py --tier core --strict-metrics
+          if [[ "${GITHUB_EVENT_NAME:-}" == "push" ]]; then
+            EXPECTED_VER="${RELEASE_REF_NAME#v}"
+            if [[ "$EXPECTED_VER" != "$ACTUAL_VER" ]]; then
+              echo "Tag version '$EXPECTED_VER' mismatches jezz.__version__ '$ACTUAL_VER'." >&2
+              exit 1
+            fi
+            MAX_POLLS="${CHECK_MAX_POLLS:-45}"
+            POLL_SLEEP="${CHECK_POLL_SLEEP_SEC:-15}"
+            VERIFIED=0
+            for attempt in $(seq 1 "$MAX_POLLS"); do
+              ENTRIES="$(gh api --paginate "repos/${GH_REPO}/commits/${GITHUB_SHA}/check-runs" \
+                --jq '.check_runs[] | select(.name == "Enforce JBC Edition 1.3 & Verification Suite") | "\(.status):\(.conclusion // "")"')"
+              if grep -Fxq "completed:success" <<<"$ENTRIES"; then
+                VERIFIED=1
+                break
+              fi
+              if grep -Eq '^completed:(failure|cancelled|timed_out|action_required)$' <<<"$ENTRIES"; then
+                echo "Upstream 'Enforce JBC Edition 1.3 & Verification Suite' failed on ${GITHUB_SHA}: ${ENTRIES}" >&2
+                exit 1
+              fi
+              if [[ -z "$ENTRIES" && "$attempt" -ge 2 ]]; then
+                echo "No 'Enforce JBC Edition 1.3 & Verification Suite' check-run found on ${GITHUB_SHA}." >&2
+                exit 1
+              fi
+              if [[ "$attempt" -lt "$MAX_POLLS" ]]; then
+                echo "Waiting for in-progress statutory gate on ${GITHUB_SHA} (attempt ${attempt}/${MAX_POLLS})..."
+                sleep "$POLL_SLEEP"
+              fi
+            done
+            if [[ "$VERIFIED" -ne 1 ]]; then
+              echo "Timed out waiting for passing 'Enforce JBC Edition 1.3 & Verification Suite' on ${GITHUB_SHA}." >&2
+              exit 1
+            fi
+          else
+            EXPECTED_VER="$ACTUAL_VER"
+            echo "workflow_dispatch dry-run for version ${EXPECTED_VER} on ${GITHUB_SHA}."
+          fi
+          echo "release_version=${EXPECTED_VER}" >> "$GITHUB_OUTPUT"
 
       - name: Build Python sdist/wheel and @jezz/blueprint tarball
         run: |
@@ -123,14 +115,15 @@ jobs:
 
       - name: Verify hermetic wheel uvx execution & @jezz/blueprint tarball layout
         env:
-          RELEASE_REF_NAME: ${{ github.ref_name }}
+          EXPECTED_VER: ${{ steps.verify-gate.outputs.release_version }}
         run: |
           set -euo pipefail
-          EXPECTED_VER="${RELEASE_REF_NAME#v}"
           WHEEL_PATH="$PWD/dist/jezz-${EXPECTED_VER}-py3-none-any.whl"
+          SDIST_PATH="$PWD/dist/jezz-${EXPECTED_VER}.tar.gz"
           TGZ_PATH="$PWD/dist-npm/jezz-blueprint-${EXPECTED_VER}.tgz"
-          test -f "$WHEEL_PATH"
-          test -f "$TGZ_PATH"
+          test -s "$WHEEL_PATH"
+          test -s "$SDIST_PATH"
+          test -s "$TGZ_PATH"
           WHEEL_ENTRIES="$(unzip -Z1 "$WHEEL_PATH")"
           if grep -Eq '(node_modules/|__pycache__/|\.pytest_cache/)' <<<"$WHEEL_ENTRIES"; then
             echo "Transient artifacts leaked into wheel '$WHEEL_PATH'." >&2
@@ -141,8 +134,11 @@ jobs:
           grep -qx "package/dist/index.d.ts" <<<"$TGZ_ENTRIES"
           SMOKE_DIR="$(mktemp -d)"
           trap 'rm -rf "$SMOKE_DIR"' EXIT
+          cp "$WHEEL_PATH" "$SDIST_PATH" "$TGZ_PATH" "$SMOKE_DIR/"
           (
             cd "$SMOKE_DIR"
+            sha256sum "jezz-${EXPECTED_VER}-py3-none-any.whl" "jezz-${EXPECTED_VER}.tar.gz" "jezz-blueprint-${EXPECTED_VER}.tgz" > SHA256SUMS.txt
+            test -s SHA256SUMS.txt
             uvx --no-cache --from "$WHEEL_PATH" jezz init "$SMOKE_DIR/py_svc" --scaffold python
             uvx --no-cache --from "$WHEEL_PATH" jezz inspect "$SMOKE_DIR/py_svc"
             uvx --no-cache --from "$WHEEL_PATH" jezz prove "$SMOKE_DIR/py_svc" --require-deductive
@@ -174,6 +170,7 @@ jobs:
   attach-release-assets:
     name: Attach SLSA-Attested Distributions to GitHub Release
     needs: build-dist
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment:
       name: release
@@ -199,20 +196,49 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          EXPECTED_VER="${RELEASE_TAG#v}"
+          WHEEL_FILE="jezz-${EXPECTED_VER}-py3-none-any.whl"
+          SDIST_FILE="jezz-${EXPECTED_VER}.tar.gz"
+          NPM_FILE="jezz-blueprint-${EXPECTED_VER}.tgz"
+          SUMS_FILE="SHA256SUMS.txt"
           (
             cd release-assets
-            sha256sum *.whl *.tar.gz *.tgz > SHA256SUMS.txt
+            test -s "$WHEEL_FILE"
+            test -s "$SDIST_FILE"
+            test -s "$NPM_FILE"
+            sha256sum "$WHEEL_FILE" "$SDIST_FILE" "$NPM_FILE" > "$SUMS_FILE"
+            test -s "$SUMS_FILE"
+          )
+          ASSETS=(
+            "release-assets/$WHEEL_FILE"
+            "release-assets/$SDIST_FILE"
+            "release-assets/$NPM_FILE"
+            "release-assets/$SUMS_FILE"
           )
           if ! gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" --repo "$GH_REPO" --verify-tag \
-              --title "jezz $RELEASE_TAG" --generate-notes
+            gh release create "$RELEASE_TAG" "${ASSETS[@]}" \
+              --repo "$GH_REPO" \
+              --verify-tag \
+              --title "jezz $RELEASE_TAG" \
+              --generate-notes
+          elif [[ "$(gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json isDraft --jq '.isDraft')" == "true" ]]; then
+            gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --repo "$GH_REPO" --clobber
+            gh release edit "$RELEASE_TAG" --repo "$GH_REPO" --draft=false
           fi
-          gh release upload "$RELEASE_TAG" release-assets/* --repo "$GH_REPO" --clobber
+          IS_DRAFT="$(gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json isDraft --jq '.isDraft')"
+          if [[ "$IS_DRAFT" != "false" ]]; then
+            echo "Release '$RELEASE_TAG' remained in draft state ($IS_DRAFT)." >&2
+            exit 1
+          fi
+          ASSET_NAMES="$(gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json assets --jq '.assets[].name')"
+          for expected_asset in "$WHEEL_FILE" "$SDIST_FILE" "$NPM_FILE" "$SUMS_FILE"; do
+            grep -Fxq "$expected_asset" <<<"$ASSET_NAMES"
+          done
 
   publish-pypi:
     name: Publish to PyPI (Trusted Publisher)
     needs: build-dist
-    if: vars.ENABLE_PYPI_PUBLISH == 'true'
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI_PUBLISH == 'true'
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -238,7 +264,7 @@ jobs:
   sync-templates:
     name: Sync Polyglot GitHub Template Repositories
     needs: build-dist
-    if: vars.ENABLE_TEMPLATE_SYNC == 'true'
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_TEMPLATE_SYNC == 'true'
     runs-on: ubuntu-latest
     environment:
       name: release

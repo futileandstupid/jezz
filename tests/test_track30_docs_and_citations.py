@@ -164,7 +164,7 @@ def _assert_v071_mcp_and_ci_parity() -> None:
     assert rules_md in combined_bundle_src
     assert skill_md in combined_bundle_src
 
-    for wf_rel in (".github/workflows/jbc-gate.yml", ".github/workflows/release.yml", "AGENTS.md"):
+    for wf_rel in (".github/workflows/jbc-gate.yml", "AGENTS.md"):
         wf_txt = read_bounded_text(ContainedPath.from_parts(REPO_ROOT, wf_rel))
         assert "compute_weighted_certified_score" in wf_txt or "all 18" in wf_txt
 

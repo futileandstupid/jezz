@@ -823,6 +823,46 @@
         "test_release_version_and_pyproject_metadata_parity",
         "test_starter_template_workflow_action_pins_v090"
       ]
+    },
+    {
+      "mandate_id": "MND-RELEASE-V093-01",
+      "title": "Fix release.yml for GitHub immutable_releases and synchronize v0.9.3 metadata",
+      "artifact_digest": "8308b362c47714d9155634904f5a31c4df316130d23d67a2d249fd72f63e9809",
+      "invariants": [
+        "INV-0930 (test_attach_release_assets_script_respects_github_immutable_releases): attach-release-assets passes all 4 release artifacts directly to gh release create (or uploads to an unpublished draft before --draft=false) so repositories with immutable_releases = true never fail with HTTP 422 Cannot upload assets to an immutable release.",
+        "INV-0931 (test_release_version_and_pyproject_metadata_parity): Package version 0.9.3 matches across pyproject.toml, jezz.__version__, SERVER_VERSION, CITATION.cff, @jezz/blueprint package manifests, uv.lock, starter template @v0.9.3 pins, and user documentation."
+      ],
+      "contract_symbols": [
+        "jezz.__version__",
+        "test_attach_release_assets_script_respects_github_immutable_releases",
+        "test_release_version_and_pyproject_metadata_parity"
+      ]
+    },
+    {
+      "mandate_id": "MND-PIPELINE-DECOUPLE-093-01",
+      "title": "Decouple release.yml from duplicate code suites, add workflow_dispatch dry-run, and deduplicate jbc-gate.yml",
+      "artifact_digest": "7d73de4652dcb2e1713e1135624c067d10bfd9a5c0557f1efaee22e5c45a7da6",
+      "invariants": [
+        "INV-0932 (test_release_verify_gate_and_jbc_path_filter_scripts): release.yml supports workflow_dispatch dry_run without tag creation, verifies passing 'Enforce JBC Edition 1.3 & Verification Suite' check-runs via gh api on v*.*.* tag pushes without re-running pytest/Z3, and attaches all 4 assets atomically behind a single release approval wave.",
+        "INV-0933 (test_composite_github_action_and_workflow_dogfood_hygiene): jbc-gate.yml executes the full pytest --cov=jezz suite at most once per run, smoke-tests uv build and npm pack distributions on code changes, and fast-paths release.yml/docs-only diffs while preserving the required check name."
+      ],
+      "contract_symbols": [
+        "jezz.__version__",
+        "test_release_verify_gate_and_jbc_path_filter_scripts",
+        "test_composite_github_action_and_workflow_dogfood_hygiene"
+      ]
+    },
+    {
+      "mandate_id": "MND-CLEAN-HYP-CACHE-01",
+      "title": "Remove transient .hypothesis directory from templates/python",
+      "artifact_digest": "a9af890162394764c01eb5a0ec1ee7e90f2cd44d534704350b2505e9c05d9b65",
+      "invariants": [
+        "INV-0934 (test_all_four_starter_templates_pass_jbc_smt_and_blueprint_lvs): templates/python contains zero transient .hypothesis cache files."
+      ],
+      "contract_symbols": [
+        "jezz.__version__",
+        "test_all_four_starter_templates_pass_jbc_smt_and_blueprint_lvs"
+      ]
     }
   ],
   "architectural_notes": [],
