@@ -71,7 +71,7 @@ if TYPE_CHECKING or __name__ != "__main__":
     from jezz.methodology.mandate import DomainInvariant, EngineeringMandate, ModuleWriteScope
 
 type DynamicCheckFn = Callable[["WorkspaceSandbox", Sequence[InspectedUnit]], PositiveInt]
-type GateTimeoutSec = Annotated[FiniteFloat, Field(gt=0.0, le=600.0)]
+type GateTimeoutSec = Annotated[FiniteFloat, Field(gt=0.0, le=1800.0)]
 type GuardedModuleSpec = Annotated[
     importlib.machinery.ModuleSpec,
     InstanceGuard(importlib.machinery.ModuleSpec),

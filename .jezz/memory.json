@@ -772,6 +772,17 @@
         "build_cli_parser",
         "test_action_and_cli_resolve_permit_blueprint_dossier_under_workdir"
       ]
+    },
+    {
+      "mandate_id": "MND-GATE-TIMEOUT-01",
+      "title": "Permit 2: Align Track 12 Workflow Dogfood Hygiene Gate Timeout Assertions",
+      "artifact_digest": "7f333bcdbfd74c1cf145746625fc4de1a0fabfc62a7ed707a69ed7ac626f141f",
+      "invariants": [
+        "INV-1201 (test_composite_github_action_and_workflow_dogfood_hygiene): Workflow dogfood hygiene assertions verify [tool.jezz.gates] timeout_sec == 900.0 and --final --gate-timeout 900 across jbc-gate.yml and release.yml."
+      ],
+      "contract_symbols": [
+        "test_composite_github_action_and_workflow_dogfood_hygiene"
+      ]
     }
   ],
   "architectural_notes": [],

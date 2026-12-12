@@ -374,7 +374,7 @@ def discover_gates_config(
     return None
 
 
-@icontract.ensure(lambda result: 0.0 < result <= 600.0)
+@icontract.ensure(lambda result: 0.0 < result <= 1800.0)
 @jezz_callable
 def resolve_gate_timeout_sec(
     cli_timeout_sec: GateTimeoutSec | None = None,

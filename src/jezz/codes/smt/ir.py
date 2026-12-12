@@ -335,7 +335,7 @@ def _build_py_type_specs() -> Mapping[str, TypeBoundSpec]:
         "SymbolicIntLiteral": TypeBoundSpec(si, ge=-(10**18), le=10**18, has_explicit_bound=True),
         "BoundedSolverTimeoutMs": TypeBoundSpec(si, ge=10, le=30_000, has_explicit_bound=True),
         "PercentageFloat": TypeBoundSpec(sr, ge=0.0, le=1.0, has_explicit_bound=True),
-        "GateTimeoutSec": TypeBoundSpec(sr, gt=0.0, le=600.0, has_explicit_bound=True),
+        "GateTimeoutSec": TypeBoundSpec(sr, gt=0.0, le=1800.0, has_explicit_bound=True),
         "IdentifierStr": TypeBoundSpec(ss, min_len=1, max_len=256, has_explicit_bound=True),
         "NonEmptyStr": TypeBoundSpec(ss, min_len=1, max_len=8192, has_explicit_bound=True),
         "ShortText": TypeBoundSpec(ss, min_len=1, max_len=1024, has_explicit_bound=True),
