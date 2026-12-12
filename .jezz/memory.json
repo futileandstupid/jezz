@@ -775,18 +775,13 @@
     },
     {
       "mandate_id": "MND-GATE-TIMEOUT-01",
-      "title": "Raise GateTimeoutSec & Trampoline Ceiling to 1800s and Configure 900s CI Gate Timeout",
-      "artifact_digest": "26c5e21972edb45c358de7e9ce9b2e52687040db906bdd072573dc8c4b225923",
+      "title": "Permit 2: Align Track 12 Workflow Dogfood Hygiene Gate Timeout Assertions",
+      "artifact_digest": "7f333bcdbfd74c1cf145746625fc4de1a0fabfc62a7ed707a69ed7ac626f141f",
       "invariants": [
-        "INV-1401 (test_gate_timeout_configurable_via_cli_and_pyproject_up_to_600s): GateTimeoutSec, resolve_gate_timeout_sec, and run_trampoline_gate accept finite timeouts in (0.0, 1800.0] and reject values > 1800.0, while jezz configures timeout_sec = 900.0.",
-        "INV-1402 (test_property_gate_timeout_precedence_and_bounds): resolve_gate_timeout_sec preserves --gate-timeout -> [tool.jezz.gates] -> default precedence across (0.0, 1800.0] and discharges deductively under Z3."
+        "INV-1201 (test_composite_github_action_and_workflow_dogfood_hygiene): Workflow dogfood hygiene assertions verify [tool.jezz.gates] timeout_sec == 900.0 and --final --gate-timeout 900 across jbc-gate.yml and release.yml."
       ],
       "contract_symbols": [
-        "resolve_gate_timeout_sec",
-        "run_trampoline_gate",
-        "build_cli_parser",
-        "test_gate_timeout_configurable_via_cli_and_pyproject_up_to_600s",
-        "test_property_gate_timeout_precedence_and_bounds"
+        "test_composite_github_action_and_workflow_dogfood_hygiene"
       ]
     }
   ],

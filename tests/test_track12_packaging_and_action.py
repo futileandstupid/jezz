@@ -240,9 +240,9 @@ def test_composite_github_action_and_workflow_dogfood_hygiene() -> None:
 
     release_txt = read_bounded_text(ContainedPath.from_parts(root, ".github/workflows/release.yml"))
     pyproject = tomllib.loads(read_bounded_text(ContainedPath.from_parts(root, "pyproject.toml")))
-    assert pyproject["tool"]["jezz"]["gates"]["timeout_sec"] == 600.0
-    assert "--final --gate-timeout 600" in workflow_txt
-    assert "--final --gate-timeout 600" in release_txt
+    assert pyproject["tool"]["jezz"]["gates"]["timeout_sec"] == 900.0
+    assert "--final --gate-timeout 900" in workflow_txt
+    assert "--final --gate-timeout 900" in release_txt
     assert not any(tok in release_txt for tok in _HOST_ROOT_TOKENS)
 
 
