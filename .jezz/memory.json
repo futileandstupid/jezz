@@ -797,6 +797,18 @@
         "test_release_version_and_pyproject_metadata_parity",
         "test_starter_template_workflow_action_pins_v090"
       ]
+    },
+    {
+      "mandate_id": "MND-RELEASE-PACK-FIX-01",
+      "title": "Run npm pack from packages/jezz-blueprint directory in release.yml",
+      "artifact_digest": "381bc3ee204ec6f590693df4818048419ab377b58a9191f834bf8fd86fa74fb9",
+      "invariants": [
+        "INV-1801 (test_release_workflow_oidc_slsa_and_34_symbol_parity): release.yml executes npm pack from packages/jezz-blueprint without relying on npm --prefix pack, and verifies tarball entries without SIGPIPE hazards."
+      ],
+      "contract_symbols": [
+        "jezz.__version__",
+        "test_release_workflow_oidc_slsa_and_34_symbol_parity"
+      ]
     }
   ],
   "architectural_notes": [],
