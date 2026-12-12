@@ -206,8 +206,11 @@ def _build_agy_flags(
 async def _terminate_timed_out_proc(proc: asyncio.subprocess.Process | None) -> None:
     if proc is None or proc.returncode is not None:
         return
-    proc.kill()
-    await proc.communicate()
+    with contextlib.suppress(ProcessLookupError):
+        proc.kill()
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout(5.0):
+            await proc.wait()
 
 
 class SubprocessAntigravityRunner:
@@ -261,6 +264,9 @@ class SubprocessAntigravityRunner:
                 await _terminate_timed_out_proc(proc)
                 msg = f"Antigravity CLI ('{agy_model}') timed out after {timeout_sec}s."
                 raise TimeoutError(msg) from exc
+            finally:
+                if proc is not None and proc.returncode is None:
+                    await _terminate_timed_out_proc(proc)
         stdout_str = out_bytes.decode("utf-8", errors="replace")
         stderr_str = err_bytes.decode("utf-8", errors="replace")
         if proc.returncode != 0 and not stdout_str.strip():

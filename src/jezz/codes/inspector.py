@@ -15,6 +15,7 @@ from typing import Annotated, Final, Literal
 import icontract
 from pydantic import BaseModel, Field
 
+import jezz.codes.rules as _r
 from jezz.behaviors.runtime import AgentExecutionState
 from jezz.codes.adapters import detect_unit_triggers, evaluate_custom_registry
 from jezz.codes.ast_graph import build_workspace_ast_graph
@@ -46,40 +47,6 @@ from jezz.codes.polyglot import (
     load_package_json_manifest,
 )
 from jezz.codes.polyglot_ir import EcosystemManifest, InspectedUnit, PolyglotManifest, PolyglotUnit
-from jezz.codes.rules import (
-    check_cog_001,
-    check_cog_001_and_002,
-    check_cog_002,
-    check_cog_003,
-    check_cog_004,
-    check_cog_005,
-    check_dbc_001,
-    check_dbc_002,
-    check_dbc_003,
-    check_dbc_004,
-    check_dbc_005,
-    check_flt_001,
-    check_flt_002,
-    check_flt_003,
-    check_flt_004,
-    check_flt_005,
-    check_flt_006,
-    check_obs_001,
-    check_obs_002,
-    check_obs_003,
-    check_sec_001,
-    check_sec_002,
-    check_sec_003,
-    check_sec_004,
-    check_sec_005,
-    check_sec_006,
-    check_vrf_001,
-    check_vrf_002,
-    check_vrf_003_batch,
-    check_vrf_004,
-    check_vrf_005,
-    check_vrf_006,
-)
 from jezz.codes.taxonomy import (
     CodeSeverity,
     CodeTrigger,
@@ -140,33 +107,33 @@ class _ReportAssemblyCtx:
 
 def _build_per_unit_rules() -> Mapping[str, _RuleFn]:
     rules: dict[str, _RuleFn] = {
-        "JBC-DBC-001": check_dbc_001,
-        "JBC-DBC-002": check_dbc_002,
-        "JBC-DBC-003": check_dbc_003,
-        "JBC-DBC-004": check_dbc_004,
-        "JBC-DBC-005": check_dbc_005,
-        "JBC-FLT-001": check_flt_001,
-        "JBC-FLT-002": check_flt_002,
-        "JBC-FLT-003": check_flt_003,
-        "JBC-FLT-004": check_flt_004,
-        "JBC-FLT-005": check_flt_005,
-        "JBC-FLT-006": check_flt_006,
-        "JBC-SEC-001": check_sec_001,
-        "JBC-SEC-002": check_sec_002,
-        "JBC-SEC-003": check_sec_003,
-        "JBC-SEC-004": check_sec_004,
-        "JBC-SEC-005": check_sec_005,
-        "JBC-SEC-006": check_sec_006,
-        "JBC-COG-001": check_cog_001,
-        "JBC-COG-002": check_cog_002,
-        "JBC-COG-004": check_cog_004,
-        "JBC-COG-005": check_cog_005,
-        "JBC-OBS-001": check_obs_001,
-        "JBC-OBS-002": check_obs_002,
-        "JBC-OBS-003": check_obs_003,
-        "JBC-VRF-001": check_vrf_001,
-        "JBC-VRF-002": check_vrf_002,
-        "JBC-VRF-004": check_vrf_004,
+        "JBC-DBC-001": _r.check_dbc_001,
+        "JBC-DBC-002": _r.check_dbc_002,
+        "JBC-DBC-003": _r.check_dbc_003,
+        "JBC-DBC-004": _r.check_dbc_004,
+        "JBC-DBC-005": _r.check_dbc_005,
+        "JBC-FLT-001": _r.check_flt_001,
+        "JBC-FLT-002": _r.check_flt_002,
+        "JBC-FLT-003": _r.check_flt_003,
+        "JBC-FLT-004": _r.check_flt_004,
+        "JBC-FLT-005": _r.check_flt_005,
+        "JBC-FLT-006": _r.check_flt_006,
+        "JBC-SEC-001": _r.check_sec_001,
+        "JBC-SEC-002": _r.check_sec_002,
+        "JBC-SEC-003": _r.check_sec_003,
+        "JBC-SEC-004": _r.check_sec_004,
+        "JBC-SEC-005": _r.check_sec_005,
+        "JBC-SEC-006": _r.check_sec_006,
+        "JBC-COG-001": _r.check_cog_001,
+        "JBC-COG-002": _r.check_cog_002,
+        "JBC-COG-004": _r.check_cog_004,
+        "JBC-COG-005": _r.check_cog_005,
+        "JBC-OBS-001": _r.check_obs_001,
+        "JBC-OBS-002": _r.check_obs_002,
+        "JBC-OBS-003": _r.check_obs_003,
+        "JBC-VRF-001": _r.check_vrf_001,
+        "JBC-VRF-002": _r.check_vrf_002,
+        "JBC-VRF-004": _r.check_vrf_004,
     }
     return MappingProxyType(rules)
 
@@ -341,19 +308,23 @@ def load_workspace_units(
     *,
     target_dirs: Annotated[Sequence[IdentifierStr], Field(max_length=64)] = ("src", "tests"),
 ) -> Annotated[tuple[SourceUnit, ...], InstanceGuard(tuple)]:
-    """Load and parse all Python ``.py`` files under ``target_dirs`` inside ``repo_root``."""
+    """Load and parse deduplicated canonical Python ``.py`` files under ``target_dirs``."""
     resolved_root = repo_root.resolve()
-    units: list[SourceUnit] = []
+    by_path: dict[str, SourceUnit] = {}
     for rel_dir in target_dirs:
         dir_contained = ContainedPath.from_parts(resolved_root, rel_dir)
         if not dir_contained.resolved_path.exists():
             continue
         for py_path in sorted(dir_contained.resolved_path.rglob("*.py")):
+            if not py_path.is_file():
+                continue
             rel_posix = py_path.relative_to(resolved_root).as_posix()
             file_contained = ContainedPath.from_parts(resolved_root, rel_posix)
-            source = read_bounded_text(file_contained)
-            units.append(parse_source_unit(file_contained.relative_posix, source))
-    return tuple(units)
+            canon_rel = file_contained.relative_posix
+            if canon_rel in by_path:
+                continue
+            by_path[canon_rel] = parse_source_unit(canon_rel, read_bounded_text(file_contained))
+    return tuple(by_path[k] for k in sorted(by_path))
 
 
 @icontract.require(lambda units: len(units) >= 1, "At least one InspectedUnit is required.")
@@ -593,15 +564,15 @@ def _run_python_per_unit_code(
     context_units: Sequence[InspectedUnit] | None = None,
 ) -> list[RawDiscrepancy]:
     if code_id == "JBC-COG-001":
-        return [item for unit in units for item in check_cog_001(unit, limits=limits)]
+        return [item for unit in units for item in _r.check_cog_001(unit, limits=limits)]
     if code_id == "JBC-COG-002":
-        return [item for unit in units for item in check_cog_002(unit, limits=limits)]
+        return [item for unit in units for item in _r.check_cog_002(unit, limits=limits)]
     if code_id == "JBC-COG-005":
         graph = build_workspace_ast_graph(context_units if context_units is not None else units)
-        return [item for unit in units for item in check_cog_005(unit, ast_graph=graph)]
+        return [item for unit in units for item in _r.check_cog_005(unit, ast_graph=graph)]
     if code_id == "JBC-SEC-001":
         pol = manifest.sec001_policy
-        return [item for unit in units for item in check_sec_001(unit, sec001_policy=pol)]
+        return [item for unit in units for item in _r.check_sec_001(unit, sec001_policy=pol)]
     rule_fn = _PER_UNIT_RULES.get(code_id)
     if rule_fn is not None:
         return [item for unit in units for item in rule_fn(unit)]
@@ -611,7 +582,7 @@ def _run_python_per_unit_code(
             for u in units
             if u.module_name and not u.is_test_file
         }
-        return check_vrf_003_batch(
+        return _r.check_vrf_003_batch(
             units,
             runtime_roots=manifest.runtime_roots,
             dev_roots=manifest.dev_roots,
@@ -659,7 +630,7 @@ def _collect_per_unit_raw(
         if py_units:
             if both_cog and code_id == "JBC-COG-001":
                 discrepancies.extend(
-                    item for u in py_units for item in check_cog_001_and_002(u, limits=limits)
+                    item for u in py_units for item in _r.check_cog_001_and_002(u, limits=limits)
                 )
             elif not (both_cog and code_id == "JBC-COG-002"):
                 discrepancies.extend(
@@ -696,7 +667,7 @@ def _collect_whole_graph_statutory_discrepancies(
     out: list[RawDiscrepancy] = []
     if "JBC-COG-003" in active_code_ids:
         if py_units:
-            out.extend(check_cog_003(py_units))
+            out.extend(_r.check_cog_003(py_units))
         if poly_units:
             out.extend(check_polyglot_cog_003(poly_units))
     if "JBC-COG-006" in active_code_ids:
@@ -937,9 +908,9 @@ class BuildingInspector:
             profile=active_permit.profile,
         )
         if "JBC-VRF-005" in effective_ids:
-            raw.extend(check_vrf_005(attestations))
+            raw.extend(_r.check_vrf_005(attestations))
         if "JBC-VRF-006" in effective_ids:
-            raw.extend(check_vrf_006(attestations))
+            raw.extend(_r.check_vrf_006(attestations))
 
         ctx = _ReportAssemblyCtx(
             detected, effective_ids, len(units), active_date, self.custom_definitions()

@@ -1,30 +1,58 @@
 """Closed symbolic expression, statement, obligation, and proof schemas for SMT discharge."""
 
+import ast
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Final, Literal
 
 from pydantic import BaseModel, Field, StrictInt
 
 import jezz.guards as _g
+from jezz.behaviors.taxonomy import BehaviorKind
 from jezz.codes.ast_utils import CommentToken
+from jezz.codes.complexity import PermitProfile
 from jezz.codes.polyglot_ir import SupportedLanguage
+from jezz.codes.taxonomy import CodeArticle
 
 SMT_SCHEMA_VERSION: Final[str] = "1.0"
 type SymbolicIntLiteral = Annotated[StrictInt, Field(ge=-(10**18), le=10**18)]
 type BoundedSolverTimeoutMs = Annotated[StrictInt, Field(ge=10, le=30_000)]
 
-_BK_RAW: Final[str] = (
-    "frame elicit bind_codes inspect_code inspect_env consult curate_memory hypothesize "
-    "decompose delegate reconcile checkpoint provision specify instrument synthesize "
-    "refactor verify_static verify_dynamic revert certify"
+
+def _ast_strenum_pairs(rel_from_pkg: str, cls_name: str) -> tuple[tuple[str, str], ...]:
+    cp = _g.ContainedPath.from_parts(Path(__file__).resolve().parents[2], rel_from_pkg)
+    tree = ast.parse(_g.read_bounded_text(cp), filename=rel_from_pkg)
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == cls_name:
+            return tuple(
+                (t.id, st.value.value)
+                for st in node.body
+                if isinstance(st, ast.Assign)
+                and len(st.targets) == 1
+                and isinstance(t := st.targets[0], ast.Name)
+                and isinstance(st.value, ast.Constant)
+                and isinstance(st.value.value, str)
+            )
+    return ()
+
+
+_PROMPT_CACHE_PAIRS = _ast_strenum_pairs("agents/caching.py", "PromptCacheMode")
+_DIFF_BASE_PAIRS = _ast_strenum_pairs("codes/ratchet.py", "DiffBaseMode")
+BUILTIN_ENUM_MEMBER_VALUES: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        **{f"PromptCacheMode.{k}": v for k, v in _PROMPT_CACHE_PAIRS},
+        **{f"DiffBaseMode.{k}": v for k, v in _DIFF_BASE_PAIRS},
+        **{
+            f"{cls.__name__}.{m.name}": m.value
+            for cls in (PermitProfile, SupportedLanguage, CodeArticle, BehaviorKind)
+            for m in cls
+        },
+    }
 )
-_BEHAVIOR_KIND_VALUES: Final[tuple[str, ...]] = tuple(_BK_RAW.split())
-_PC_RAW: Final[str] = "off auto prefix_only 5m 30m 1h 12h"
-_PROMPT_CACHE_VALUES: Final[tuple[str, ...]] = tuple(_PC_RAW.split())
 _DIRECTIVE_RE: Final[re.Pattern[str]] = re.compile(
     r"^(?:#|//+|/\*+|\*+)\s*@(requires|ensures)(?::\s*|\s+)(.+?)(?:\*/)?$"
 )
@@ -289,6 +317,9 @@ class TypeBoundSpec:
     has_explicit_bound: bool = False
 
 
+_PC_VALS = tuple(v for _, v in _PROMPT_CACHE_PAIRS)
+
+
 def _build_py_type_specs() -> Mapping[str, TypeBoundSpec]:
     si, sr, sb, ss = SmtSort.INT, SmtSort.REAL, SmtSort.BOOL, SmtSort.STRING
     out: dict[str, TypeBoundSpec] = {
@@ -310,15 +341,15 @@ def _build_py_type_specs() -> Mapping[str, TypeBoundSpec]:
         "ShortText": TypeBoundSpec(ss, min_len=1, max_len=1024, has_explicit_bound=True),
         "BoundedText": TypeBoundSpec(ss, min_len=0, max_len=65_536),
         "SourceCodeText": TypeBoundSpec(ss, min_len=0, max_len=2_000_000),
-        "PermitProfile": TypeBoundSpec(ss, enum_values=("standard", "strict_internal")),
-        "PromptCacheMode": TypeBoundSpec(ss, enum_values=_PROMPT_CACHE_VALUES),
-        "CoercedPromptCacheMode": TypeBoundSpec(ss, enum_values=_PROMPT_CACHE_VALUES),
-        "SupportedLanguage": TypeBoundSpec(ss, enum_values=("python", "typescript", "rust", "go")),
-        "DiffBaseMode": TypeBoundSpec(
-            ss, enum_values=("git_ref", "staged_index", "explicit_paths")
+        "PermitProfile": TypeBoundSpec(ss, enum_values=tuple(m.value for m in PermitProfile)),
+        "PromptCacheMode": TypeBoundSpec(ss, enum_values=_PC_VALS),
+        "CoercedPromptCacheMode": TypeBoundSpec(ss, enum_values=_PC_VALS),
+        "SupportedLanguage": TypeBoundSpec(
+            ss, enum_values=tuple(m.value for m in SupportedLanguage)
         ),
-        "CodeArticle": TypeBoundSpec(ss, enum_values=("dbc", "flt", "sec", "cog", "obs", "vrf")),
-        "BehaviorKind": TypeBoundSpec(ss, enum_values=_BEHAVIOR_KIND_VALUES),
+        "DiffBaseMode": TypeBoundSpec(ss, enum_values=tuple(v for _, v in _DIFF_BASE_PAIRS)),
+        "CodeArticle": TypeBoundSpec(ss, enum_values=tuple(m.value for m in CodeArticle)),
+        "BehaviorKind": TypeBoundSpec(ss, enum_values=tuple(m.value for m in BehaviorKind)),
     }
     return MappingProxyType(out)
 
@@ -960,24 +991,7 @@ def exec_smt_stmts(
     return cur
 
 
-_EXPR_MODELS = (
-    SmtLen,
-    SmtStrSlice,
-    SmtStrStrip,
-    SmtRegexMatch,
-    SmtRound,
-    SmtUnary,
-    SmtBinary,
-    SmtIte,
-)
-_STMT_MODELS = (
-    SmtAssign,
-    SmtAssume,
-    SmtAssert,
-    SmtReturn,
-    SmtBranch,
-    SummaryCallSpec,
-    ContractObligation,
-)
-for _ir_cls in (*_EXPR_MODELS, *_STMT_MODELS):
+_EXPR_M1 = (SmtLen, SmtStrSlice, SmtStrStrip, SmtRegexMatch, SmtRound, SmtUnary, SmtBinary, SmtIte)
+_STMT_M1 = (SmtAssign, SmtAssume, SmtAssert, SmtReturn, SmtBranch, SummaryCallSpec)
+for _ir_cls in (*_EXPR_M1, *_STMT_M1, ContractObligation):
     _ir_cls.model_rebuild()

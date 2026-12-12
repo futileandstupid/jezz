@@ -189,24 +189,25 @@ def _collect_source_files(
     resolved_root: Path,
     scan_dirs: Sequence[str],
     languages: AbstractSet[SupportedLanguage] | None,
-) -> list[Path]:
-    seen: set[Path] = set()
-    ordered: list[Path] = []
+) -> list[ContainedPath]:
+    seen_rel: set[str] = set()
+    ordered: list[ContainedPath] = []
     for rel_dir in scan_dirs:
         contained_dir = ContainedPath.from_parts(resolved_root, rel_dir)
         if not contained_dir.resolved_path.exists():
             continue
         for candidate in _iter_dir_candidates(contained_dir.resolved_path):
-            if candidate in seen:
+            rel_posix = candidate.relative_to(resolved_root).as_posix()
+            contained = ContainedPath.from_parts(resolved_root, rel_posix)
+            canon_rel = contained.relative_posix
+            if canon_rel in seen_rel:
                 continue
-            rel_path = candidate.relative_to(resolved_root)
-            rel_posix = rel_path.as_posix()
-            if _is_pruned_relative_path(rel_path.parts):
+            if _is_pruned_relative_path(PurePosixPath(canon_rel).parts):
                 continue
-            if _matches_language_filter(rel_posix, languages):
-                seen.add(candidate)
-                ordered.append(candidate)
-    ordered.sort(key=lambda p: p.relative_to(resolved_root).as_posix())
+            if _matches_language_filter(canon_rel, languages):
+                seen_rel.add(canon_rel)
+                ordered.append(contained)
+    ordered.sort(key=lambda cp: cp.relative_posix)
     return ordered
 
 
@@ -229,9 +230,7 @@ def discover_workspace_units(
         raise FileNotFoundError(msg)
     scan_dirs = _resolve_scan_dirs(resolved_root, target_dirs)
     units: list[InspectedUnit] = []
-    for src_path in _collect_source_files(resolved_root, scan_dirs, languages):
-        rel_posix = src_path.relative_to(resolved_root).as_posix()
-        contained = ContainedPath.from_parts(resolved_root, rel_posix)
+    for contained in _collect_source_files(resolved_root, scan_dirs, languages):
         source = read_bounded_text(contained)
         units.append(_parse_cached_source_unit(contained.relative_posix, source))
     return tuple(units)

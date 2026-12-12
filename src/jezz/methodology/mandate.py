@@ -8,7 +8,7 @@ import re
 import subprocess
 from collections.abc import Iterable, Sequence
 from enum import StrEnum
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Annotated, Final, Self
 
 import icontract
@@ -34,6 +34,7 @@ from jezz.guards import (
     ShortText,
     SupportedLanguage,
     is_supported_source_path,
+    is_test_source_path,
     jezz_callable,
     read_bounded_text,
 )
@@ -679,21 +680,6 @@ def _canonical_permit_seal(payload: object) -> PermitSealStr:
     return f"sha256:{hashlib.sha256(raw).hexdigest()}"
 
 
-def _is_test_relpath(rel_path: str) -> bool:
-    posix = PurePosixPath(rel_path.strip("/"))
-    dir_parts = tuple(s.lower() for s in posix.parts[:-1])
-    if any(seg in {"tests", "__tests__"} for seg in dir_parts):
-        return True
-    if dir_parts and dir_parts[0] in {"test", "benches"}:
-        return True
-    if dir_parts and dir_parts[0] in {"src", "cmd", "internal", "pkg"}:
-        return False
-    low = posix.name.lower()
-    if low.startswith("test_") or low.endswith(("_test.py", "_test.go", "_test.rs")):
-        return True
-    return ".test." in low or ".spec." in low
-
-
 @jezz_callable
 def partition_permit_paths(
     paths: Annotated[Iterable[IdentifierStr], InstanceGuard(Iterable)],
@@ -704,7 +690,7 @@ def partition_permit_paths(
     for raw in paths:
         norm = raw.strip().strip("/")
         if norm:
-            (tests if _is_test_relpath(norm) else impls).add(norm)
+            (tests if is_test_source_path(norm) else impls).add(norm)
     return frozenset(tests), frozenset(impls)
 
 

@@ -27,19 +27,13 @@ type BoundedModelName = Annotated[str, Field(min_length=1, max_length=256)]
 type ExprLowerFn = Callable[[ast.expr], _ir.SmtExpr | None]
 
 _LOGICAL_NOT_RE: Final[re.Pattern[str]] = re.compile(r"(?<![=!<>])!(?!=)")
+_QUOTED_OR_CODE_RE: Final[re.Pattern[str]] = re.compile(
+    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^"\']+|["\']'
+)
 _PRINTABLE_GE32_PATTERN: Final[str] = r"^[^\x00-\x1f\x7f]*\Z"
 _PRINTABLE_GT32_PATTERN: Final[str] = r"^[^\x00-\x20\x7f]*\Z"
-_ENUM_RAW: Final[str] = (
-    "PermitProfile.STANDARD=standard PermitProfile.STRICT_INTERNAL=strict_internal "
-    "PromptCacheMode.OFF=off PromptCacheMode.AUTO=auto PromptCacheMode.PREFIX_ONLY=prefix_only "
-    "PromptCacheMode.TTL_5M=5m PromptCacheMode.TTL_30M=30m PromptCacheMode.TTL_1H=1h "
-    "PromptCacheMode.TTL_12H=12h DiffBaseMode.GIT_REF=git_ref "
-    "DiffBaseMode.STAGED_INDEX=staged_index DiffBaseMode.EXPLICIT_PATHS=explicit_paths "
-    "SupportedLanguage.PYTHON=python SupportedLanguage.TYPESCRIPT=typescript "
-    "SupportedLanguage.RUST=rust SupportedLanguage.GO=go"
-)
 BUILTIN_ENUM_CONSTANTS: Final[Mapping[str, _ir.SmtExpr]] = MappingProxyType(
-    {k: _ir.SmtConstStr(value=v) for item in _ENUM_RAW.split() for k, v in (item.split("="),)}
+    {k: _ir.SmtConstStr(value=v) for k, v in _ir.BUILTIN_ENUM_MEMBER_VALUES.items()}
 )
 
 
@@ -172,13 +166,34 @@ def match_char_split_assign(
     return None
 
 
+def _is_quoted_span(chunk: str) -> bool:
+    return len(chunk) >= 2 and chunk[0] in {'"', "'"} and chunk[-1] == chunk[0]
+
+
 @_g.jezz_callable
-def normalize_directive_syntax(raw: _g.BoundedText) -> _g.BoundedText:
-    """Normalize polyglot ``&&``, ``||``, ``!``, ``===``, and boolean literals into Python."""
-    step = " ".join(raw.splitlines()).replace("&&", " and ").replace("||", " or ")
+def map_unquoted_directive_spans(
+    raw: _g.BoundedText,
+    transform: Annotated[Callable[[str], str], _g.InstanceGuard(object)],
+) -> _g.BoundedText:
+    """Apply ``transform`` strictly outside single- and double-quoted string literals."""
+    parts = [
+        m.group(0) if _is_quoted_span(m.group(0)) else transform(m.group(0))
+        for m in _QUOTED_OR_CODE_RE.finditer(raw)
+    ]
+    return "".join(parts)[:65_536]
+
+
+def _rewrite_unquoted_directive_chunk(chunk: str) -> str:
+    step = " ".join(chunk.splitlines()).replace("&&", " and ").replace("||", " or ")
     step = step.replace("===", "==").replace("!==", "!=")
     step = re.sub(r"\bfalse\b", "False", re.sub(r"\btrue\b", "True", step))
-    return _LOGICAL_NOT_RE.sub(" not ", step)[:65_536]
+    return _LOGICAL_NOT_RE.sub(" not ", step)
+
+
+@_g.jezz_callable
+def normalize_directive_syntax(raw: _g.BoundedText) -> _g.BoundedText:
+    """Normalize polyglot ``&&``, ``||``, ``!``, ``===``, and boolean literals outside quotes."""
+    return map_unquoted_directive_spans(raw, _rewrite_unquoted_directive_chunk)
 
 
 def _eval_pow_literal(node: ast.BinOp, max_depth: int) -> int | None:

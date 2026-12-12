@@ -18,6 +18,7 @@ import jezz.codes.polyglot_ir as _pir
 import jezz.codes.smt.ir as _ir
 import jezz.codes.smt.summaries as _sum
 import jezz.codes.smt.vcgen_py as _vpy
+import jezz.codes.smt.vcgen_py_ext as _pye
 import jezz.guards as _g
 from jezz.codes.polyglot import iter_cst_nodes, node_text
 
@@ -67,11 +68,9 @@ _GO_ERR_RETURN_RE: Final[re.Pattern[str]] = re.compile(r",\s*(?:err|Err)[A-Za-z0
 _RAW_ASSERT_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:^|[^A-Za-z0-9_.])(?:debug_assert!|assert!|console\.assert|assert)\s*\("
 )
-_PCM_RAW: Final[str] = "@requires @ensures #[requires #[ensures #[invariant"
-_POLY_CONTRACT_MARKERS: Final[tuple[str, ...]] = tuple(_PCM_RAW.split())
-_TRUNC_DIV_LANGS: Final[frozenset[_pir.SupportedLanguage]] = frozenset(
-    (_pir.SupportedLanguage.RUST, _pir.SupportedLanguage.GO)
-)
+_POLY_CONTRACT_MARKERS = ("@requires", "@ensures", "#[requires", "#[ensures", "#[invariant")
+_TRUNC_DIV_LANGS = frozenset((_pir.SupportedLanguage.RUST, _pir.SupportedLanguage.GO))
+_TRUNC_MOD_LANGS = _TRUNC_DIV_LANGS | frozenset((_pir.SupportedLanguage.TYPESCRIPT,))
 
 
 @dataclass(frozen=True)
@@ -111,11 +110,15 @@ def _trunc_int_div(lhs: _ir.SmtExpr, rhs: _ir.SmtExpr) -> _ir.SmtExpr:
 def _is_int_expr(expr: _ir.SmtExpr, *, remaining_depth: int = 16) -> bool:
     if remaining_depth <= 0:
         return False
-    if isinstance(expr, _ir.SmtConstInt):
+    if isinstance(expr, _ir.SmtConstInt | _ir.SmtLen):
         return True
     d = remaining_depth - 1
     if isinstance(expr, _ir.SmtUnary) and expr.op in {_ir.SmtUnaryOp.NEG, _ir.SmtUnaryOp.ABS}:
         return _is_int_expr(expr.operand, remaining_depth=d)
+    if isinstance(expr, _ir.SmtIte):
+        return _is_int_expr(expr.then_expr, remaining_depth=d) and _is_int_expr(
+            expr.else_expr, remaining_depth=d
+        )
     B = _ir.SmtBinaryOp
     if isinstance(expr, _ir.SmtBinary) and expr.op in {B.ADD, B.SUB, B.MUL, B.FLOORDIV, B.MOD}:
         return _is_int_expr(expr.left, remaining_depth=d) and _is_int_expr(
@@ -124,10 +127,23 @@ def _is_int_expr(expr: _ir.SmtExpr, *, remaining_depth: int = 16) -> bool:
     return getattr(expr, "sort", None) == _ir.SmtSort.INT
 
 
+def _rewrite_poly_bin(
+    op: _ir.SmtBinaryOp, lhs: _ir.SmtExpr, rhs: _ir.SmtExpr, language: _pir.SupportedLanguage
+) -> _ir.SmtExpr:
+    B = _ir.SmtBinaryOp
+    if _is_int_expr(lhs) and _is_int_expr(rhs):
+        if op == B.TRUEDIV and language in _TRUNC_DIV_LANGS:
+            return _trunc_int_div(lhs, rhs)
+        if op == B.MOD:
+            mul = _ir.SmtBinary(op=B.MUL, left=_trunc_int_div(lhs, rhs), right=rhs)
+            return _ir.SmtBinary(op=B.SUB, left=lhs, right=mul)
+    return _ir.SmtBinary(op=op, left=lhs, right=rhs)
+
+
 def _rewrite_poly_div(
     expr: _ir.SmtExpr, language: _pir.SupportedLanguage, *, remaining_depth: int = _MAX_CST_DEPTH
 ) -> _ir.SmtExpr:
-    if remaining_depth <= 0 or language not in _TRUNC_DIV_LANGS:
+    if remaining_depth <= 0 or language not in _TRUNC_MOD_LANGS:
         return expr
     d = remaining_depth - 1
     if isinstance(expr, _ir.SmtUnary):
@@ -143,9 +159,14 @@ def _rewrite_poly_div(
         return expr
     lhs = _rewrite_poly_div(expr.left, language, remaining_depth=d)
     rhs = _rewrite_poly_div(expr.right, language, remaining_depth=d)
-    if expr.op == _ir.SmtBinaryOp.TRUEDIV and _is_int_expr(lhs) and _is_int_expr(rhs):
-        return _trunc_int_div(lhs, rhs)
-    return _ir.SmtBinary(op=expr.op, left=lhs, right=rhs)
+    return _rewrite_poly_bin(expr.op, lhs, rhs, language)
+
+
+def _rewrite_poly_unquoted(chunk: str, field_rewrites: Mapping[str, str]) -> str:
+    step = chunk
+    for dot_k, var_v in sorted(field_rewrites.items(), key=lambda kv: -len(kv[0])):
+        step = re.sub(rf"\b{re.escape(dot_k)}\b", var_v, step)
+    return _MATH_FN_RE.sub(r"\1(", _LEN_CALL_RE.sub(r"len(\1)", step))
 
 
 def _parse_poly_expr_text(
@@ -160,9 +181,9 @@ def _parse_poly_expr_text(
         lambda m: f"\\U{cp:08x}" if (cp := int(m.group(1), 16)) <= 0x10FFFF else m.group(0),
         raw_text.strip().rstrip(";"),
     )
-    for dot_k, var_v in sorted(field_rewrites.items(), key=lambda kv: -len(kv[0])):
-        step = re.sub(rf"\b{re.escape(dot_k)}\b", var_v, step)
-    step = _MATH_FN_RE.sub(r"\1(", _LEN_CALL_RE.sub(r"len(\1)", step))
+    step = _pye.map_unquoted_directive_spans(
+        step[:4096], lambda ch: _rewrite_poly_unquoted(ch, field_rewrites)
+    )
     if ctx and ctx.modular and ctx.sink and ctx.modular.summaries:
         parsed = _vpy.lower_poly_expr_with_summaries(
             step[:4096], var_sorts, ctx.caller_vars, ctx.modular, ctx.sink
@@ -675,12 +696,13 @@ def _apply_zod_modifier(
     spec: _ir.TypeBoundSpec, op: str, arg: str | None, *, is_str: bool
 ) -> _ir.TypeBoundSpec:
     if not is_str and op in {"int", "positive", "nonnegative"}:
-        no_arg = {
-            "int": dataclasses.replace(spec, sort=_ir.SmtSort.INT),
-            "positive": dataclasses.replace(spec, gt=0.0, has_explicit_bound=True),
-            "nonnegative": dataclasses.replace(spec, ge=0.0, has_explicit_bound=True),
-        }
-        return no_arg[op]
+        if op == "int":
+            return dataclasses.replace(spec, sort=_ir.SmtSort.INT)
+        return (
+            dataclasses.replace(spec, gt=0.0, has_explicit_bound=True)
+            if op == "positive"
+            else dataclasses.replace(spec, ge=0.0, has_explicit_bound=True)
+        )
     if arg is None:
         return spec
     num = float(arg.replace("_", ""))
@@ -690,13 +712,13 @@ def _apply_zod_modifier(
             if op == "min"
             else dataclasses.replace(spec, max_len=int(num), has_explicit_bound=True)
         )
-    if op == "min":
-        return dataclasses.replace(spec, ge=num, has_explicit_bound=True)
-    if op == "max":
-        return dataclasses.replace(spec, le=num, has_explicit_bound=True)
-    if op == "gt":
-        return dataclasses.replace(spec, gt=num, has_explicit_bound=True)
-    return dataclasses.replace(spec, lt=num, has_explicit_bound=True) if op == "lt" else spec
+    by_op = {
+        "min": dataclasses.replace(spec, ge=num, has_explicit_bound=True),
+        "max": dataclasses.replace(spec, le=num, has_explicit_bound=True),
+        "gt": dataclasses.replace(spec, gt=num, has_explicit_bound=True),
+        "lt": dataclasses.replace(spec, lt=num, has_explicit_bound=True),
+    }
+    return by_op.get(op, spec)
 
 
 def _parse_zod_field_spec(
@@ -923,14 +945,10 @@ type _PolySig = tuple[tuple[str, ...], tuple[_ir.SmtSort, ...], _ir.SmtSort]
 def _poly_summary_sig(fn: _pir.PolyglotCallable) -> _PolySig | None:
     if (ret_spec := _ir.resolve_poly_type_spec(fn.return_type_text, is_return=True)) is None:
         return None
-    p_names: list[str] = []
-    p_sorts: list[_ir.SmtSort] = []
-    for p in fn.params:
-        if (sp := _ir.resolve_poly_type_spec(p.type_text)) is None:
-            return None
-        p_names.append(p.name)
-        p_sorts.append(sp.sort)
-    return tuple(p_names), tuple(p_sorts), ret_spec.sort
+    specs = [(_ir.resolve_poly_type_spec(p.type_text), p.name) for p in fn.params]
+    if any(sp is None for sp, _ in specs):
+        return None
+    return tuple(n for _, n in specs), tuple(sp.sort for sp, _ in specs if sp), ret_spec.sort
 
 
 @_g.jezz_callable

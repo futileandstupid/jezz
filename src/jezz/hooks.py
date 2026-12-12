@@ -105,6 +105,12 @@ _MEMBER_BUILD_SEGMENTS: Final[frozenset[str]] = _words("node_modules target dist
 _CACHE_ONLY_SEGMENTS: Final[frozenset[str]] = _words(
     "__pycache__ .pytest_cache .mypy_cache .ruff_cache"
 )
+_WAVE_ARTIFACT_SEGMENTS: Final[frozenset[str]] = _words(
+    "wave_21c_artifacts wave_21d_artifacts wave_21e_artifacts wave_35a_artifacts"
+)
+_GOVERNED_EXEC_EXTS: Final[frozenset[str]] = _words(
+    ".py .pyw .pyi .ts .tsx .mts .cts .js .mjs .cjs .jsx .rs .go"
+)
 _PATH_ARG_KEYS: Final[tuple[str, ...]] = _word_tuple(
     "Path AbsolutePath TargetFile file_path filePath pathInProject path target"
 )
@@ -124,13 +130,18 @@ _RAW_HOOK_MAP_ADAPTER: Final[TypeAdapter[dict[BoundedText, object]]] = TypeAdapt
 )
 
 
+def _normalize_hook_tool_stem(raw_name: str) -> str:
+    return raw_name.strip().rsplit(":", maxsplit=1)[-1].rsplit("__", maxsplit=1)[-1].lower()
+
+
 def _extract_nested_mcp_args(
     tool_name: str, args_obj: Mapping[str, object]
 ) -> tuple[str, Mapping[str, object]]:
-    if tool_name != "call_mcp_tool":
+    if _normalize_hook_tool_stem(tool_name) != "call_mcp_tool":
         return tool_name, args_obj
-    sub_tool = str(args_obj.get("ToolName") or args_obj.get("tool_name") or tool_name)
-    sub_args = args_obj.get("Arguments")
+    raw_sub = args_obj.get("ToolName") or args_obj.get("tool_name") or args_obj.get("toolName")
+    sub_tool = str(raw_sub).strip() if isinstance(raw_sub, str) and raw_sub.strip() else tool_name
+    sub_args = args_obj.get("Arguments") if "Arguments" in args_obj else args_obj.get("arguments")
     if isinstance(sub_args, Mapping):
         return sub_tool, sub_args
     if isinstance(sub_args, str) and len(sub_args) <= 65_536:
@@ -310,12 +321,22 @@ def _is_tamper_protected_path(rel_posix: str) -> bool:
     )
 
 
+def _is_exec_or_build_hook_path(norm: str, parts: tuple[str, ...]) -> bool:
+    if is_supported_source_path(norm, include_ambient_dts=True):
+        return True
+    return PurePosixPath(norm).suffix.lower() in _GOVERNED_EXEC_EXTS or ".cargo" in parts
+
+
 def _is_exempt_artifact_relpath(norm: str, parts: tuple[str, ...]) -> bool:
-    if parts[0] in _ROOT_EXEMPT_SEGMENTS:
+    if parts[0] in _WAVE_ARTIFACT_SEGMENTS:
         return True
     if parts[0] == "benchmarks" and any(
         seg.startswith("wave_") and seg.endswith("_artifacts") for seg in parts[1:]
     ):
+        return True
+    if _is_exec_or_build_hook_path(norm, parts):
+        return False
+    if parts[0] in _ROOT_EXEMPT_SEGMENTS:
         return True
     if (
         len(parts) >= 3
@@ -323,7 +344,7 @@ def _is_exempt_artifact_relpath(norm: str, parts: tuple[str, ...]) -> bool:
         and parts[2] in _MEMBER_BUILD_SEGMENTS
     ):
         return True
-    return any(seg in _CACHE_ONLY_SEGMENTS for seg in parts) and not is_supported_source_path(norm)
+    return any(seg in _CACHE_ONLY_SEGMENTS for seg in parts)
 
 
 @jezz_callable
@@ -333,9 +354,9 @@ def is_governed_workspace_path(rel_posix: IdentifierStr) -> bool:
     parts = PurePosixPath(norm).parts
     if not parts or _is_exempt_artifact_relpath(norm, parts):
         return False
-    if _is_tamper_protected_path(norm):
+    if _is_tamper_protected_path(norm) or _is_exec_or_build_hook_path(norm, parts):
         return True
-    if is_supported_source_path(norm) or PurePosixPath(norm).name in _GOVERNED_MANIFEST_NAMES:
+    if PurePosixPath(norm).name in _GOVERNED_MANIFEST_NAMES:
         return True
     if PurePosixPath(norm).suffix == "" and parts[0] in _GOVERNED_DIR_ROOTS:
         return True
@@ -686,7 +707,8 @@ def _evaluate_non_allowlist_tool(
     cwd_anchor = _resolve_cwd_anchor(repo_root, payload.cwd)
     args_obj, args_parse_failed = _parse_hook_args_map(payload)
     if norm_tool.endswith("onboard_custom_code"):
-        if payload.args_truncated or args_parse_failed or bool(args_obj.get("persist")):
+        wants_write = bool(args_obj.get("write_to_workspace") or args_obj.get("persist"))
+        if payload.args_truncated or args_parse_failed or wants_write:
             out = _evaluate_governed_targets(
                 repo_root, [".jezz/codes/onboarded.toml"], False, cfg.mode
             )
@@ -735,7 +757,7 @@ def evaluate_pretool_hook(
     )
     if repo_root is None or (cfg.require_jezz_marker and not has_jezz_workspace_marker(repo_root)):
         return _allow_pretool()
-    norm_tool = payload.tool_name.rsplit(":", maxsplit=1)[-1].rsplit("__", maxsplit=1)[-1].lower()
+    norm_tool = _normalize_hook_tool_stem(payload.tool_name)
     if norm_tool in READONLY_TOOL_ALLOWLIST:
         return _allow_pretool()
     if norm_tool in PERMIT_ISSUANCE_TOOLS:

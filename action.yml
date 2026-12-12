@@ -122,9 +122,13 @@ runs:
             LANG_ARGS+=(--language "$lang_tok")
           done
         fi
-        COMMON_ARGS=("${LANG_ARGS[@]}")
+        COMMON_ARGS=(${LANG_ARGS[@]+"${LANG_ARGS[@]}"})
         if [[ -n "$JEZZ_PERMIT" ]]; then
-          COMMON_ARGS+=(--permit "$JEZZ_PERMIT")
+          RESOLVED_PERMIT="$JEZZ_PERMIT"
+          if [[ "$JEZZ_PERMIT" != /* && -f "$JEZZ_WORKDIR/$JEZZ_PERMIT" ]]; then
+            RESOLVED_PERMIT="$JEZZ_WORKDIR/$JEZZ_PERMIT"
+          fi
+          COMMON_ARGS+=(--permit "$RESOLVED_PERMIT")
         fi
         if [[ -n "${JEZZ_PROFILE:-}" ]]; then
           COMMON_ARGS+=(--profile "$JEZZ_PROFILE")
@@ -155,7 +159,7 @@ runs:
           if [[ $IMPLICIT_HEAD_PARENT -eq 1 ]] && ! git -C "$JEZZ_WORKDIR" rev-parse --verify "$RESOLVED_BASE^{commit}" >/dev/null 2>&1; then
             if [[ "$JEZZ_MODE" == "differential" ]]; then
               set +e
-              DIFF_MD="$(run_jezz inspect "$JEZZ_WORKDIR" "${COMMON_ARGS[@]}")"
+              DIFF_MD="$(run_jezz inspect "$JEZZ_WORKDIR" ${COMMON_ARGS[@]+"${COMMON_ARGS[@]}"})"
               RC=$?
               set -e
               printf '%s\n' "$DIFF_MD"
@@ -168,7 +172,7 @@ runs:
             fi
           else
             set +e
-            DIFF_MD="$(run_jezz inspect "$JEZZ_WORKDIR" --changed-since "$RESOLVED_BASE" "${COMMON_ARGS[@]}")"
+            DIFF_MD="$(run_jezz inspect "$JEZZ_WORKDIR" --changed-since "$RESOLVED_BASE" ${COMMON_ARGS[@]+"${COMMON_ARGS[@]}"})"
             RC=$?
             set -e
             printf '%s\n' "$DIFF_MD"
@@ -183,7 +187,7 @@ runs:
 
         if [[ "$JEZZ_MODE" == "full" || "$JEZZ_MODE" == "both" ]]; then
           set +e
-          FULL_MD="$(run_jezz inspect "$JEZZ_WORKDIR" "${COMMON_ARGS[@]}")"
+          FULL_MD="$(run_jezz inspect "$JEZZ_WORKDIR" ${COMMON_ARGS[@]+"${COMMON_ARGS[@]}"})"
           RC=$?
           set -e
           printf '%s\n' "$FULL_MD"
@@ -245,8 +249,12 @@ runs:
         AUDIT_OUT="skipped"
         AUDIT_RC=0
         if [[ -n "$JEZZ_DOSSIER" ]]; then
+          RESOLVED_DOSSIER="$JEZZ_DOSSIER"
+          if [[ "$JEZZ_DOSSIER" != /* && -f "$JEZZ_WORKDIR/$JEZZ_DOSSIER" ]]; then
+            RESOLVED_DOSSIER="$JEZZ_WORKDIR/$JEZZ_DOSSIER"
+          fi
           set +e
-          AUDIT_MD="$(run_jezz audit "$JEZZ_DOSSIER" --repo "$JEZZ_WORKDIR")"
+          AUDIT_MD="$(run_jezz audit "$RESOLVED_DOSSIER" --repo "$JEZZ_WORKDIR")"
           AUDIT_RC=$?
           set -e
           printf '%s\n' "$AUDIT_MD"

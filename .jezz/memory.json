@@ -688,6 +688,90 @@
         "evaluate_pretool_hook",
         "build_workspace_inspector"
       ]
+    },
+    {
+      "mandate_id": "MND-ASSAYER-RENOV-02",
+      "title": "Permit 2: Polyglot SMT Lowering Soundness and Canonical Permit Path Partitioning",
+      "artifact_digest": "2431afd27490112121686bbed7b01bc62a8959f9fd61bd05bd5ab359c2c47bb4",
+      "invariants": [
+        "INV-201 (test_smt_polyglot_truncated_remainder_soundness): Polyglot SMT lowering models '%' in Rust, Go, and TypeScript with dividend-signed truncated remainder (x - trunc_div(x, y) * y), preserving (x / y) * y + (x % y) == x and rejecting negative remainders under result >= 0.",
+        "INV-202 (test_smt_directive_string_literals_and_enum_domain_parity): normalize_directive_syntax preserves quoted string literals byte-for-byte, and BUILTIN_PYTHON_TYPE_SPECS / BUILTIN_ENUM_CONSTANTS derive enum domain values directly from runtime StrEnum definitions.",
+        "INV-203 (test_property_partition_permit_paths_matches_is_test_source_path): partition_permit_paths delegates directly to guards.is_test_source_path so Go *_test.go, colocated TS *.test.ts, and src/**/tests/*.py classify identically across inspector, permit issuance, and PreToolUse phase locks."
+      ],
+      "contract_symbols": [
+        "extract_polyglot_unit_obligations",
+        "normalize_directive_syntax",
+        "partition_permit_paths",
+        "test_smt_polyglot_truncated_remainder_soundness",
+        "test_smt_directive_string_literals_and_enum_domain_parity",
+        "test_property_partition_permit_paths_matches_is_test_source_path"
+      ]
+    },
+    {
+      "mandate_id": "MND-ASSAYER-RENOV-03B",
+      "title": "Permit 3B: Align DAG Planner Fixture Assertion with Backed InProcessGateRunner",
+      "artifact_digest": "0edbf6c43597834f2f3e89552d813c3bd15ba4fc4250b4d94d7aa5331eae1bfe",
+      "invariants": [
+        "INV-304 (test_parallel_instrument_fan_out_across_multiple_test_scopes): test_parallel_instrument_fan_out_across_multiple_test_scopes certifies occupancy under backed InProcessGateRunner execution."
+      ],
+      "contract_symbols": [
+        "test_parallel_instrument_fan_out_across_multiple_test_scopes"
+      ]
+    },
+    {
+      "mandate_id": "MND-ASSAYER-RENOV-04B",
+      "title": "Permit 4B: Strict Mypy Export Alignment in Discovery and CLI Remediation Suite",
+      "artifact_digest": "c94c338afa38b390864f0a96b56c696ebd217411c9694ee11be409cda01a3d3b",
+      "invariants": [
+        "INV-403 (test_action_and_cli_resolve_permit_blueprint_dossier_under_workdir): test_action_and_cli_resolve_permit_blueprint_dossier_under_workdir passes mypy --strict without referencing unexported module attributes."
+      ],
+      "contract_symbols": [
+        "test_action_and_cli_resolve_permit_blueprint_dossier_under_workdir"
+      ]
+    },
+    {
+      "mandate_id": "MND-ASSAYER-RENOV-01",
+      "title": "Permit 1: PreToolUse Gate, Shell Allowlist, and MCP Envelope Hardening",
+      "artifact_digest": "3f8c1e106f00137a709bc7a754f8ce2b5db57b05372c3718fab6f9dfb3eef092",
+      "invariants": [
+        "INV-101 (test_pretool_blocks_exempt_dir_code_write_and_ungoverned_test_execution): is_governed_workspace_path governs all executable code and config artifacts (.py, .ts, .tsx, .js, .mjs, .cjs, .rs, .go, .cargo/**) even inside exempt build/cache directories, and read-only test-runner specs reject positional targets outside canonical governed source/test roots.",
+        "INV-102 (test_pretool_cli_parser_write_flags_parity): classify_shell_command enforces closed ShellRoSpec flag tables across all jezz subcommands and extracts every output-path flag (--write-json, --write-html, --write-svg-a1, --write-svg-e1, --output) as governed targets.",
+        "INV-103 (test_pretool_namespaced_call_mcp_tool_and_onboard_write_flag): parse_pretool_hook_json normalizes namespace prefixes before unwrapping call_mcp_tool envelopes, and evaluate_pretool_hook gates jbc_onboard_custom_code whenever write_to_workspace or persist is truthy."
+      ],
+      "contract_symbols": [
+        "is_governed_workspace_path",
+        "parse_pretool_hook_json",
+        "evaluate_pretool_hook",
+        "classify_shell_command",
+        "test_pretool_blocks_exempt_dir_code_write_and_ungoverned_test_execution",
+        "test_pretool_cli_parser_write_flags_parity",
+        "test_pretool_namespaced_call_mcp_tool_and_onboard_write_flag"
+      ]
+    },
+    {
+      "mandate_id": "MND-ASSAYER-RENOV-03",
+      "title": "Permit 3G: Configurable [tool.jezz.gates] max_memory_kb Ceiling",
+      "artifact_digest": "1c09e1376a274d879ba5fc7cc7f0eecce26c5a6a48c8335d217526e254b536b6",
+      "invariants": [
+        "INV-302 (test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss): JezzGatesConfig and PolyglotSubprocessGateRunner enforce configurable [tool.jezz.gates] max_memory_kb ceilings while subprocess gate runners measure child peak RSS via wait4/rusage."
+      ],
+      "contract_symbols": [
+        "JezzGatesConfig",
+        "PolyglotSubprocessGateRunner",
+        "test_gate_runners_reject_unbacked_fabrication_and_measure_child_rss"
+      ]
+    },
+    {
+      "mandate_id": "MND-ASSAYER-RENOV-04",
+      "title": "Permit 4C: CLI [tool.jezz.gates] max_memory_kb Wiring",
+      "artifact_digest": "90736b51fd64b48d7571ca031311e534aeb5d9f995fc28d3cc80034f03fddd1e",
+      "invariants": [
+        "INV-402 (test_action_and_cli_resolve_permit_blueprint_dossier_under_workdir): CLI inspect --final and workflow gate runners propagate [tool.jezz.gates] max_memory_kb from workspace configuration into PolyglotSubprocessGateRunner."
+      ],
+      "contract_symbols": [
+        "build_cli_parser",
+        "test_action_and_cli_resolve_permit_blueprint_dossier_under_workdir"
+      ]
     }
   ],
   "architectural_notes": [],

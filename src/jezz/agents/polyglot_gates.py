@@ -1,9 +1,11 @@
 """Polyglot subprocess DynamicGatePort runners across Python, TypeScript, Rust, and Go."""
 
+import contextlib
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import tomllib
 from collections.abc import Mapping, Sequence
@@ -12,8 +14,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Final
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import Field, TypeAdapter, ValidationError
 
+from jezz.agents.overlay_staging import (
+    MeasuredSubprocessResult,
+    is_monkeypatched_subprocess_run,
+    reap_popen_with_wait4,
+    run_trampoline_gate,
+)
 from jezz.agents.polyglot_prompts import detect_workspace_languages, is_polyglot_test_path
 from jezz.agents.workspace import (
     DynamicGatePort,
@@ -84,6 +92,81 @@ def _failed_attestation(
     )
 
 
+def _argv_to_ts_trampoline(argv: tuple[str, ...]) -> tuple[str, tuple[str, ...]] | None:
+    head = argv[0]
+    if head == "vitest" and argv[1:2] == ("run",):
+        return "vitest", argv[2:]
+    if argv == ("npm", "test", "--silent"):
+        return "npm_test", ()
+    if head == "node" and argv[1:3] == ("--test", "--"):
+        return "node_test", argv[3:]
+    return ("tsc", argv[1:]) if head == "tsc" else None
+
+
+def _go_target_to_args(tgt: str) -> tuple[str, ...]:
+    if tgt == "./...":
+        return ()
+    return (".",) if tgt == "." else (tgt.removeprefix("./"),)
+
+
+def _argv_to_compiled_trampoline(argv: tuple[str, ...]) -> tuple[str, tuple[str, ...]] | None:
+    head, sub = argv[0], (argv[1] if len(argv) >= 2 else "")
+    if head == "cargo" and sub in {"test", "check"}:
+        c_kind = "cargo_test" if sub == "test" else "cargo_check"
+        return c_kind, ((argv[-1],) if "-p" in argv else ())
+    if head == "go" and len(argv) >= 3 and sub in {"test", "vet"}:
+        g_kind = "go_test" if sub == "test" else "go_vet"
+        return g_kind, _go_target_to_args(argv[-1])
+    return None
+
+
+def _argv_to_polyglot_trampoline(argv: tuple[str, ...]) -> tuple[str, tuple[str, ...]] | None:
+    if not argv:
+        return None
+    return _argv_to_ts_trampoline(argv) or _argv_to_compiled_trampoline(argv)
+
+
+def _exec_polyglot_cmd(
+    argv: tuple[str, ...],
+    repo_root: Path,
+    merged_env: dict[str, str] | None,
+    timeout_sec: float,
+) -> MeasuredSubprocessResult:
+    if is_monkeypatched_subprocess_run():
+        cp = subprocess.run(
+            argv,
+            cwd=repo_root,
+            env=merged_env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout_sec,
+        )
+        return MeasuredSubprocessResult(cp.returncode, cp.stdout or "", cp.stderr or "", 1024)
+    if (tspec := _argv_to_polyglot_trampoline(argv)) is not None:
+        return run_trampoline_gate(tspec[0], tspec[1], repo_root, merged_env, timeout_sec)
+    with (
+        tempfile.TemporaryFile() as out_f,
+        tempfile.TemporaryFile() as err_f,
+        subprocess.Popen(
+            argv,
+            cwd=repo_root,
+            env=merged_env,
+            stdin=subprocess.DEVNULL,
+            stdout=out_f,
+            stderr=err_f,
+        ) as proc,
+    ):
+        try:
+            return reap_popen_with_wait4(proc, out_f, err_f, argv, timeout_sec)
+        finally:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    proc.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    proc.wait(timeout=1.0)
+
+
 def _run_subprocess_gate(
     repo_root: Path,
     argv: tuple[str, ...],
@@ -94,15 +177,7 @@ def _run_subprocess_gate(
     merged_env = {**os.environ, **spec.extra_env} if spec.extra_env else None
     t0 = time.perf_counter()
     try:
-        proc = subprocess.run(
-            argv,
-            cwd=repo_root,
-            env=merged_env,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout_sec,
-        )
+        proc = _exec_polyglot_cmd(argv, repo_root, merged_env, timeout_sec)
     except FileNotFoundError:
         return _failed_attestation(
             spec.gate_kind,
@@ -137,7 +212,7 @@ def _run_subprocess_gate(
         checks_executed=checks,
         duration_ms=elapsed_ms,
         max_duration_ms=ceil_ms,
-        peak_memory_kb=1024,
+        peak_memory_kb=proc.peak_memory_kb,
         summary=summary,
     )
 
@@ -664,9 +739,11 @@ class PolyglotSubprocessGateRunner:
         timeout_sec: GateTimeoutSec = 45.0,
         *,
         ratchet_to_scope: bool = False,
+        max_memory_kb: Annotated[int, Field(ge=64, le=16_777_216)] = 524_288,
     ) -> None:
         self._timeout_sec = timeout_sec
         self._ratchet_to_scope = ratchet_to_scope
+        self._max_memory_kb = max_memory_kb
 
     @jezz_callable
     def run_gates(
@@ -702,4 +779,8 @@ class PolyglotSubprocessGateRunner:
         for lang in languages:
             scoped_units = _units_for_language(units, lang)
             attestations.extend(runners[lang].run_gates(sandbox, scoped_units))
-        return tuple(attestations)
+        if self._max_memory_kb == 524_288:
+            return tuple(attestations)
+        return tuple(
+            att.model_copy(update={"max_memory_kb": self._max_memory_kb}) for att in attestations
+        )

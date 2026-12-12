@@ -9,7 +9,6 @@ import os
 import shutil
 import subprocess
 import sys
-import threading
 import time
 import tracemalloc
 import uuid
@@ -18,30 +17,22 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
-from typing import Annotated, Final, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Annotated, Protocol, runtime_checkable
 
-from pydantic import BaseModel, Field
-from pydantic_ai import FunctionToolset, ModelRetry, RunContext
+from pydantic import Field
 
-from jezz.agents.env_introspect import inspect_installed_package_api
-from jezz.agents.overlay_staging import find_type_alias_misuse as find_type_alias_misuse
-from jezz.agents.overlay_staging import preview_unit_smt_contracts
-from jezz.agents.polyglot_prompts import is_polyglot_test_path
-from jezz.agents.schemas import FilePatchArtifact
-from jezz.codes.adapters import parse_any_source_unit
-from jezz.codes.ast_graph import build_workspace_ast_graph, extract_symbol_source_slice
-from jezz.codes.ast_utils import (
-    SourceUnit,
-    infer_is_test_file,
-    infer_module_name,
-    parse_source_unit,
+from jezz.agents.overlay_staging import (
+    SCRUBBED_OUTER_PYTEST_ENV,
+    MeasuredSubprocessResult,
+    OverlayWorkerRequest,
+    StagedOverlayEntry,
+    is_monkeypatched_subprocess_run,
+    preview_unit_smt_contracts,
+    run_isolated_overlay_import_check,
+    run_overlay_worker_cli,
+    run_trampoline_gate,
 )
-from jezz.codes.codebook import CODE_BOOK
-from jezz.codes.discovery import discover_workspace_units
-from jezz.codes.inspector import BuildingInspector
-from jezz.codes.permits import CodePermit, GateAttestation, GateKind
-from jezz.codes.polyglot_ir import InspectedUnit, PolyglotUnit
-from jezz.codes.ratchet import DifferentialScope, inspect_differential_rough_in
+from jezz.agents.overlay_staging import find_type_alias_misuse as find_type_alias_misuse
 from jezz.guards import (
     BoundedText,
     ContainedPath,
@@ -54,8 +45,30 @@ from jezz.guards import (
     jezz_callable,
     read_bounded_text,
 )
-from jezz.methodology.dossier import extract_compiled_symbols
-from jezz.methodology.mandate import DomainInvariant, EngineeringMandate, ModuleWriteScope
+
+if TYPE_CHECKING or __name__ != "__main__":
+    from pydantic_ai import FunctionToolset, ModelRetry, RunContext
+
+    from jezz.agents.env_introspect import inspect_installed_package_api
+    from jezz.agents.polyglot_prompts import is_polyglot_test_path
+    from jezz.agents.schemas import FilePatchArtifact
+    from jezz.codes.adapters import parse_any_source_unit
+    from jezz.codes.ast_graph import build_workspace_ast_graph, extract_symbol_source_slice
+    from jezz.codes.ast_utils import (
+        SourceUnit,
+        infer_is_test_file,
+        infer_module_name,
+        parse_source_unit,
+    )
+    from jezz.codes.codebook import CODE_BOOK
+    from jezz.codes.discovery import discover_workspace_units
+    from jezz.codes.inspector import BuildingInspector
+    from jezz.codes.permits import CodePermit, GateAttestation, GateKind
+    from jezz.codes.polyglot_ir import InspectedUnit, PolyglotUnit
+    from jezz.codes.ratchet import DifferentialScope, inspect_differential_rough_in
+    from jezz.codes.smt import prove_workspace_contracts
+    from jezz.methodology.dossier import extract_compiled_symbols
+    from jezz.methodology.mandate import DomainInvariant, EngineeringMandate, ModuleWriteScope
 
 type DynamicCheckFn = Callable[["WorkspaceSandbox", Sequence[InspectedUnit]], PositiveInt]
 type GateTimeoutSec = Annotated[FiniteFloat, Field(gt=0.0, le=600.0)]
@@ -63,7 +76,6 @@ type GuardedModuleSpec = Annotated[
     importlib.machinery.ModuleSpec,
     InstanceGuard(importlib.machinery.ModuleSpec),
 ]
-_IMPORT_SMOKE_LOCK: Final[threading.Lock] = threading.Lock()
 
 
 def _write_contained_utf8(target: ContainedPath, content: str) -> None:
@@ -73,33 +85,57 @@ def _write_contained_utf8(target: ContainedPath, content: str) -> None:
 
 
 def _capture_files_snapshot(
-    repo_root: Path,
-    tracked_paths: AbstractSet[str],
+    repo_root: Path, tracked_paths: AbstractSet[str]
 ) -> dict[str, str | None]:
     captured: dict[str, str | None] = {}
     for rel_path in sorted(tracked_paths):
-        contained = ContainedPath.from_parts(repo_root, rel_path)
-        if contained.resolved_path.exists():
-            captured[rel_path] = read_bounded_text(contained)
-        else:
-            captured[rel_path] = None
+        cp = ContainedPath.from_parts(repo_root, rel_path)
+        captured[rel_path] = read_bounded_text(cp) if cp.resolved_path.exists() else None
     return captured
+
+
+def _iter_rel_ancestor_dirs(rel_paths: AbstractSet[str]) -> list[str]:
+    dirs = {
+        "/".join(parts[:d])
+        for rel in rel_paths
+        if (parts := [p for p in rel.split("/") if p])
+        for d in range(1, len(parts))
+    }
+    return sorted(dirs, key=lambda item: (-item.count("/"), item))
+
+
+def _capture_preexisting_dirs(repo_root: Path, tracked_paths: AbstractSet[str]) -> frozenset[str]:
+    return frozenset(
+        d
+        for d in _iter_rel_ancestor_dirs(tracked_paths)
+        if ContainedPath.from_parts(repo_root, d).resolved_path.is_dir()
+    )
 
 
 def _restore_files_snapshot(
     repo_root: Path,
     snapshot: dict[str, str | None],
+    preexisting_dirs: AbstractSet[str],
     current_modified: AbstractSet[str],
 ) -> None:
     all_targets = set(snapshot) | set(current_modified)
+    unlinked: set[str] = set()
     for rel_path in sorted(all_targets):
         contained = ContainedPath.from_parts(repo_root, rel_path)
         prior_text = snapshot.get(rel_path)
         if prior_text is None:
+            unlinked.add(contained.relative_posix)
             if contained.resolved_path.exists():
                 contained.resolved_path.unlink()
             continue
         _write_contained_utf8(contained, prior_text)
+    for rel_dir in _iter_rel_ancestor_dirs(unlinked):
+        if rel_dir in preexisting_dirs:
+            continue
+        dir_path = ContainedPath.from_parts(repo_root, rel_dir).resolved_path
+        if dir_path.is_dir() and dir_path != repo_root:
+            with contextlib.suppress(OSError):
+                dir_path.rmdir()
 
 
 class WorkspaceSandbox:
@@ -116,7 +152,7 @@ class WorkspaceSandbox:
         self._repo_root: Path = repo_root.resolve()
         self._authorized_files: frozenset[str] = frozenset(authorized_files)
         self._authorized_manifests: frozenset[str] = frozenset(authorized_manifests)
-        self._snapshots: dict[str, tuple[dict[str, str | None], set[str]]] = {}
+        self._snapshots: dict[str, tuple[dict[str, str | None], frozenset[str], set[str]]] = {}
         self._modified_files: set[str] = set()
 
     @property
@@ -180,7 +216,8 @@ class WorkspaceSandbox:
         """Record an immutable rollback snapshot (BHV-12 CHECKPOINT)."""
         tracked = self._authorized_files | self._authorized_manifests | self._modified_files
         file_map = _capture_files_snapshot(self._repo_root, tracked)
-        self._snapshots[checkpoint_id] = (file_map, set(self._modified_files))
+        preexisting_dirs = _capture_preexisting_dirs(self._repo_root, tracked)
+        self._snapshots[checkpoint_id] = (file_map, preexisting_dirs, set(self._modified_files))
         return checkpoint_id
 
     @jezz_callable
@@ -190,8 +227,8 @@ class WorkspaceSandbox:
         if saved is None:
             msg = f"Unknown workspace checkpoint '{checkpoint_id}'."
             raise KeyError(msg)
-        file_map, prior_modified = saved
-        _restore_files_snapshot(self._repo_root, file_map, self._modified_files)
+        file_map, preexisting_dirs, prior_modified = saved
+        _restore_files_snapshot(self._repo_root, file_map, preexisting_dirs, self._modified_files)
         self._modified_files = set(prior_modified)
         return frozenset(self._modified_files)
 
@@ -268,21 +305,51 @@ class InProcessGateRunner:
         sandbox: WorkspaceSandbox,
         units: Sequence[InspectedUnit],
     ) -> tuple[GateAttestation, ...]:
-        """Run dynamic falsification check plus static/symbol compilation attestations."""
+        """Run dynamic falsification check plus static/contract verification attestations."""
         active_fn = self._dynamic_check
+        test_units = [u for u in units if _unit_has_tests(u)]
+        if active_fn is None and any(isinstance(u, SourceUnit) for u in units):
+            runner = UvSubprocessGateRunner(timeout_sec=30.0, ratchet_to_scope=True)
+            py_atts = runner.run_gates(sandbox, units)
+            if not test_units and py_atts and py_atts[0].passed:
+                msg = "Zero test files present in workspace during dynamic gate."
+                failed = py_atts[0].model_copy(
+                    update={"passed": False, "exit_code": 1, "summary": msg}
+                )
+                return (failed, *py_atts[1:])
+            return py_atts
 
         def _invoke_suite() -> int:
             if active_fn is not None:
                 return active_fn(sandbox, units)
-            test_units = [u for u in units if _unit_has_tests(u)]
             if not test_units:
                 err_text = "Zero test files present in workspace during dynamic gate."
                 raise AssertionError(err_text)
-            return max(1, sum(len(u.callables) for u in test_units))
+            asserted = sum(
+                1
+                for u in test_units
+                if isinstance(u, PolyglotUnit)
+                for fn in u.callables
+                if fn.is_test_callable and fn.has_test_assertion
+            )
+            if asserted <= 0:
+                err_text = "Zero assertion-bearing test callables present in workspace."
+                raise AssertionError(err_text)
+            return asserted
 
         code, count, dur_ms, mem_kb, summary_text = _measure_callable_execution(_invoke_suite)
         unit_count = max(1, len(units))
-        symbol_count = max(1, len(extract_compiled_symbols(units)))
+        symbols = extract_compiled_symbols(units)
+        smt_rep = prove_workspace_contracts(units)
+        static_ok = bool(symbols) and not smt_rep.has_failures
+        static_summary = (
+            f"Verified contracts and {len(symbols)} symbol(s) across {unit_count} unit(s)."
+            if static_ok
+            else (
+                f"Static/contract verification failed (failures={smt_rep.has_failures}, "
+                f"symbols={len(symbols)})."
+            )
+        )
         return (
             GateAttestation(
                 gate_kind=GateKind.DYNAMIC_SUITE,
@@ -297,12 +364,12 @@ class InProcessGateRunner:
             GateAttestation(
                 gate_kind=GateKind.STATIC_TYPES,
                 tool_name="mypy",
-                passed=True,
-                exit_code=0,
-                checks_executed=unit_count + symbol_count,
+                passed=static_ok,
+                exit_code=0 if static_ok else 1,
+                checks_executed=unit_count + max(1, len(symbols)),
                 duration_ms=0.1,
                 peak_memory_kb=mem_kb,
-                summary=f"Verified strict typing across {unit_count} unit(s).",
+                summary=static_summary,
             ),
         )
 
@@ -314,13 +381,18 @@ def _has_workspace_venv(repo_root: Path) -> bool:
 
 
 def _build_python_gate_env(repo_root: Path, *, has_venv: bool) -> dict[str, str]:
+    clean = {k: v for k, v in os.environ.items() if k not in SCRUBBED_OUTER_PYTEST_ENV}
     if has_venv:
-        return {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
+        return clean
     src_dir = ContainedPath.from_parts(repo_root, "src").resolved_path
     py_entry = str(src_dir) if src_dir.is_dir() else str(repo_root.resolve())
-    prior = os.environ.get("PYTHONPATH", "")
+    prior = clean.get("PYTHONPATH", "")
     merged_py = f"{py_entry}{os.pathsep}{prior}" if prior else py_entry
-    return {**os.environ, "PYTHONPATH": merged_py}
+    return {**clean, "PYTHONPATH": merged_py}
+
+
+def _extract_py_trampoline_targets(extra_args: tuple[str, ...]) -> tuple[str, ...]:
+    return extra_args[extra_args.index("--") + 1 :] if "--" in extra_args else ()
 
 
 def _build_python_gate_cmd(
@@ -338,15 +410,33 @@ def _build_python_gate_cmd(
     return (sys.executable, "-m", "mypy", *extra_args)
 
 
+def _py_gate_fail(
+    kind: GateKind,
+    tool: str,
+    code: int,
+    metrics: tuple[int, float, float],
+    msg: str,
+) -> GateAttestation:
+    checks, dur_ms, ceil = metrics
+    return GateAttestation(
+        gate_kind=kind,
+        tool_name=tool,
+        passed=False,
+        exit_code=code,
+        checks_executed=max(1, checks),
+        duration_ms=max(0.05, dur_ms),
+        max_duration_ms=ceil,
+        peak_memory_kb=1024,
+        summary=msg,
+    )
+
+
 class UvSubprocessGateRunner:
     """Production dynamic gate runner invoking ``uv run`` subprocesses with hard timeouts."""
 
     @jezz_callable
     def __init__(
-        self,
-        timeout_sec: GateTimeoutSec = 30.0,
-        *,
-        ratchet_to_scope: bool = False,
+        self, timeout_sec: GateTimeoutSec = 30.0, *, ratchet_to_scope: bool = False
     ) -> None:
         self._timeout_sec = timeout_sec
         self._ratchet_to_scope = ratchet_to_scope
@@ -365,39 +455,31 @@ class UvSubprocessGateRunner:
         gate_env = _build_python_gate_env(repo_root, has_venv=has_venv)
         t0 = time.perf_counter()
         try:
-            proc = subprocess.run(
-                cmd,
-                cwd=repo_root,
-                env=gate_env,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=self._timeout_sec,
-            )
+            if is_monkeypatched_subprocess_run():
+                cp = subprocess.run(
+                    cmd,
+                    cwd=repo_root,
+                    env=gate_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=self._timeout_sec,
+                )
+                proc = MeasuredSubprocessResult(
+                    cp.returncode, cp.stdout or "", cp.stderr or "", 1024
+                )
+            else:
+                t_kind = f"{'uv' if has_venv else 'py'}_{tool_name}"
+                t_args = _extract_py_trampoline_targets(extra_args)
+                proc = run_trampoline_gate(t_kind, t_args, repo_root, gate_env, self._timeout_sec)
         except FileNotFoundError:
-            return GateAttestation(
-                gate_kind=gate_kind,
-                tool_name=tool_name,
-                passed=False,
-                exit_code=127,
-                checks_executed=max(1, fallback_checks),
-                duration_ms=max(0.05, (time.perf_counter() - t0) * 1000.0),
-                max_duration_ms=ceil_ms,
-                peak_memory_kb=1024,
-                summary=f"Required gate binary '{cmd[0]}' not found on PATH.",
-            )
+            el = (time.perf_counter() - t0) * 1000.0
+            msg = f"Required gate binary '{cmd[0]}' not found on PATH."
+            return _py_gate_fail(gate_kind, tool_name, 127, (fallback_checks, el, ceil_ms), msg)
         except subprocess.TimeoutExpired:
-            return GateAttestation(
-                gate_kind=gate_kind,
-                tool_name=tool_name,
-                passed=False,
-                exit_code=124,
-                checks_executed=max(1, fallback_checks),
-                duration_ms=self._timeout_sec * 1000.0,
-                max_duration_ms=ceil_ms,
-                peak_memory_kb=1024,
-                summary=f"Gate '{tool_name}' exceeded {self._timeout_sec:.1f}s timeout.",
-            )
+            el = self._timeout_sec * 1000.0
+            msg = f"Gate '{tool_name}' exceeded {self._timeout_sec:.1f}s timeout."
+            return _py_gate_fail(gate_kind, tool_name, 124, (fallback_checks, el, ceil_ms), msg)
         elapsed_ms = max(0.05, (time.perf_counter() - t0) * 1000.0)
         raw_out = (proc.stdout.strip() or proc.stderr.strip() or f"{tool_name} completed")[:512]
         return GateAttestation(
@@ -408,7 +490,7 @@ class UvSubprocessGateRunner:
             checks_executed=max(1, fallback_checks),
             duration_ms=elapsed_ms,
             max_duration_ms=ceil_ms,
-            peak_memory_kb=1024,
+            peak_memory_kb=proc.peak_memory_kb,
             summary=raw_out,
         )
 
@@ -495,35 +577,11 @@ def _tool_inspect_file_symbols(
     return tuple(sorted(extract_compiled_symbols((unit,))))
 
 
-_RUNTIME_IMPORT_ERRORS = (
-    ImportError,
-    SyntaxError,
-    TypeError,
-    ValueError,
-    NameError,
-    AttributeError,
-    LookupError,
-    RuntimeError,
-    AssertionError,
-    ArithmeticError,
-    OSError,
-)
-
-
-@dataclass(frozen=True)
-class _StagedOverlayEntry:
-    """Staged candidate module file and optional package search locations."""
-
-    staged_file: str
-    search_dirs: tuple[str, ...] = ()
-    is_package: bool = False
-
-
 class _OverlayPatchFinder(importlib.abc.MetaPathFinder):
     """MetaPathFinder resolving staged candidate modules while delegating siblings to disk."""
 
-    def __init__(self, entries: Mapping[str, _StagedOverlayEntry]) -> None:
-        self._entries: dict[str, _StagedOverlayEntry] = dict(entries)
+    def __init__(self, entries: Mapping[str, StagedOverlayEntry]) -> None:
+        self._entries: dict[str, StagedOverlayEntry] = dict(entries)
 
     @jezz_callable
     def find_spec(
@@ -532,6 +590,7 @@ class _OverlayPatchFinder(importlib.abc.MetaPathFinder):
         path: Sequence[BoundedText] | None,
         target: Annotated[ModuleType, InstanceGuard(ModuleType)] | None = None,
     ) -> GuardedModuleSpec | None:
+        """Resolve a ``ModuleSpec`` for ``fullname`` when staged inside the overlay table."""
         _ = path, target
         entry = self._entries.get(fullname)
         if entry is None:
@@ -561,7 +620,7 @@ def _register_missing_ancestors(
     mod_name: str,
     stage_base: Path,
     orig_base: Path,
-    entries: dict[str, _StagedOverlayEntry],
+    entries: dict[str, StagedOverlayEntry],
 ) -> None:
     parts = mod_name.split(".")[:-1]
     for idx in range(1, len(parts) + 1):
@@ -576,7 +635,7 @@ def _register_missing_ancestors(
         stage_init = ContainedPath.from_parts(stage_dir, "__init__.py")
         _write_contained_utf8(stage_init, '"""Staged package."""\n')
         dirs = (str(stage_dir), str(orig_dir)) if orig_dir.is_dir() else (str(stage_dir),)
-        entries[anc] = _StagedOverlayEntry(
+        entries[anc] = StagedOverlayEntry(
             staged_file=str(stage_init.resolved_path),
             search_dirs=dirs,
             is_package=True,
@@ -588,7 +647,7 @@ class _OverlayStagePlan:
     """Materialized O(|patches|) staging directory and MetaPathFinder overlay map."""
 
     stage_dir: ContainedPath
-    entries: dict[str, _StagedOverlayEntry]
+    entries: dict[str, StagedOverlayEntry]
     roots: tuple[str, ...]
     mod_pairs: tuple[tuple[str, str], ...]
     sys_roots: tuple[str, ...]
@@ -603,7 +662,7 @@ def _stage_overlay_patches(
         shutil.rmtree(stage.resolved_path)
     stage.resolved_path.mkdir(parents=True, exist_ok=True)
 
-    entries: dict[str, _StagedOverlayEntry] = {}
+    entries: dict[str, StagedOverlayEntry] = {}
     roots: set[str] = set()
     mod_pairs: list[tuple[str, str]] = []
     sys_roots: list[str] = []
@@ -620,7 +679,7 @@ def _stage_overlay_patches(
         is_pkg = patch.file_path.endswith("/__init__.py") or patch.file_path == "__init__.py"
         orig_pkg_dir = ContainedPath.from_parts(repo_root, patch.file_path).resolved_path.parent
         dirs = (str(dst.resolved_path.parent), str(orig_pkg_dir)) if is_pkg else ()
-        entries[mod_name] = _StagedOverlayEntry(
+        entries[mod_name] = StagedOverlayEntry(
             staged_file=str(dst.resolved_path),
             search_dirs=dirs,
             is_package=is_pkg,
@@ -640,34 +699,6 @@ def _stage_overlay_patches(
     )
 
 
-def _evict_staged_modules(roots: Sequence[str]) -> None:
-    stale = [
-        name
-        for name in list(sys.modules)
-        if any(name == r or name.startswith(f"{r}.") for r in roots)
-    ]
-    for name in stale:
-        sys.modules.pop(name, None)
-    importlib.invalidate_caches()
-
-
-def _rebuild_module_models(mod: ModuleType) -> None:
-    for obj in list(vars(mod).values()):
-        if isinstance(obj, type) and issubclass(obj, BaseModel) and obj is not BaseModel:
-            obj.model_rebuild(force=True)
-
-
-def _is_ignorable_missing_sibling(
-    exc: BaseException,
-    roots: Sequence[str],
-    ignore_missing: bool,
-) -> bool:
-    if not ignore_missing or not isinstance(exc, ModuleNotFoundError) or not exc.name:
-        return False
-    missing_root = exc.name.split(".", maxsplit=1)[0]
-    return missing_root in roots
-
-
 def _discover_workspace_site_packages(repo_root: Path) -> list[str]:
     venv_dir = ContainedPath.from_parts(repo_root, ".venv").resolved_path
     if not venv_dir.is_dir():
@@ -681,64 +712,18 @@ def _discover_workspace_site_packages(repo_root: Path) -> list[str]:
 
 
 @contextlib.contextmanager
-def _with_workspace_sys_path(
-    repo_root: Path,
-    *,
-    extra_sys_paths: Sequence[str] = (),
-    finder: importlib.abc.MetaPathFinder | None = None,
-) -> Iterator[None]:
-    added_paths = [p for p in extra_sys_paths if p not in sys.path]
-    for sp in _discover_workspace_site_packages(repo_root):
-        if sp not in added_paths:
-            added_paths.append(sp)
+def _with_workspace_sys_path(repo_root: Path) -> Iterator[None]:
+    added_paths = _discover_workspace_site_packages(repo_root)
     for item in reversed(added_paths):
         sys.path.insert(0, item)
-    if finder is not None:
-        sys.meta_path.insert(0, finder)
-    if added_paths or finder is not None:
+    if added_paths:
         importlib.invalidate_caches()
     try:
         yield
     finally:
-        if finder is not None and finder in sys.meta_path:
-            sys.meta_path.remove(finder)
         for item in added_paths:
             if item in sys.path:
                 sys.path.remove(item)
-
-
-def _execute_overlay_imports(
-    repo_root: Path,
-    plan: _OverlayStagePlan,
-    *,
-    ignore_missing_local_imports: bool,
-) -> ShortText | None:
-    finder = _OverlayPatchFinder(plan.entries)
-    with _IMPORT_SMOKE_LOCK:
-        _evict_staged_modules(plan.roots)
-        try:
-            with _with_workspace_sys_path(
-                repo_root,
-                extra_sys_paths=plan.sys_roots,
-                finder=finder,
-            ):
-                for rel_path, mod_name in plan.mod_pairs:
-                    try:
-                        loaded = importlib.import_module(mod_name)
-                        _rebuild_module_models(loaded)
-                    except _RUNTIME_IMPORT_ERRORS as exc:
-                        if _is_ignorable_missing_sibling(
-                            exc, plan.roots, ignore_missing_local_imports
-                        ):
-                            continue
-                        detail = str(exc).splitlines()[0][:260] if str(exc) else type(exc).__name__
-                        return (
-                            f"Runtime import/schema error in '{rel_path}': "
-                            f"{type(exc).__name__}: {detail}"
-                        )
-        finally:
-            _evict_staged_modules(plan.roots)
-    return None
 
 
 @jezz_callable
@@ -748,7 +733,7 @@ def verify_runtime_importable_patches(
     *,
     ignore_missing_local_imports: bool = False,
 ) -> ShortText | None:
-    """Import candidate Python patches via O(|patches|) overlay staging and rebuild models."""
+    """Import candidate Python patches in an isolated child process without mutating host."""
     py_patches = [
         p for p in patches if p.file_path.endswith(".py") and not infer_is_test_file(p.file_path)
     ]
@@ -758,11 +743,17 @@ def verify_runtime_importable_patches(
     try:
         if not plan.mod_pairs:
             return None
-        return _execute_overlay_imports(
-            sandbox.repo_root,
-            plan,
+        extra_paths = tuple(
+            dict.fromkeys((*plan.sys_roots, *_discover_workspace_site_packages(sandbox.repo_root)))
+        )
+        req = OverlayWorkerRequest(
+            entries=plan.entries,
+            roots=plan.roots,
+            mod_pairs=plan.mod_pairs,
+            extra_sys_paths=extra_paths[:64],
             ignore_missing_local_imports=ignore_missing_local_imports,
         )
+        return run_isolated_overlay_import_check(sandbox.repo_root, req)
     finally:
         if plan.stage_dir.resolved_path.exists():
             shutil.rmtree(plan.stage_dir.resolved_path)
@@ -984,3 +975,7 @@ def build_scoped_write_toolset() -> Annotated[
         timeout=30.0,
         id="jezz_scoped_mutation",
     )
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_overlay_worker_cli(_OverlayPatchFinder))

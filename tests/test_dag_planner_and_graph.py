@@ -611,7 +611,7 @@ def _parallel_inst_response(messages: list[ModelMessage], info: AgentInfo) -> Mo
         t_src = (
             "from layered_pkg.domain import InvoiceSpec, compute_gross_cents\n\n"
             "def test_domain_gross() -> None:\n"
-            "    assert compute_gross_cents(InvoiceSpec(subtotal_cents=100)) == 100\n"
+            "    assert compute_gross_cents(InvoiceSpec(subtotal_cents=100)) == 150\n"
             if is_dom
             else _LAYERED_TEST_SRC
         )
@@ -646,7 +646,7 @@ async def test_parallel_instrument_fan_out_across_multiple_test_scopes(tmp_path:
         invariants=(
             DomainInvariant(
                 invariant_id="INV-001",
-                statement="compute_gross_cents(InvoiceSpec(subtotal_cents=100)) == 100",
+                statement="compute_gross_cents(InvoiceSpec(subtotal_cents=100)) == 150",
                 verification_symbol="test_domain_gross",
             ),
             DomainInvariant(
