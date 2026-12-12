@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you reference jezz, the Jezz Software Building Code (JBC), or Permit-and-Contract Engineering (PCE) in research or engineering documentation, please cite it using this metadata."
 type: software
 title: "jezz: Licensure-Grade Software Building Codes, Symbolic Contract Proofs, and Coding-Agent Runtime"
-version: "0.9.1"
+version: "0.9.2"
 date-released: "2026-12-12"
 license: "Apache-2.0"
 repository-code: "https://github.com/futileandstupid/jezz"
