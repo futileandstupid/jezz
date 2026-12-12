@@ -116,8 +116,9 @@ jobs:
       - name: Build Python sdist/wheel and @jezz/blueprint tarball
         run: |
           uv build
-          mkdir -p dist-npm
-          npm --prefix packages/jezz-blueprint pack --pack-destination "$PWD/dist-npm"
+          DEST_NPM="$PWD/dist-npm"
+          mkdir -p "$DEST_NPM"
+          (cd packages/jezz-blueprint && npm pack --pack-destination "$DEST_NPM")
           ls -lh dist/*.whl dist/*.tar.gz dist-npm/*.tgz
 
       - name: Verify hermetic wheel uvx execution & @jezz/blueprint tarball layout
@@ -130,12 +131,14 @@ jobs:
           TGZ_PATH="$PWD/dist-npm/jezz-blueprint-${EXPECTED_VER}.tgz"
           test -f "$WHEEL_PATH"
           test -f "$TGZ_PATH"
-          if unzip -Z1 "$WHEEL_PATH" | grep -Eq '(node_modules/|__pycache__/|\.pytest_cache/)'; then
+          WHEEL_ENTRIES="$(unzip -Z1 "$WHEEL_PATH")"
+          if grep -Eq '(node_modules/|__pycache__/|\.pytest_cache/)' <<<"$WHEEL_ENTRIES"; then
             echo "Transient artifacts leaked into wheel '$WHEEL_PATH'." >&2
             exit 1
           fi
-          tar -tzf "$TGZ_PATH" | grep -qx "package/dist/index.js"
-          tar -tzf "$TGZ_PATH" | grep -qx "package/dist/index.d.ts"
+          TGZ_ENTRIES="$(tar -tzf "$TGZ_PATH")"
+          grep -qx "package/dist/index.js" <<<"$TGZ_ENTRIES"
+          grep -qx "package/dist/index.d.ts" <<<"$TGZ_ENTRIES"
           SMOKE_DIR="$(mktemp -d)"
           trap 'rm -rf "$SMOKE_DIR"' EXIT
           (

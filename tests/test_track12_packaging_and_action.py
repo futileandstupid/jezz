@@ -324,8 +324,11 @@ def test_release_workflow_oidc_slsa_and_34_symbol_parity() -> None:
         "attach-release-assets:",
         "gh release upload",
         "SHA256SUMS.txt",
+        '(cd packages/jezz-blueprint && npm pack --pack-destination "$DEST_NPM")',
+        'TGZ_ENTRIES="$(tar -tzf "$TGZ_PATH")"',
     ):
         assert required_token in rel_txt, required_token
+    assert "npm --prefix packages/jezz-blueprint pack" not in rel_txt
     assert "PYPI_API_TOKEN" not in rel_txt and "TWINE_PASSWORD" not in rel_txt
 
     getting_started = read_bounded_text(ContainedPath.from_parts(root, "docs/getting-started.md"))
