@@ -809,6 +809,20 @@
         "jezz.__version__",
         "test_release_workflow_oidc_slsa_and_34_symbol_parity"
       ]
+    },
+    {
+      "mandate_id": "MND-RELEASE-V092-01",
+      "title": "Bump package, blueprint, starter templates, and documentation metadata to v0.9.2",
+      "artifact_digest": "7e75ee906953f8ce8d029e5ec12a93c0f7daa1c47c9ad4f6c54270ce84690905",
+      "invariants": [
+        "INV-0920 (test_release_version_and_pyproject_metadata_parity): Package version 0.9.2 matches across pyproject.toml, jezz.__version__, SERVER_VERSION, CITATION.cff, @jezz/blueprint package manifests, uv.lock, starter template @v0.9.2 pins, and user documentation.",
+        "INV-0921 (test_starter_template_workflow_action_pins_v090): Bundled Python, TypeScript, Rust, and Go starter templates pin futileandstupid/jezz@v0.9.2 across workflows, README.md, and AGENTS.md without residual v0.9.1 pins."
+      ],
+      "contract_symbols": [
+        "jezz.__version__",
+        "test_release_version_and_pyproject_metadata_parity",
+        "test_starter_template_workflow_action_pins_v090"
+      ]
     }
   ],
   "architectural_notes": [],
