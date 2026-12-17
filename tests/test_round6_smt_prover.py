@@ -279,3 +279,32 @@ def test_z3_550_bounded_regex_and_negated_suffix_proves_deductively_and_catches_
     buggy_rep = prove_workspace_contracts((buggy_u,))
     assert buggy_rep.counterexample_count == 1
     assert buggy_rep.results[0].status == ContractProofStatus.COUNTEREXAMPLE_FOUND
+
+
+def test_z3_550_maxsplit1_dollar_regex_falsifies_unguarded_scheme_extract() -> None:
+    """INV-002: maxsplit=1 Skolem split + $-anchored regex finds witness under z3-solver 5.5.0.0."""
+    split_u = parse_source_unit(
+        "src/pkg/buggy_uri.py",
+        textwrap.dedent(
+            """\
+            import re
+            from typing import Annotated
+            import icontract
+            from pydantic import Field
+
+            type ShortStr = Annotated[str, Field(min_length=1, max_length=1024)]
+            type IdentStr = Annotated[str, Field(min_length=1, max_length=256)]
+            _SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]{0,31}$")
+
+            @icontract.require(lambda raw_uri: "://" in raw_uri)
+            @icontract.ensure(lambda result: bool(_SCHEME_RE.match(result)))
+            def buggy_extract_scheme(raw_uri: ShortStr) -> IdentStr:
+                scheme_part, _rest = raw_uri.split("://", maxsplit=1)
+                return scheme_part
+            """
+        ),
+    )
+    rep = prove_workspace_contracts((split_u,))
+    assert rep.counterexample_count == 1
+    assert rep.results[0].status == ContractProofStatus.COUNTEREXAMPLE_FOUND
+    assert "raw_uri" in rep.results[0].counterexample

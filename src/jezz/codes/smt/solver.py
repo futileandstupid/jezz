@@ -741,9 +741,9 @@ def _raw_z3_check(ctx: z3.Context, ms: int, clauses: Sequence[z3.BoolRef]) -> _C
 
 
 def _try_seq_witness(env: _Z3LowerEnv, w_sol: z3.Solver, grp: Sequence[z3.SeqRef]) -> bool:
-    short = [s for s in env.lits if 0 < len(s) <= 32][:8]
-    raw = ("a", "0", "", *(f"a{s}" for s in short), *short, *(f"{s}a" for s in short))
-    for c in tuple(dict.fromkeys(raw))[:16]:
+    s_l = [s for s in env.lits if 0 < len(s) <= 32][:6]
+    ext = (*(f"a{s}" for s in s_l), *s_l, *(f"{s}a" for s in s_l), *(f"0{s}a" for s in s_l))
+    for c in tuple(dict.fromkeys(("a", "0", "", *ext)))[:20]:
         c_z3 = z3.StringVal(_pir.encode_unicode_for_z3(c, env.ucar), env.ctx)
         if w_sol.check(*(z3.Not(z3.Distinct(v, c_z3), env.ctx) for v in grp)) == z3.sat:
             return True
@@ -752,15 +752,15 @@ def _try_seq_witness(env: _Z3LowerEnv, w_sol: z3.Solver, grp: Sequence[z3.SeqRef
 
 def _check_z3_env(env: _Z3LowerEnv, ms: int, *clauses: z3.BoolRef) -> _CheckPair:
     res, sol = _raw_z3_check(env.ctx, ms, clauses)
-    if res != z3.unknown or sol.reason_unknown() == "timeout":
+    if res != z3.unknown:
         return res, sol
-    zv = env.z3_vars
-    all_s = [v for v in zv.values() if isinstance(v, z3.SeqRef)]
-    in_s = [v for k, v in zv.items() if isinstance(v, z3.SeqRef) and k.split("__")[0] != "result"]
+    seqs = [(k, v) for k, v in env.z3_vars.items() if isinstance(v, z3.SeqRef)]
+    non_sk = [v for k, v in seqs if not k.startswith("__")]
+    in_s = [v for k, v in seqs if not k.startswith("__") and k.split("__")[0] != "result"]
     w_sol = z3.Solver(ctx=env.ctx)
-    w_sol.set("timeout", ms)
+    w_sol.set("timeout", min(ms, 25))
     w_sol.add(*clauses)
-    grps = (in_s, all_s) if (in_s and len(in_s) != len(all_s)) else (all_s,)
+    grps = (in_s, non_sk) if (in_s and len(in_s) != len(non_sk)) else (non_sk,)
     if any(g and _try_seq_witness(env, w_sol, g) for g in grps):
         return z3.sat, w_sol
     return res, sol
