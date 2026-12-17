@@ -863,6 +863,20 @@
         "jezz.__version__",
         "test_all_four_starter_templates_pass_jbc_smt_and_blueprint_lvs"
       ]
+    },
+    {
+      "mandate_id": "MND-JEZZ-SMT-Z3-550",
+      "title": "Preserve deductive Z3 discharge on bounded regex and suffix obligations under z3-solver 5.5.0.0",
+      "artifact_digest": "d99316f4dbf2f868fa22f08385a54f06b3fb39acf0450a5f903a4cb38a8558ed",
+      "invariants": [
+        "INV-001 (jezz.codes.smt.solver.discharge_obligation): Bounded-length QF_SLIA obligations combining anchored regex membership with negated suffix, prefix, and substring exclusions discharge without early unknown bailout under z3-solver 5.5.0.0.",
+        "INV-002 (test_z3_550_bounded_regex_and_negated_suffix_proves_deductively_and_catches_cex): validate_git_ref discharges with ContractProofStatus.PROVED_DEDUCTIVE and zero vacuous or counterexample verdicts under z3-solver 5.5.0.0 while defective regex-suffix variants produce COUNTEREXAMPLE_FOUND."
+      ],
+      "contract_symbols": [
+        "jezz.codes.smt.solver.discharge_obligation",
+        "jezz.codes.smt.solver.prove_entailment_z3",
+        "test_z3_550_bounded_regex_and_negated_suffix_proves_deductively_and_catches_cex"
+      ]
     }
   ],
   "architectural_notes": [],
