@@ -85,10 +85,9 @@ class SmtProofReport(BaseModel):
     @_g.jezz_callable
     def to_markdown(self) -> _g.SourceCodeText:
         """Render a structured Markdown summary of polyglot SMT contract obligations."""
-        ok_v = (
-            "VERIFIED_DEDUCTIVE" if self.all_callables_proved_deductively else "NON_VACUOUS_PARTIAL"
-        )
-        verdict = "FAILED" if self.has_failures else ok_v
+        ok = self.all_callables_proved_deductively
+        ok_lbl = "VERIFIED_DEDUCTIVE" if ok else "NON_VACUOUS_PARTIAL"
+        verdict = "FAILED" if self.has_failures else ok_lbl
         lines = [
             f"# Polyglot SMT Contract Proof Report (`{verdict}`)",
             f"- **Total Obligations:** `{self.total_obligations}`",
@@ -107,11 +106,8 @@ class SmtProofReport(BaseModel):
             for it in self.results[:300]:
                 w = f" Counterexample: `{it.counterexample}`" if it.counterexample else ""
                 counts = f"{it.precondition_count}/{it.postcondition_count}"
-                row = (
-                    f"| `{it.symbol}` (`{it.file_path}:{it.line}`) | `{it.language}` "
-                    f"| **`{it.status.upper()}`** | {counts} | {it.detail}{w} |"
-                )
-                lines.append(row)
+                head = f"| `{it.symbol}` (`{it.file_path}:{it.line}`) | `{it.language}` "
+                lines.append(f"{head}| **`{it.status.upper()}`** | {counts} | {it.detail}{w} |")
         return "\n".join(lines)
 
 
@@ -136,24 +132,30 @@ def seal_proof_report(
     )
 
 
+type _Rec = _g.RecursionBudget
+type _Ucar = _pir.UnicodeAlphabetMap
+type _ExprMap = Mapping[str, _ir.SmtExpr]
+type _BOp = _ir.SmtBinaryOp
+type _CheckPair = tuple[z3.CheckSatResult, z3.Solver]
+
+
 @dataclass
 class _Z3LowerEnv:
     z3_vars: dict[str, z3.ExprRef]
     ctx: z3.Context
-    ucar: _pir.UnicodeAlphabetMap
+    ucar: _Ucar
     language: _pir.SupportedLanguage = _pir.SupportedLanguage.PYTHON
     is_schema_check: bool = False
+    lits: tuple[str, ...] = ()
     side_constraints: list[z3.BoolRef] = field(default_factory=list)
     round_cache: dict[tuple[str, int], z3.ExprRef] = field(default_factory=dict)
     strip_cache: dict[str, z3.SeqRef] = field(default_factory=dict)
     len_cache: dict[str, tuple[z3.SeqRef, z3.ArithRef]] = field(default_factory=dict)
 
 
-def _subst_expr(
-    expr: _ir.SmtExpr, env: Mapping[str, _ir.SmtExpr], budget: _g.RecursionBudget
-) -> tuple[_ir.SmtExpr, _ir.SmtExpr]:
+def _subst_expr(e: _ir.SmtExpr, env: _ExprMap, budget: _Rec) -> tuple[_ir.SmtExpr, _ir.SmtExpr]:
     with budget:
-        return _ir.subst_smt_expr_with_safety(expr, env, remaining_depth=_MAX_SYMBOLIC_DEPTH)
+        return _ir.subst_smt_expr_with_safety(e, env, remaining_depth=_MAX_SYMBOLIC_DEPTH)
 
 
 def _register_z3_var(var: _ir.SymbolicVar, env: _Z3LowerEnv) -> z3.ExprRef:
@@ -166,15 +168,15 @@ def _register_z3_var(var: _ir.SymbolicVar, env: _Z3LowerEnv) -> z3.ExprRef:
 
 
 def _as_bool(term: z3.ExprRef) -> z3.BoolRef:
-    if isinstance(term, z3.BoolRef):
-        return term
-    raise ValueError(f"Expected boolean Z3 expression, got '{term}'.")
+    if not isinstance(term, z3.BoolRef):
+        raise ValueError(f"Expected boolean Z3 expression, got '{term}'.")
+    return term
 
 
 def _as_seq(term: z3.ExprRef) -> z3.SeqRef:
-    if isinstance(term, z3.SeqRef):
-        return term
-    raise ValueError(f"Expected string Z3 expression, got '{term}'.")
+    if not isinstance(term, z3.SeqRef):
+        raise ValueError(f"Expected string Z3 expression, got '{term}'.")
+    return term
 
 
 def _as_arith_pair(
@@ -208,9 +210,7 @@ _STR_BIN_OPS: Final[Mapping[_ir.SmtBinaryOp, _StrFn]] = MappingProxyType(
 )
 
 
-def _lower_py_int_divmod_z3(
-    op: _ir.SmtBinaryOp, lhs: z3.ExprRef, rhs: z3.ExprRef, ctx: z3.Context
-) -> z3.ExprRef:
+def _lower_divmod_z3(op: _BOp, lhs: z3.ExprRef, rhs: z3.ExprRef, ctx: z3.Context) -> z3.ExprRef:
     if not (isinstance(lhs, z3.ArithRef) and isinstance(rhs, z3.ArithRef)):
         raise ValueError("Expected numeric operands for '//' or '%'.")
     if lhs.is_real() or rhs.is_real():
@@ -221,11 +221,9 @@ def _lower_py_int_divmod_z3(
     return z3.If(rhs >= zero, lhs % rhs, -((-lhs) % (-rhs)), ctx)
 
 
-def _lower_binary_z3(
-    op: _ir.SmtBinaryOp, lhs: z3.ExprRef, rhs: z3.ExprRef, ctx: z3.Context
-) -> z3.ExprRef:
+def _lower_binary_z3(op: _BOp, lhs: z3.ExprRef, rhs: z3.ExprRef, ctx: z3.Context) -> z3.ExprRef:
     if op in {_B.FLOORDIV, _B.MOD}:
-        return _lower_py_int_divmod_z3(op, lhs, rhs, ctx)
+        return _lower_divmod_z3(op, lhs, rhs, ctx)
     if (arith_fn := _ARITH_BIN_OPS.get(op)) is not None:
         la, ra = _as_arith_pair(lhs, rhs, force_real=(op == _B.TRUEDIV))
         return arith_fn(la, ra)
@@ -253,10 +251,10 @@ def _lower_unary_z3(op: _ir.SmtUnaryOp, val: z3.ExprRef, ctx: z3.Context) -> z3.
     return -val if op == _ir.SmtUnaryOp.NEG else z3.Abs(val)
 
 
-def _lower_atom_z3(
-    expr: _ir.SmtConstInt | _ir.SmtConstReal | _ir.SmtConstBool | _ir.SmtConstStr | _ir.SmtVar,
-    env: _Z3LowerEnv,
-) -> z3.ExprRef:
+type _Atom = _ir.SmtConstInt | _ir.SmtConstReal | _ir.SmtConstBool | _ir.SmtConstStr | _ir.SmtVar
+
+
+def _lower_atom_z3(expr: _Atom, env: _Z3LowerEnv) -> z3.ExprRef:
     if isinstance(expr, _ir.SmtConstInt):
         return z3.IntVal(expr.value, env.ctx)
     if isinstance(expr, _ir.SmtConstReal):
@@ -277,34 +275,28 @@ class _QuantifiedAtom:
     next_pos: int
 
 
-def _step_re_char_range(
-    body: str, idx: int, ucar: _pir.UnicodeAlphabetMap, ctx: z3.Context
-) -> tuple[z3.ReRef, int]:
-    lo_ch, next_idx = _pir.read_regex_escaped_char(body, idx)
+def _step_re_char_range(b: str, idx: int, ucar: _Ucar, ctx: z3.Context) -> tuple[z3.ReRef, int]:
+    lo_ch, next_idx = _pir.read_regex_escaped_char(b, idx)
     lo_z3 = z3.StringVal(_pir.encode_unicode_for_z3(lo_ch, ucar), ctx)
-    if next_idx + 1 < len(body) and body[next_idx] == "-" and body[next_idx + 1] != "]":
-        hi_ch, after_hi = _pir.read_regex_escaped_char(body, next_idx + 1)
-        return z3.Range(
-            lo_z3, z3.StringVal(_pir.encode_unicode_for_z3(hi_ch, ucar), ctx), ctx
-        ), after_hi
+    if next_idx + 1 < len(b) and b[next_idx] == "-" and b[next_idx + 1] != "]":
+        hi_ch, after_hi = _pir.read_regex_escaped_char(b, next_idx + 1)
+        hi_z3 = z3.StringVal(_pir.encode_unicode_for_z3(hi_ch, ucar), ctx)
+        return z3.Range(lo_z3, hi_z3, ctx), after_hi
     return z3.Re(lo_z3, ctx), next_idx
 
 
-def _parse_re_char_class(
-    body: str, pos: int, ucar: _pir.UnicodeAlphabetMap, ctx: z3.Context
-) -> tuple[z3.ReRef, int]:
+def _parse_re_char_class(b: str, pos: int, ucar: _Ucar, ctx: z3.Context) -> tuple[z3.ReRef, int]:
     re_sort = z3.ReSort(z3.StringSort(ctx))
-    if body.startswith(r"[\s\S]", pos):
+    if b.startswith(r"[\s\S]", pos):
         return z3.AllChar(re_sort), pos + 6
-    negated = pos + 1 < len(body) and body[pos + 1] == "^"
+    negated = pos + 1 < len(b) and b[pos + 1] == "^"
     idx = pos + 2 if negated else pos + 1
-    parts: list[z3.ReRef] = []
-    loop = _g.LoopBudget(max_steps=_MAX_REGEX_LEN)
-    while idx < len(body) and body[idx] != "]":
+    parts, loop = list[z3.ReRef](), _g.LoopBudget(max_steps=_MAX_REGEX_LEN)
+    while idx < len(b) and b[idx] != "]":
         loop.tick()
-        part, idx = _step_re_char_range(body, idx, ucar, ctx)
+        part, idx = _step_re_char_range(b, idx, ucar, ctx)
         parts.append(part)
-    if idx >= len(body) or body[idx] != "]" or not parts:
+    if idx >= len(b) or b[idx] != "]" or not parts:
         raise ValueError("Empty or unterminated character class in regex.")
     atom = parts[0] if len(parts) == 1 else z3.Union(*parts)
     return (z3.Diff(z3.AllChar(re_sort), atom) if negated else atom), idx + 1
@@ -320,29 +312,23 @@ def _parse_re_brace_quant(atom: z3.ReRef, body: str, pos: int) -> _QuantifiedAto
     if lo_n < 0 or hi_n < lo_n or hi_n > _MAX_REGEX_LEN:
         raise ValueError("Out-of-range '{m,n}' quantifier in regex.")
     loop_re = z3.Loop(atom, lo_n, hi_n)
-    return _QuantifiedAtom(
-        loop_re, loop_re if lo_n == hi_n else z3.Star(atom), lo_n, hi_n, close + 1
-    )
+    star_re = loop_re if lo_n == hi_n else z3.Star(atom)
+    return _QuantifiedAtom(loop_re, star_re, lo_n, hi_n, close + 1)
 
 
 def _apply_re_quantifier(atom: z3.ReRef, body: str, pos: int) -> _QuantifiedAtom:
-    if pos >= len(body):
-        return _QuantifiedAtom(atom, atom, 1, 1, pos)
-    q = body[pos]
-    if q == "*":
-        return _QuantifiedAtom(z3.Star(atom), z3.Star(atom), 0, None, pos + 1)
-    if q == "+":
-        return _QuantifiedAtom(z3.Plus(atom), z3.Plus(atom), 1, None, pos + 1)
-    if q == "?":
-        return _QuantifiedAtom(z3.Option(atom), z3.Star(atom), 0, 1, pos + 1)
+    q = body[pos] if pos < len(body) else ""
     if q == "{":
         return _parse_re_brace_quant(atom, body, pos)
+    if q in {"*", "?"}:
+        re_s = z3.Star(atom) if q == "*" else z3.Option(atom)
+        return _QuantifiedAtom(re_s, z3.Star(atom), 0, (None if q == "*" else 1), pos + 1)
+    if q == "+":
+        return _QuantifiedAtom(z3.Plus(atom), z3.Plus(atom), 1, None, pos + 1)
     return _QuantifiedAtom(atom, atom, 1, 1, pos)
 
 
-def _parse_re_atom(
-    body: str, pos: int, ucar: _pir.UnicodeAlphabetMap, ctx: z3.Context
-) -> tuple[z3.ReRef, int]:
+def _parse_re_atom(body: str, pos: int, ucar: _Ucar, ctx: z3.Context) -> tuple[z3.ReRef, int]:
     ch = body[pos]
     if ch == "[":
         return _parse_re_char_class(body, pos, ucar, ctx)
@@ -369,25 +355,23 @@ def _join_z3_re_parts(parts: Sequence[z3.ReRef], ctx: z3.Context) -> z3.ReRef:
     return parts[0] if len(parts) == 1 else z3.Concat(*parts)
 
 
-def _strict_re_body_z3(
-    target: z3.SeqRef, items: Sequence[_QuantifiedAtom], ctx: z3.Context
-) -> z3.BoolRef:
+type _QAtoms = Sequence[_QuantifiedAtom]
+
+
+def _strict_re_body_z3(s: z3.SeqRef, items: _QAtoms, ctx: z3.Context) -> z3.BoolRef:
     if sum(1 for it in items if it.min_len != it.max_len) == 1 and all(
         it.max_len is not None for it in items
     ):
         lo_z = z3.IntVal(sum(it.min_len for it in items), ctx)
         hi_z = z3.IntVal(sum(it.max_len or 0 for it in items), ctx)
-        star_re, slen = _join_z3_re_parts([it.star_re for it in items], ctx), z3.Length(target)
-        return z3.And(z3.InRe(target, star_re), slen >= lo_z, slen <= hi_z, ctx)
-    return z3.InRe(target, _join_z3_re_parts([it.strict_re for it in items], ctx))
+        star_re, slen = _join_z3_re_parts([it.star_re for it in items], ctx), z3.Length(s)
+        return z3.And(z3.InRe(s, star_re), slen >= lo_z, slen <= hi_z, ctx)
+    return z3.InRe(s, _join_z3_re_parts([it.strict_re for it in items], ctx))
 
 
-def _lower_regex_match_z3(
-    seq: z3.SeqRef, pattern: str, env: _Z3LowerEnv, *, fullmatch: bool = False
-) -> z3.BoolRef:
-    ctx = env.ctx
-    body, end_mode = _strip_regex_anchors(pattern, fullmatch=fullmatch)
-    items: list[_QuantifiedAtom] = []
+def _lower_re_z3(seq: z3.SeqRef, pat: str, env: _Z3LowerEnv, *, full: bool = False) -> z3.BoolRef:
+    ctx, items = env.ctx, list[_QuantifiedAtom]()
+    body, end_mode = _strip_regex_anchors(pat, fullmatch=full)
     pos, loop = 0, _g.LoopBudget(max_steps=_MAX_REGEX_LEN)
     while pos < len(body):
         loop.tick()
@@ -417,28 +401,20 @@ def _edge_unicode_ws_re(ctx: z3.Context) -> z3.ReRef:
     return z3.Union(z3.Concat(ws, full), z3.Concat(full, ws))
 
 
-def _lower_str_strip_z3(
-    expr: _ir.SmtStrStrip, env: _Z3LowerEnv, budget: _g.RecursionBudget
-) -> z3.SeqRef:
+def _lower_str_strip_z3(expr: _ir.SmtStrStrip, env: _Z3LowerEnv, budget: _Rec) -> z3.SeqRef:
     seq = _as_seq(_lower_z3_expr(expr.operand, env, budget))
-    key = seq.sexpr()
-    if (cached := env.strip_cache.get(key)) is not None:
+    if (cached := env.strip_cache.get(key := seq.sexpr())) is not None:
         return cached
     idx = len(env.strip_cache)
-    lead = z3.String(f"__jezz_strip_l_{idx}", env.ctx)
-    res = z3.String(f"__jezz_strip_r_{idx}", env.ctx)
-    trail = z3.String(f"__jezz_strip_t_{idx}", env.ctx)
-    env.strip_cache[key] = res
-    ws_star = z3.Star(_unicode_ws_re(env.ctx))
+    lead, res, trail = (z3.String(f"__jezz_strip_{t}_{idx}", env.ctx) for t in ("l", "r", "t"))
+    env.strip_cache[key], ws_star = res, z3.Star(_unicode_ws_re(env.ctx))
     eq_cat = z3.Not(z3.Distinct(seq, z3.Concat(lead, res, trail)), env.ctx)
     no_edge = z3.Not(z3.InRe(res, _edge_unicode_ws_re(env.ctx)), env.ctx)
     env.side_constraints.extend((eq_cat, z3.InRe(lead, ws_star), z3.InRe(trail, ws_star), no_edge))
     return res
 
 
-def _lower_str_len_z3(
-    expr: _ir.SmtLen, env: _Z3LowerEnv, budget: _g.RecursionBudget
-) -> z3.ArithRef:
+def _lower_str_len_z3(expr: _ir.SmtLen, env: _Z3LowerEnv, budget: _Rec) -> z3.ArithRef:
     if env.language == _pir.SupportedLanguage.PYTHON or env.is_schema_check:
         return z3.Length(_as_seq(_lower_z3_expr(expr.operand, env, budget)))
     is_ts = env.language == _pir.SupportedLanguage.TYPESCRIPT
@@ -464,9 +440,7 @@ def _lower_str_len_z3(
     return l_var
 
 
-def _lower_str_slice_z3(
-    expr: _ir.SmtStrSlice, env: _Z3LowerEnv, budget: _g.RecursionBudget
-) -> z3.ExprRef:
+def _lower_str_slice_z3(expr: _ir.SmtStrSlice, env: _Z3LowerEnv, budget: _Rec) -> z3.ExprRef:
     seq = _as_seq(_lower_z3_expr(expr.operand, env, budget))
     raw_idx = _lower_z3_expr(expr.start, env, budget)
     if not isinstance(raw_idx, z3.ArithRef) or not raw_idx.is_int():
@@ -510,18 +484,17 @@ def _lower_ite_z3(expr: _ir.SmtIte, env: _Z3LowerEnv, budget: _g.RecursionBudget
 
 
 def _match_self_strip_cmp(expr: _ir.SmtBinary) -> _ir.SmtExpr | None:
-    if expr.op not in {_B.EQ, _B.NE}:
-        return None
-    if isinstance(expr.right, _ir.SmtStrStrip) and expr.left == expr.right.operand:
-        return expr.left
-    if isinstance(expr.left, _ir.SmtStrStrip) and expr.right == expr.left.operand:
-        return expr.right
+    if expr.op in {_B.EQ, _B.NE}:
+        for a, b in ((expr.left, expr.right), (expr.right, expr.left)):
+            if isinstance(b, _ir.SmtStrStrip) and a == b.operand:
+                return a
     return None
 
 
-def _lower_binary_expr_z3(
-    expr: _ir.SmtBinary, env: _Z3LowerEnv, budget: _g.RecursionBudget
-) -> z3.ExprRef:
+type _SeqNumOp = _ir.SmtLen | _ir.SmtStrSlice | _ir.SmtStrStrip | _ir.SmtRegexMatch | _ir.SmtRound
+
+
+def _lower_binary_expr_z3(expr: _ir.SmtBinary, env: _Z3LowerEnv, budget: _Rec) -> z3.ExprRef:
     if (strip_target := _match_self_strip_cmp(expr)) is not None:
         seq = _as_seq(_lower_z3_expr(strip_target, env, budget))
         has_edge = z3.InRe(seq, _edge_unicode_ws_re(env.ctx))
@@ -530,11 +503,7 @@ def _lower_binary_expr_z3(
     return _lower_binary_z3(expr.op, lhs, rhs, env.ctx)
 
 
-def _lower_seq_or_num_op_z3(
-    expr: _ir.SmtLen | _ir.SmtStrSlice | _ir.SmtStrStrip | _ir.SmtRegexMatch | _ir.SmtRound,
-    env: _Z3LowerEnv,
-    budget: _g.RecursionBudget,
-) -> z3.ExprRef:
+def _lower_seq_or_num_op_z3(expr: _SeqNumOp, env: _Z3LowerEnv, budget: _Rec) -> z3.ExprRef:
     if isinstance(expr, _ir.SmtLen):
         return _lower_str_len_z3(expr, env, budget)
     if isinstance(expr, _ir.SmtStrSlice):
@@ -543,7 +512,7 @@ def _lower_seq_or_num_op_z3(
         return _lower_str_strip_z3(expr, env, budget)
     if isinstance(expr, _ir.SmtRegexMatch):
         seq = _as_seq(_lower_z3_expr(expr.operand, env, budget))
-        return _lower_regex_match_z3(seq, expr.pattern, env, fullmatch=expr.fullmatch)
+        return _lower_re_z3(seq, expr.pattern, env, full=expr.fullmatch)
     return _lower_round_z3(expr, env, budget)
 
 
@@ -564,16 +533,12 @@ def _lower_z3_expr(expr: _ir.SmtExpr, env: _Z3LowerEnv, budget: _g.RecursionBudg
         return _lower_ite_z3(expr, env, budget)
 
 
-def _conjunction_z3(terms: Sequence[z3.BoolRef], ctx: z3.Context) -> z3.BoolRef:
-    if not terms:
-        return z3.BoolVal(True, ctx)
-    return terms[0] if len(terms) == 1 else z3.And(*terms, ctx)
+def _conjunction_z3(ts: Sequence[z3.BoolRef], ctx: z3.Context) -> z3.BoolRef:
+    return z3.BoolVal(True, ctx) if not ts else (ts[0] if len(ts) == 1 else z3.And(*ts, ctx))
 
 
-def _disjunction_z3(terms: Sequence[z3.BoolRef], ctx: z3.Context) -> z3.BoolRef:
-    if not terms:
-        return z3.BoolVal(False, ctx)
-    return terms[0] if len(terms) == 1 else z3.Or(*terms, ctx)
+def _disjunction_z3(ts: Sequence[z3.BoolRef], ctx: z3.Context) -> z3.BoolRef:
+    return z3.BoolVal(False, ctx) if not ts else (ts[0] if len(ts) == 1 else z3.Or(*ts, ctx))
 
 
 def _decode_z3_seq_val(ev: z3.ExprRef, ucar: _pir.UnicodeAlphabetMap) -> str | None:
@@ -585,7 +550,7 @@ def _decode_z3_seq_val(ev: z3.ExprRef, ucar: _pir.UnicodeAlphabetMap) -> str | N
 def _clone_z3_env(e: _Z3LowerEnv) -> _Z3LowerEnv:
     zv, sc = dict(e.z3_vars), list(e.side_constraints)
     rc, stc, lc = dict(e.round_cache), dict(e.strip_cache), dict(e.len_cache)
-    return _Z3LowerEnv(zv, e.ctx, e.ucar, e.language, e.is_schema_check, sc, rc, stc, lc)
+    return _Z3LowerEnv(zv, e.ctx, e.ucar, e.language, e.is_schema_check, e.lits, sc, rc, stc, lc)
 
 
 def _extract_witness(
@@ -639,10 +604,8 @@ def _build_result(
     )
 
 
-def _scan_expr_ucar(
-    root: _ir.SmtExpr, lits: list[str], pats: list[str], loop: _g.LoopBudget
-) -> None:
-    stack: list[_ir.SmtExpr] = [root]
+def _scan_expr_ucar(e: _ir.SmtExpr, lits: list[str], pats: list[str], loop: _g.LoopBudget) -> None:
+    stack: list[_ir.SmtExpr] = [e]
     while stack:
         loop.tick()
         match stack.pop():
@@ -662,18 +625,15 @@ def _scan_expr_ucar(
                 stack.extend((op, st))
             case _ir.SmtBinary(left=lhs, right=rhs):
                 stack.extend((lhs, rhs))
-            case _ir.SmtIte(cond=c, then_expr=t, else_expr=e):
-                stack.extend((c, t, e))
+            case _ir.SmtIte(cond=c, then_expr=te, else_expr=ee):
+                stack.extend((c, te, ee))
 
 
-def _build_obligation_ucar(ob: _ir.ContractObligation) -> _pir.UnicodeAlphabetMap:
-    lits: list[str] = []
-    pats: list[str] = []
-    loop = _g.LoopBudget(max_steps=32_768)
+def _build_obligation_ucar(ob: _ir.ContractObligation) -> tuple[_Ucar, tuple[str, ...]]:
+    lits, pats, loop = list[str](), list[str](), _g.LoopBudget(max_steps=32_768)
     for expr in (*ob.preconditions, *ob.postconditions):
         _scan_expr_ucar(expr, lits, pats, loop)
-    st_stack: list[_ir.SmtStmt] = list(ob.body_stmts or ())
-    sc_stack: list[_ir.SummaryCallSpec] = list(ob.summary_calls)
+    st_stack, sc_stack = list(ob.body_stmts or ()), list(ob.summary_calls)
     while sc_stack:
         loop.tick()
         sc = sc_stack.pop()
@@ -694,59 +654,41 @@ def _build_obligation_ucar(ob: _ir.ContractObligation) -> _pir.UnicodeAlphabetMa
             case _ir.SmtBranch(cond=c, then_body=tb, else_body=eb):
                 _scan_expr_ucar(c, lits, pats, loop)
                 st_stack.extend((*tb, *eb))
-    return _pir.build_unicode_alphabet_map(lits, pats)
+    return _pir.build_unicode_alphabet_map(lits, pats), tuple(dict.fromkeys(lits))
 
 
 def _compile_branch_obligations(
-    ob: _ir.ContractObligation,
-    returns: Sequence[_ir.ReturnBranch],
-    init_env: Mapping[str, _ir.SmtExpr],
-    env: _Z3LowerEnv,
-    rec: _g.RecursionBudget,
+    ob: _ir.ContractObligation, rets: Sequence[_ir.ReturnBranch], i_env: _ExprMap, env: _Z3LowerEnv
 ) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
-    reach_guards: list[z3.BoolRef] = []
-    violation_disjuncts: list[z3.BoolRef] = []
-    for br in returns:
+    rec = _g.RecursionBudget(max_depth=_MAX_SYMBOLIC_DEPTH)
+    reach_guards, violation_disjuncts = list[z3.BoolRef](), list[z3.BoolRef]()
+    for br in rets:
         g_z3 = _as_bool(_lower_z3_expr(br.guard, env, rec))
         reach_guards.append(g_z3)
         post_terms: list[z3.BoolRef] = [_as_bool(_lower_z3_expr(br.well_defined, env, rec))]
-        f_env = {f"result__{k}": v for k, v in br.fields.items()}
-        sub_env = {**init_env, "result": br.value, **f_env}
+        sub_map = {f"result__{k}": v for k, v in br.fields.items()}
+        sub_env = {**i_env, "result": br.value, **sub_map}
         for q_expr in ob.postconditions:
             q_sub, q_safe = _subst_expr(q_expr, sub_env, rec)
             post_terms.append(_as_bool(_lower_z3_expr(_ir.smt_and(q_safe, q_sub), env, rec)))
-        violation_disjuncts.append(
-            z3.And(g_z3, z3.Not(_conjunction_z3(post_terms, env.ctx), env.ctx), env.ctx)
-        )
+        violation_disjuncts.extend(z3.And(g_z3, z3.Not(pt, env.ctx), env.ctx) for pt in post_terms)
     return reach_guards, violation_disjuncts
 
 
-def _resolve_mapped_z3(
-    var_name: str, outer_map: Mapping[str, _ir.SmtExpr], env: _Z3LowerEnv, rec: _g.RecursionBudget
-) -> z3.ExprRef | None:
-    mapped = outer_map.get(var_name)
-    return _lower_z3_expr(mapped, env, rec) if mapped is not None else env.z3_vars.get(var_name)
-
-
-def _eq_z3(
-    lhs: z3.ExprRef, rhs: _ir.SmtExpr, env: _Z3LowerEnv, rec: _g.RecursionBudget
-) -> z3.BoolRef:
-    return _as_bool(_lower_binary_z3(_B.EQ, lhs, _lower_z3_expr(rhs, env, rec), env.ctx))
+def _resolve_mapped_z3(nm: str, outer: _ExprMap, env: _Z3LowerEnv, rec: _Rec) -> z3.ExprRef | None:
+    mapped = outer.get(nm)
+    return _lower_z3_expr(mapped, env, rec) if mapped is not None else env.z3_vars.get(nm)
 
 
 def _build_callee_witness_env(
-    sc: _ir.SummaryCallSpec,
-    outer_map: Mapping[str, _ir.SmtExpr],
-    env: _Z3LowerEnv,
-    rec: _g.RecursionBudget,
-    tag: int,
+    sc: _ir.SummaryCallSpec, outer: _ExprMap, env: _Z3LowerEnv, rec: _Rec, tag: int
 ) -> dict[str, _ir.SmtExpr]:
     c_env: dict[str, _ir.SmtExpr] = {}
     for v in sc.callee_vars:
-        if v.name == "result" or v.name.startswith("result__"):
+        if v.name.split("__")[0] == "result":
             continue
         if v.name in sc.arg_bindings:
-            c_env[v.name] = _subst_expr(sc.arg_bindings[v.name], outer_map, rec)[0]
+            c_env[v.name] = _subst_expr(sc.arg_bindings[v.name], outer, rec)[0]
         else:
             w_name = f"__w{tag}_{sc.call_id}_{v.name}"[:200]
             _register_z3_var(_ir.SymbolicVar(name=w_name, sort=v.sort), env)
@@ -754,71 +696,159 @@ def _build_callee_witness_env(
     return c_env
 
 
+type _SummaryOut = list[z3.BoolRef]
+
+
 def _compile_summary_call_rel(
-    sc: _ir.SummaryCallSpec,
-    outer_map: Mapping[str, _ir.SmtExpr],
-    env: _Z3LowerEnv,
-    rec: _g.RecursionBudget,
-    out_terms: list[z3.BoolRef],
-    *,
-    remaining_depth: int,
+    sc: _ir.SummaryCallSpec, out_m: _ExprMap, env: _Z3LowerEnv, out: _SummaryOut, *, max_depth: int
 ) -> bool:
-    if remaining_depth <= 0:
+    if max_depth <= 0:
         return False
-    c_env = _build_callee_witness_env(sc, outer_map, env, rec, remaining_depth)
-    t_true = _ir.SmtConstBool(value=True)
+    rec = _g.RecursionBudget(max_depth=_MAX_SYMBOLIC_DEPTH)
+    c_env = _build_callee_witness_env(sc, out_m, env, rec, max_depth)
+    t_b, loop = _ir.SmtConstBool(value=True), _g.LoopBudget(max_steps=_MAX_STMT_BUDGET)
     c_st = _ir.exec_smt_stmts(
-        sc.callee_body_stmts,
-        _ir.BlockExecState(c_env, t_true, t_true, ()),
-        rec,
-        _g.LoopBudget(max_steps=_MAX_STMT_BUDGET),
-        remaining_depth=48,
+        sc.callee_body_stmts, _ir.BlockExecState(c_env, t_b, t_b, ()), rec, loop, remaining_depth=48
     )
     if not c_st.returns:
         return False
-    sk_ref = _resolve_mapped_z3(sc.skolem_var, outer_map, env, rec)
-    br_disj: list[z3.BoolRef] = []
+    sk_ref, br_disj = _resolve_mapped_z3(sc.skolem_var, out_m, env, rec), list[z3.BoolRef]()
     for br in c_st.returns:
         parts: list[z3.BoolRef] = [_as_bool(_lower_z3_expr(br.guard, env, rec))]
         if sk_ref is not None and not sc.skolem_fields:
-            parts.append(_eq_z3(sk_ref, br.value, env, rec))
+            rhs_z3 = _lower_z3_expr(br.value, env, rec)
+            parts.append(_as_bool(_lower_binary_z3(_B.EQ, sk_ref, rhs_z3, env.ctx)))
         for fname, fsk in sc.skolem_fields.items():
-            f_val, f_ref = br.fields.get(fname), _resolve_mapped_z3(fsk, outer_map, env, rec)
+            f_val, f_ref = br.fields.get(fname), _resolve_mapped_z3(fsk, out_m, env, rec)
             if f_val is not None and f_ref is not None:
-                parts.append(_eq_z3(f_ref, f_val, env, rec))
+                rhs_z3 = _lower_z3_expr(f_val, env, rec)
+                parts.append(_as_bool(_lower_binary_z3(_B.EQ, f_ref, rhs_z3, env.ctx)))
         br_disj.append(_conjunction_z3(parts, env.ctx))
     phi_z3 = _disjunction_z3(br_disj, env.ctx)
-    r_ref = _resolve_mapped_z3(sc.reach_var, outer_map, env, rec)
-    out_terms.append(z3.Implies(_as_bool(r_ref), phi_z3, env.ctx) if r_ref is not None else phi_z3)
+    r_ref = _resolve_mapped_z3(sc.reach_var, out_m, env, rec)
+    out.append(z3.Implies(_as_bool(r_ref), phi_z3, env.ctx) if r_ref is not None else phi_z3)
     return all(
-        _compile_summary_call_rel(
-            n_sc, c_env, env, rec, out_terms, remaining_depth=remaining_depth - 1
+        _compile_summary_call_rel(n, c_env, env, out, max_depth=max_depth - 1)
+        for n in sc.callee_nested_calls
+    )
+
+
+def _raw_z3_check(ctx: z3.Context, ms: int, clauses: Sequence[z3.BoolRef]) -> _CheckPair:
+    sol = z3.Solver(ctx=ctx)
+    sol.set("timeout", ms)
+    sol.add(*clauses)
+    return sol.check(), sol
+
+
+def _try_seq_witness(env: _Z3LowerEnv, w_sol: z3.Solver, grp: Sequence[z3.SeqRef]) -> bool:
+    s_l = [s for s in env.lits if 0 < len(s) <= 32][:6]
+    ext = (*(f"a{s}" for s in s_l), *s_l, *(f"{s}a" for s in s_l), *(f"0{s}a" for s in s_l))
+    for c in tuple(dict.fromkeys(("a", "0", "", *ext)))[:20]:
+        c_z3 = z3.StringVal(_pir.encode_unicode_for_z3(c, env.ucar), env.ctx)
+        if w_sol.check(*(z3.Not(z3.Distinct(v, c_z3), env.ctx) for v in grp)) == z3.sat:
+            return True
+    return False
+
+
+def _check_z3_env(env: _Z3LowerEnv, ms: int, *clauses: z3.BoolRef) -> _CheckPair:
+    res, sol = _raw_z3_check(env.ctx, ms, clauses)
+    if res != z3.unknown:
+        return res, sol
+    seqs = [(k, v) for k, v in env.z3_vars.items() if isinstance(v, z3.SeqRef)]
+    non_sk = [v for k, v in seqs if not k.startswith("__")]
+    in_s = [v for k, v in seqs if not k.startswith("__") and k.split("__")[0] != "result"]
+    w_sol = z3.Solver(ctx=env.ctx)
+    w_sol.set("timeout", min(ms, 25))
+    w_sol.add(*clauses)
+    grps = (in_s, non_sk) if (in_s and len(in_s) != len(non_sk)) else (non_sk,)
+    if any(g and _try_seq_witness(env, w_sol, g) for g in grps):
+        return z3.sat, w_sol
+    return res, sol
+
+
+def _expand_not_conj(ch: z3.BoolRef, ctx: z3.Context) -> list[z3.BoolRef] | None:
+    cop, kids = ch.decl().name(), ch.children()
+    if cop in {"false", "not"}:
+        return [] if cop == "false" else [_as_bool(kids[0])]
+    if cop == "or":
+        return [z3.Not(_as_bool(c), ctx) for c in kids]
+    return [_as_bool(kids[0]), z3.Not(_as_bool(kids[1]), ctx)] if cop == "implies" else None
+
+
+def _flatten_conj(terms: Sequence[z3.BoolRef], ctx: z3.Context) -> list[z3.BoolRef]:
+    out, stack, loop = list[z3.BoolRef](), list(reversed(terms)), _g.LoopBudget(max_steps=256)
+    while stack:
+        loop.tick()
+        cur = stack.pop()
+        op = cur.decl().name()
+        if op == "true":
+            continue
+        if op == "and":
+            stack.extend(reversed([_as_bool(c) for c in cur.children()]))
+            continue
+        if op == "not" and (sub := _expand_not_conj(_as_bool(cur.children()[0]), ctx)) is not None:
+            stack.extend(reversed(sub))
+            continue
+        out.append(cur)
+    return out
+
+
+def _disj_arms(t: z3.BoolRef, ctx: z3.Context) -> list[z3.BoolRef] | None:
+    if (op := t.decl().name()) == "or":
+        return [_as_bool(c) for c in t.children()]
+    if op == "not" and t.children()[0].decl().name() == "and":
+        return [z3.Not(_as_bool(c), ctx) for c in t.children()[0].children()]
+    return None
+
+
+def _split_dnf_clauses(terms: Sequence[z3.BoolRef], ctx: z3.Context) -> list[list[z3.BoolRef]]:
+    pending, leaves, loop = [list(terms)], list[list[z3.BoolRef]](), _g.LoopBudget(max_steps=64)
+    while pending:
+        loop.tick()
+        flat = _flatten_conj(pending.pop(), ctx)
+        hit = next(
+            ((i, a) for i, t in enumerate(flat) if (a := _disj_arms(t, ctx)) is not None), None
         )
-        for n_sc in sc.callee_nested_calls
+        if hit is None or len(pending) + len(leaves) + len(hit[1]) > 17:
+            leaves.append(flat)
+        else:
+            i, arms = hit
+            pending.extend([*flat[:i], arm, *flat[i + 1 :]] for arm in reversed(arms))
+    return leaves
+
+
+def _leaf_unsat(ctx: z3.Context, ms: int, atoms: Sequence[z3.BoolRef]) -> bool:
+    s0 = [a for a in atoms if not (a.decl().name() == "not" and "suffixof" in a.sexpr())]
+    s1 = [a for a in atoms if "in_re" not in a.sexpr() and "in.re" not in a.sexpr()]
+    s2 = [a for a in atoms if "suffixof" not in a.sexpr()]
+    subs = {tuple(id(a) for a in s): s for s in (s0, s1, s2, list(atoms)) if s}
+    return any(_raw_z3_check(ctx, ms, s)[0] == z3.unsat for s in subs.values())
+
+
+def _refute_unknown_viols(
+    env: _Z3LowerEnv, ms: int, pre: z3.BoolRef, viols: Sequence[z3.BoolRef]
+) -> bool:
+    return all(
+        all(
+            _leaf_unsat(env.ctx, ms, leaf)
+            for leaf in _split_dnf_clauses((pre, v, *env.side_constraints), env.ctx)
+        )
+        for v in viols
     )
 
 
 def _refine_summary_sat_verdict(
-    ob: _ir.ContractObligation,
-    pre_z3: z3.BoolRef,
-    viol_z3: z3.BoolRef,
-    env: _Z3LowerEnv,
-    rec: _g.RecursionBudget,
-    timeout_ms: int,
+    ob: _ir.ContractObligation, pre: z3.BoolRef, viol: z3.BoolRef, env: _Z3LowerEnv, ms: int
 ) -> tuple[_ir.ContractProofStatus, str, dict[str, str]]:
     S = _ir.ContractProofStatus
     weak_msg = "Callee postcondition summary weaker than caller goal; callable unproved."
-    exact_env = _clone_z3_env(env)
-    rels: list[z3.BoolRef] = []
+    exact_env, rels = _clone_z3_env(env), list[z3.BoolRef]()
     if not all(
-        _compile_summary_call_rel(sc, {}, exact_env, rec, rels, remaining_depth=4)
-        for sc in ob.summary_calls
+        _compile_summary_call_rel(sc, {}, exact_env, rels, max_depth=4) for sc in ob.summary_calls
     ):
         return S.UNPROVED_OPAQUE, weak_msg, {}
-    sol = z3.Solver(ctx=env.ctx)
-    sol.set("timeout", timeout_ms)
-    sol.add(pre_z3, viol_z3, *rels, *exact_env.side_constraints)
-    if sol.check() != z3.sat:
+    chk, sol = _check_z3_env(exact_env, ms, pre, viol, *rels, *exact_env.side_constraints)
+    if chk != z3.sat:
         return S.UNPROVED_OPAQUE, weak_msg, {}
     mdl = sol.model()
     if exact_env.len_cache and not _model_len_pairs_consistent(mdl, exact_env):
@@ -831,36 +861,28 @@ def _verify_body_branches(
     ob: _ir.ContractObligation, pre_z3: z3.BoolRef, env: _Z3LowerEnv, timeout_ms: int
 ) -> tuple[_ir.ContractProofStatus, str, dict[str, str]]:
     S, rec = _ir.ContractProofStatus, _g.RecursionBudget(max_depth=_MAX_SYMBOLIC_DEPTH)
-    init_env = {
-        v.name: _ir.SmtVar(name=v.name, sort=v.sort)
-        for v in ob.variables
-        if v.name != "result" and not v.name.startswith("result__")
-    }
-    t_true, loop = _ir.SmtConstBool(value=True), _g.LoopBudget(max_steps=_MAX_STMT_BUDGET)
-    init_st = _ir.BlockExecState(init_env, t_true, t_true, ())
-    stmts = ob.body_stmts or ()
-    final_st = _ir.exec_smt_stmts(stmts, init_st, rec, loop, remaining_depth=_MAX_SYMBOLIC_DEPTH)
+    in_vars = [v for v in ob.variables if v.name.split("__")[0] != "result"]
+    init_env = {v.name: _ir.SmtVar(name=v.name, sort=v.sort) for v in in_vars}
+    t_b, loop = _ir.SmtConstBool(value=True), _g.LoopBudget(max_steps=_MAX_STMT_BUDGET)
+    init_st = _ir.BlockExecState(init_env, t_b, t_b, ())
+    final_st = _ir.exec_smt_stmts(ob.body_stmts or (), init_st, rec, loop, remaining_depth=96)
     if not final_st.returns:
         return S.VACUOUS_CONTRACT, "No reachable return branch in body.", {}
-    final_safe_z3 = _as_bool(_lower_z3_expr(final_st.safety_cond, env, rec))
-    reach_g, viols = _compile_branch_obligations(ob, final_st.returns, init_env, env, rec)
-    viols.append(z3.Not(final_safe_z3, env.ctx))
-    reach_solver = z3.Solver(ctx=env.ctx)
-    reach_solver.set("timeout", timeout_ms)
-    reach_solver.add(pre_z3, _disjunction_z3(reach_g, env.ctx), *env.side_constraints)
-    if reach_solver.check() == z3.unsat:
-        msg_ab = "Every execution path aborts or diverges under preconditions."
-        return S.VACUOUS_CONTRACT, msg_ab, {}
+    reach_g, viols = _compile_branch_obligations(ob, final_st.returns, init_env, env)
+    viols.append(z3.Not(_as_bool(_lower_z3_expr(final_st.safety_cond, env, rec)), env.ctx))
+    reach_z3 = _disjunction_z3(reach_g, env.ctx)
+    if _check_z3_env(env, timeout_ms, pre_z3, reach_z3, *env.side_constraints)[0] == z3.unsat:
+        msg = "Every execution path aborts or diverges under preconditions."
+        return S.VACUOUS_CONTRACT, msg, {}
     viol_z3 = _disjunction_z3(viols, env.ctx)
-    vc_solver = z3.Solver(ctx=env.ctx)
-    vc_solver.set("timeout", timeout_ms)
-    vc_solver.add(pre_z3, viol_z3, *env.side_constraints)
-    verdict = vc_solver.check()
+    verdict, vc_solver = _check_z3_env(env, timeout_ms, pre_z3, viol_z3, *env.side_constraints)
+    if verdict == z3.unknown and vc_solver.reason_unknown() != "timeout":
+        verdict = z3.unsat if _refute_unknown_viols(env, timeout_ms, pre_z3, viols) else verdict
     if verdict == z3.unsat:
         return S.PROVED_DEDUCTIVE, "Z3 proved P ∧ ¬WP(body, Q) is UNSAT across all inputs.", {}
     if verdict == z3.sat:
         if ob.summary_calls:
-            return _refine_summary_sat_verdict(ob, pre_z3, viol_z3, env, rec, timeout_ms)
+            return _refine_summary_sat_verdict(ob, pre_z3, viol_z3, env, timeout_ms)
         mdl = vc_solver.model()
         if env.len_cache and not _model_len_pairs_consistent(mdl, env):
             return S.UNPROVED_OPAQUE, "Multi-unit UTF-16/UTF-8 string length over-approximated.", {}
@@ -869,23 +891,17 @@ def _verify_body_branches(
     return S.UNPROVED_OPAQUE, f"Z3 returned unknown ({vc_solver.reason_unknown()}).", {}
 
 
-def _postconditions_contradict_pre(
-    ob: _ir.ContractObligation,
-    pre_z3: z3.BoolRef,
-    env: _Z3LowerEnv,
-    rec: _g.RecursionBudget,
-    timeout_ms: int,
+def _post_contradicts_pre(
+    ob: _ir.ContractObligation, pre: z3.BoolRef, env: _Z3LowerEnv, rec: _g.RecursionBudget, ms: int
 ) -> bool:
-    feas_env = _clone_z3_env(env)
-    post_terms = [_as_bool(_lower_z3_expr(q, feas_env, rec)) for q in ob.postconditions]
-    groups = [[t] for t in post_terms] if ob.body_stmts is not None else [post_terms]
-    for grp in groups:
-        sol = z3.Solver(ctx=env.ctx)
-        sol.set("timeout", timeout_ms)
-        sol.add(pre_z3, _conjunction_z3(grp, env.ctx), *feas_env.side_constraints)
-        if sol.check() == z3.unsat:
-            return True
-    return False
+    f_env = _clone_z3_env(env)
+    posts = [_as_bool(_lower_z3_expr(q, f_env, rec)) for q in ob.postconditions]
+    grps = [[t] for t in posts] if ob.body_stmts is not None else [posts]
+    return any(
+        _check_z3_env(f_env, ms, pre, _conjunction_z3(g, env.ctx), *f_env.side_constraints)[0]
+        == z3.unsat
+        for g in grps
+    )
 
 
 def _check_contract_satisfiability(
@@ -895,15 +911,12 @@ def _check_contract_satisfiability(
     pre_z3 = _conjunction_z3(
         [_as_bool(_lower_z3_expr(p, env, rec)) for p in ob.preconditions], env.ctx
     )
-    pre_solver = z3.Solver(ctx=env.ctx)
-    pre_solver.set("timeout", timeout_ms)
-    pre_solver.add(pre_z3, *env.side_constraints)
-    pre_chk = pre_solver.check()
+    pre_chk, _ = _check_z3_env(env, timeout_ms, pre_z3, *env.side_constraints)
     if pre_chk == z3.unsat:
         return pre_z3, S.VACUOUS_CONTRACT, "Preconditions P are unsatisfiable."
     if pre_chk == z3.unknown:
         return pre_z3, S.UNPROVED_OPAQUE, "Precondition check returned unknown."
-    if ob.postconditions and _postconditions_contradict_pre(ob, pre_z3, env, rec, timeout_ms):
+    if ob.postconditions and _post_contradicts_pre(ob, pre_z3, env, rec, timeout_ms):
         return pre_z3, S.VACUOUS_CONTRACT, "Contract P ∧ Q is unsatisfiable."
     return pre_z3, None, ""
 
@@ -920,20 +933,20 @@ def prove_entailment_z3(
     """Return True iff Z3 proves ``UNSAT(premises ∧ ¬goal)`` within ``timeout_ms``."""
     ctx, rec = z3.Context(), _g.RecursionBudget(max_depth=_MAX_SYMBOLIC_DEPTH)
     try:
-        lits: list[str] = []
-        pats: list[str] = []
-        loop = _g.LoopBudget(max_steps=32_768)
+        lits, pats, loop = list[str](), list[str](), _g.LoopBudget(max_steps=32_768)
         for expr in (*premises, goal):
             _scan_expr_ucar(expr, lits, pats, loop)
-        env = _Z3LowerEnv({}, ctx, _pir.build_unicode_alphabet_map(lits, pats), language)
+        ucar = _pir.build_unicode_alphabet_map(lits, pats)
+        env = _Z3LowerEnv({}, ctx, ucar, language, lits=tuple(dict.fromkeys(lits)))
         for v in variables:
             _register_z3_var(v, env)
         p_terms = [_as_bool(_lower_z3_expr(p, env, rec)) for p in premises]
         neg_goal = z3.Not(_as_bool(_lower_z3_expr(goal, env, rec)), ctx)
-        sol = z3.Solver(ctx=ctx)
-        sol.set("timeout", timeout_ms)
-        sol.add(*p_terms, neg_goal, *env.side_constraints)
-        return sol.check() == z3.unsat
+        chk, sol = _check_z3_env(env, timeout_ms, *p_terms, neg_goal, *env.side_constraints)
+        if chk == z3.unknown and sol.reason_unknown() != "timeout":
+            pre_conj = _conjunction_z3(p_terms, ctx)
+            return _refute_unknown_viols(env, timeout_ms, pre_conj, (neg_goal,))
+        return chk == z3.unsat
     except ValueError, _g.BudgetExceededError, z3.Z3Exception:
         return False
 
@@ -949,7 +962,8 @@ def discharge_obligation(
     ob, started, ctx = obligation, clock(), z3.Context()
     S, rec = _ir.ContractProofStatus, _g.RecursionBudget(max_depth=_MAX_SYMBOLIC_DEPTH)
     try:
-        env = _Z3LowerEnv({}, ctx, _build_obligation_ucar(ob), ob.language, ob.is_schema_obligation)
+        ucar, lits = _build_obligation_ucar(ob)
+        env = _Z3LowerEnv({}, ctx, ucar, ob.language, ob.is_schema_obligation, lits)
         for v in ob.variables:
             _register_z3_var(v, env)
         pre_z3, early_st, early_msg = _check_contract_satisfiability(ob, env, rec, timeout_ms)
@@ -958,12 +972,12 @@ def discharge_obligation(
         if ob.is_schema_obligation:
             msg = ob.opaque_reason or "Schema domain bounds satisfiable (non-vacuous)."
             return _build_result(ob, S.SCHEMA_NON_VACUOUS, msg, started, clock)
-        has_goals = bool(ob.postconditions) or ob.assertion_count > 0
-        if ob.body_stmts is None or ob.has_opaque_postcondition or not has_goals:
+        has_goal = bool(ob.postconditions or ob.assertion_count > 0)
+        if ob.body_stmts is None or ob.has_opaque_postcondition or not has_goal:
             msg = ob.opaque_reason or "Contract satisfiable; body outside decidable fragment."
             return _build_result(ob, S.UNPROVED_OPAQUE, msg, started, clock)
-        status, detail, witness = _verify_body_branches(ob, pre_z3, env, timeout_ms)
-        return _build_result(ob, status, detail, started, clock, witness)
+        st, det, wit = _verify_body_branches(ob, pre_z3, env, timeout_ms)
+        return _build_result(ob, st, det, started, clock, wit)
     except (ValueError, _g.BudgetExceededError, z3.Z3Exception) as exc:
         msg = f"Symbolic evaluation aborted ({exc}); callable body unproved."
         return _build_result(ob, S.UNPROVED_OPAQUE, msg, started, clock)

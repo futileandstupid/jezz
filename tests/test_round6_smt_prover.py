@@ -21,6 +21,7 @@ from jezz.codes.smt import (
     extract_polyglot_unit_obligations,
     extract_python_unit_obligations,
 )
+from jezz.guards import ContainedPath, read_bounded_text
 
 
 def _prove_cli_exit(repo: Path, *extra_args: str) -> int:
@@ -210,3 +211,100 @@ def test_inv_0606_property_flat_ab_test_sound_vs_unsound(delta: int) -> None:
     )
     assert prove_workspace_contracts((good,)).all_callables_proved_deductively
     assert prove_workspace_contracts((bad,)).counterexample_count == 1
+
+
+@given(suffix=st.sampled_from((".lock", "/", ".tmp", ".orig")))
+@settings(max_examples=4, deadline=None)
+def test_z3_550_bounded_regex_and_negated_suffix_proves_deductively_and_catches_cex(
+    suffix: str,
+) -> None:
+    """INV-001/INV-002: Bounded \\Z regex + negated suffix proves deductively on Z3 >=5.5.0."""
+    repo_root = Path(__file__).resolve().parents[1]
+    ratchet_cp = ContainedPath.from_parts(repo_root, "src/jezz/codes/ratchet.py")
+    ratchet_u = parse_source_unit("src/jezz/codes/ratchet.py", read_bounded_text(ratchet_cp))
+    ratchet_rep = prove_workspace_contracts((ratchet_u,))
+    by_sym = {r.symbol: r.status for r in ratchet_rep.results}
+    assert by_sym["validate_git_ref"] == ContractProofStatus.PROVED_DEDUCTIVE
+
+    valid_u = parse_source_unit(
+        "src/pkg/ref_guard.py",
+        textwrap.dedent(
+            f"""\
+            import re
+            from typing import Annotated, Final
+            import icontract
+            from pydantic import Field
+
+            type RefStr = Annotated[str, Field(min_length=1, max_length=256)]
+            _REF_RE: Final[re.Pattern[str]] = re.compile(
+                r"^[A-Za-z0-9][A-Za-z0-9._/~^-]{{0,254}}\\Z"
+            )
+
+            @icontract.ensure(
+                lambda result: not result.startswith("-") and not result.endswith({suffix!r})
+            )
+            def check_ref(raw_ref: RefStr) -> RefStr:
+                if raw_ref != raw_ref.strip() or not _REF_RE.match(raw_ref):
+                    raise ValueError("invalid")
+                if raw_ref.endswith({suffix!r}) or ".." in raw_ref:
+                    raise ValueError("forbidden")
+                return raw_ref
+            """
+        ),
+    )
+    assert prove_workspace_contracts((valid_u,)).all_callables_proved_deductively
+
+    buggy_u = parse_source_unit(
+        "src/pkg/ref_buggy.py",
+        textwrap.dedent(
+            f"""\
+            import re
+            from typing import Annotated, Final
+            import icontract
+            from pydantic import Field
+
+            type RefStr = Annotated[str, Field(min_length=1, max_length=256)]
+            _REF_RE: Final[re.Pattern[str]] = re.compile(
+                r"^[A-Za-z0-9][A-Za-z0-9._/~^-]{{0,254}}\\Z"
+            )
+
+            @icontract.ensure(lambda result: not result.endswith({suffix!r}))
+            def buggy_ref(raw_ref: RefStr) -> RefStr:
+                if not _REF_RE.match(raw_ref):
+                    raise ValueError("invalid")
+                return raw_ref
+            """
+        ),
+    )
+    buggy_rep = prove_workspace_contracts((buggy_u,))
+    assert buggy_rep.counterexample_count == 1
+    assert buggy_rep.results[0].status == ContractProofStatus.COUNTEREXAMPLE_FOUND
+
+
+def test_z3_550_maxsplit1_dollar_regex_falsifies_unguarded_scheme_extract() -> None:
+    """INV-002: maxsplit=1 Skolem split + $-anchored regex finds witness under z3-solver 5.5.0.0."""
+    split_u = parse_source_unit(
+        "src/pkg/buggy_uri.py",
+        textwrap.dedent(
+            """\
+            import re
+            from typing import Annotated
+            import icontract
+            from pydantic import Field
+
+            type ShortStr = Annotated[str, Field(min_length=1, max_length=1024)]
+            type IdentStr = Annotated[str, Field(min_length=1, max_length=256)]
+            _SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]{0,31}$")
+
+            @icontract.require(lambda raw_uri: "://" in raw_uri)
+            @icontract.ensure(lambda result: bool(_SCHEME_RE.match(result)))
+            def buggy_extract_scheme(raw_uri: ShortStr) -> IdentStr:
+                scheme_part, _rest = raw_uri.split("://", maxsplit=1)
+                return scheme_part
+            """
+        ),
+    )
+    rep = prove_workspace_contracts((split_u,))
+    assert rep.counterexample_count == 1
+    assert rep.results[0].status == ContractProofStatus.COUNTEREXAMPLE_FOUND
+    assert "raw_uri" in rep.results[0].counterexample
