@@ -877,6 +877,34 @@
         "jezz.codes.smt.solver.prove_entailment_z3",
         "test_z3_550_bounded_regex_and_negated_suffix_proves_deductively_and_catches_cex"
       ]
+    },
+    {
+      "mandate_id": "MND-JEZZ-V094-HOOKS-FAIL-CLOSED",
+      "title": "Make generated plugin hook and MCP wrappers fail closed (exit 2) and cut v0.9.4",
+      "artifact_digest": "1fb31e00b86759260334ed5cf0e4f9774133aadd82436e7e85ed7d6848b28ca9",
+      "invariants": [
+        "INV-052001 (test_generated_plugin_wrappers_resolve_repo_root_and_verify_marker): INV-HOOK-001: When PLUGIN_ROOT is non-empty, generated workspace hook and MCP wrappers resolve REPO_ROOT from PLUGIN_ROOT/../../..; when PLUGIN_ROOT is unset or empty, REPO_ROOT resolves from pwd, and both branches verify .agents/plugins/jezz/plugin.json before invoking jezz, exiting with blocking status 2 if absent.",
+        "INV-052002 (test_generated_plugin_wrappers_fail_closed_exit_2_on_missing_or_failing_binaries): INV-HOOK-002: Generated hook and MCP shell wrappers fail closed with blocking exit status 2 (never exit 127 or fail-open nonzero status) when neither .venv/bin/python nor .venv/bin/jezz nor PATH jezz is executable or when the hook subprocess exits nonzero without emitting a valid JSON decision.",
+        "INV-0940 (test_release_version_and_pyproject_metadata_parity): jbc_preview_source MCP tests parse structured JSON ruling verdicts across mcp 2.4.1 compact TextContent serialization, and v0.9.4 release metadata aligns across pyproject.toml, jezz.__version__, @jezz/blueprint, CITATION.cff, and starter templates."
+      ],
+      "contract_symbols": [
+        "jezz.methodology.dossier.install_plugin_bundle_files",
+        "jezz.plugin.initialize_jezz_workspace",
+        "test_generated_plugin_wrappers_resolve_repo_root_and_verify_marker",
+        "test_generated_plugin_wrappers_fail_closed_exit_2_on_missing_or_failing_binaries",
+        "test_release_version_and_pyproject_metadata_parity"
+      ]
+    },
+    {
+      "mandate_id": "MND-JEZZ-V094-TEST-FMT",
+      "title": "Format Stage 3 test modules under ruff 0.17.8",
+      "artifact_digest": "9f341b26ae610798bf62669ad50743831423b30045fd4950dbb4d68839cccff8",
+      "invariants": [
+        "INV-052001 (test_generated_plugin_wrappers_resolve_repo_root_and_verify_marker): INV-HOOK-001: Generated workspace hook and MCP wrappers verify .agents/plugins/jezz/plugin.json and resolve REPO_ROOT deterministically while formatted under ruff 0.17.8."
+      ],
+      "contract_symbols": [
+        "test_generated_plugin_wrappers_resolve_repo_root_and_verify_marker"
+      ]
     }
   ],
   "architectural_notes": [],
