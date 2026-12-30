@@ -657,23 +657,53 @@ def install_git_pre_commit_hook(
 
 
 _DYNAMIC_PLUGIN_WORKSPACE_PREFIX: Final[str] = (
-    'REPO_ROOT="$(CDPATH= cd -- "${PLUGIN_ROOT:-.}/../../.." && pwd)"; '
-    'JEZZ_BIN="$REPO_ROOT/.venv/bin/jezz"; '
-    '[ -x "$JEZZ_BIN" ] || JEZZ_BIN=jezz; '
-)
-_ISOLATED_PRETOOL_WORKSPACE_CMD: Final[str] = (
-    'REPO_ROOT="$(CDPATH= cd -- "${PLUGIN_ROOT:-.}/../../.." && pwd)"; '
+    'if [ -n "${PLUGIN_ROOT:-}" ]; then '
+    'REPO_ROOT="$(CDPATH= cd -- "$PLUGIN_ROOT/../../.." 2>/dev/null && pwd)" || exit 2; '
+    'else REPO_ROOT="$(pwd)" || exit 2; fi; '
+    '[ -n "$REPO_ROOT" ] && [ -f "$REPO_ROOT/.agents/plugins/jezz/plugin.json" ] || exit 2; '
     'PY_BIN="$REPO_ROOT/.venv/bin/python"; '
-    'if [ -x "$PY_BIN" ]; then exec "$PY_BIN" -m jezz.hooks pre-tool --root "$REPO_ROOT"; fi; '
-    'JEZZ_BIN="$REPO_ROOT/.venv/bin/jezz"; [ -x "$JEZZ_BIN" ] || JEZZ_BIN=jezz; '
-    'exec "$JEZZ_BIN" hook pre-tool --root "$REPO_ROOT"'
+    'JEZZ_BIN="$REPO_ROOT/.venv/bin/jezz"; '
+    'if [ ! -f "$JEZZ_BIN" ] || [ ! -x "$JEZZ_BIN" ]; then '
+    'JEZZ_BIN="$(command -v jezz 2>/dev/null || true)"; fi; '
 )
+
+
+def _build_workspace_hook_cmd(hook_event: str) -> str:
+    return (
+        f"{_DYNAMIC_PLUGIN_WORKSPACE_PREFIX}"
+        f'if [ -f "$PY_BIN" ] && [ -x "$PY_BIN" ]; then '
+        f'OUT="$("$PY_BIN" -m jezz.hooks {hook_event} --root "$REPO_ROOT")" || exit 2; '
+        f'elif [ -n "$JEZZ_BIN" ] && [ -f "$JEZZ_BIN" ] && [ -x "$JEZZ_BIN" ]; then '
+        f'OUT="$("$JEZZ_BIN" hook {hook_event} --root "$REPO_ROOT")" || exit 2; '
+        f"else exit 2; fi; "
+        'case "$OUT" in {*\'"decision"\'*}) printf \'%s\\n\' "$OUT" ;; *) exit 2 ;; esac'
+    )
+
+
+def _build_global_hook_cmd(hook_event: str) -> str:
+    return (
+        'JEZZ_BIN="$(command -v jezz 2>/dev/null || true)"; '
+        '[ -n "$JEZZ_BIN" ] && [ -f "$JEZZ_BIN" ] && [ -x "$JEZZ_BIN" ] || exit 2; '
+        f'OUT="$("$JEZZ_BIN" hook {hook_event} --require-marker)" || exit 2; '
+        'case "$OUT" in {*\'"decision"\'*}) printf \'%s\\n\' "$OUT" ;; *) exit 2 ;; esac'
+    )
+
+
+_ISOLATED_PRETOOL_WORKSPACE_CMD: Final[str] = _build_workspace_hook_cmd("pre-tool")
+_ISOLATED_STOP_WORKSPACE_CMD: Final[str] = _build_workspace_hook_cmd("stop")
 _DEFAULT_STOP_PERMIT_RELPATH: Final[str] = ".jezz/permit.json"
 _MAX_STOP_HOOK_FINDINGS: Final[int] = 10
 
 
 def _build_mcp_config_json(*, is_workspace: bool) -> str:
-    ws_cmd = f'{_DYNAMIC_PLUGIN_WORKSPACE_PREFIX}exec "$JEZZ_BIN" mcp --root "$REPO_ROOT"'
+    ws_cmd = (
+        f"{_DYNAMIC_PLUGIN_WORKSPACE_PREFIX}"
+        'if [ -n "$JEZZ_BIN" ] && [ -f "$JEZZ_BIN" ] && [ -x "$JEZZ_BIN" ]; then '
+        'exec "$JEZZ_BIN" mcp --root "$REPO_ROOT"; '
+        'elif [ -f "$PY_BIN" ] && [ -x "$PY_BIN" ]; then '
+        'exec "$PY_BIN" -m jezz mcp --root "$REPO_ROOT"; '
+        "else exit 2; fi"
+    )
     entry = (
         {"command": "sh", "args": ["-c", ws_cmd]}
         if is_workspace
@@ -683,16 +713,8 @@ def _build_mcp_config_json(*, is_workspace: bool) -> str:
 
 
 def _build_hooks_json(*, is_workspace: bool, hook_matcher: str) -> str:
-    stop_c = (
-        f'{_DYNAMIC_PLUGIN_WORKSPACE_PREFIX}exec "$JEZZ_BIN" hook stop --root "$REPO_ROOT"'
-        if is_workspace
-        else "exec jezz hook stop --require-marker"
-    )
-    pre_c = (
-        _ISOLATED_PRETOOL_WORKSPACE_CMD
-        if is_workspace
-        else "exec jezz hook pre-tool --require-marker"
-    )
+    stop_c = _ISOLATED_STOP_WORKSPACE_CMD if is_workspace else _build_global_hook_cmd("stop")
+    pre_c = _ISOLATED_PRETOOL_WORKSPACE_CMD if is_workspace else _build_global_hook_cmd("pre-tool")
     pre_h = {"type": "command", "command": pre_c, "timeout": 10}
     payload = {
         "jezz-pce-pretool-gate": {"PreToolUse": [{"matcher": hook_matcher, "hooks": [pre_h]}]},

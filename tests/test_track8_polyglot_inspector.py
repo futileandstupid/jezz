@@ -4,6 +4,7 @@ import io
 import json
 import subprocess
 import textwrap
+from collections.abc import Sequence
 from datetime import date
 from pathlib import Path
 
@@ -11,6 +12,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from mcp import Client
+from mcp.types import TextContent
 
 from jezz.behaviors import build_greenfield_contract_first_graph
 from jezz.cli import main
@@ -20,6 +22,7 @@ from jezz.codes import (
     BuildingInspector,
     CodePermit,
     CodeVariance,
+    DifferentialInspectionReport,
     EcosystemManifest,
     GateAttestation,
     GateKind,
@@ -1094,9 +1097,18 @@ async def test_crucible_four_language_cli_ast_graph_and_mcp_preview(tmp_path: Pa
                 "source_code": "pub fn fee_bps(cents: i64) -> i64 { cents / 100 }\n",
             },
         )
-    assert bad_ts.is_error is False and '"ruling": "red_tag"' in str(bad_ts.content)
-    assert clean_rs.is_error is False and '"ruling": "approved"' in str(clean_rs.content)
+    assert bad_ts.is_error is False and _preview_ruling(bad_ts.content) == OccupancyRuling.RED_TAG
+    assert (
+        clean_rs.is_error is False and _preview_ruling(clean_rs.content) == OccupancyRuling.APPROVED
+    )
     assert not (repo / "src" / "ts_gateway" / "rogue.ts").exists()
+
+
+def _preview_ruling(blocks: Sequence[object]) -> OccupancyRuling:
+    for block in blocks:
+        if isinstance(block, TextContent):
+            return DifferentialInspectionReport.model_validate_json(block.text).report.ruling
+    raise AssertionError("Expected TextContent in MCP CallToolResult")
 
 
 def test_crucible_four_language_stop_hook_ratchet_and_sealed_dossier(tmp_path: Path) -> None:
